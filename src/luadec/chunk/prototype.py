@@ -92,8 +92,12 @@ class Chunk:
         return self.header.variant.startswith("stack")
 
     @property
+    def is_luau(self) -> bool:
+        return self.header.variant == "luau"
+
+    @property
     def inspection_only(self) -> bool:
-        return self.is_stack
+        return self.is_stack or self.is_luau
 
     @property
     def source(self) -> str | None:

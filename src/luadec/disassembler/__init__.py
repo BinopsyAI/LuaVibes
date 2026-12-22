@@ -80,6 +80,12 @@ def describe(
 
 
 def listing(chunk: Chunk, table: OpcodeTable | None = None) -> dict[str, Any]:
+    if chunk.is_luau:
+        from ..luau.disasm import listing as luau_listing
+
+        if table is not None:
+            raise LuaError("PUC-Lua opcode tables cannot decode Luau")
+        return luau_listing(chunk)
     if chunk.is_stack:
         from ..stack.disasm import listing as stack_listing
 
@@ -153,6 +159,12 @@ def listing(chunk: Chunk, table: OpcodeTable | None = None) -> dict[str, Any]:
 def disassemble(chunk: Chunk, *, table: OpcodeTable | None = None, as_json: bool = False) -> str:
     if as_json:
         return json.dumps(listing(chunk, table), indent=2, allow_nan=False)
+    if chunk.is_luau:
+        from ..luau.disasm import disassemble as luau_disassemble
+
+        if table is not None:
+            raise LuaError("PUC-Lua opcode tables cannot decode Luau")
+        return luau_disassemble(chunk)
     if chunk.is_stack:
         from ..stack.disasm import disassemble as stack_disassemble
 

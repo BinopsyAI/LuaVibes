@@ -28,7 +28,7 @@ def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="luadec",
         allow_abbrev=False,
-        description="Statically inspect and decompile Lua 5.1 through 5.5 and LuaJIT 2.0/2.1 bytecode.",
+        description="Recover Lua 5.0 through 5.5 and LuaJIT 2.x source and inspect early Lua and Luau bytecode.",
     )
     p.add_argument("input", type=Path, nargs="?", help="chunk, binary container or directory")
     mode = p.add_mutually_exclusive_group()
@@ -70,7 +70,15 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--recursive", action="store_true", help="process chunks and containers in a tree"
     )
-    p.add_argument("--lua-version", type=version_name, help="override header version (51 to 55)")
+    fmt = p.add_mutually_exclusive_group()
+    fmt.add_argument(
+        "--lua-version", type=version_name, help="override the PUC header version, e.g. 50 or 5.5"
+    )
+    fmt.add_argument(
+        "--luau",
+        action="store_true",
+        help="inspect standalone Luau bytecode (1 through 14 and experimental 100)",
+    )
     p.add_argument("--opcode-table", type=Path, help="external opcode mapping")
     p.add_argument("--annotate", action="store_true", help="add instructions as Lua comments")
     p.add_argument(
@@ -127,6 +135,16 @@ def parser() -> argparse.ArgumentParser:
 
 
 def _chunks(data: Buffer, args: argparse.Namespace, table: OpcodeTable | None) -> list[Embedded]:
+    if args.luau:
+        offset = args.offset if args.offset is not None else 0
+        if args.recursive and (not data or (not 1 <= data[0] <= 14 and data[0] != 100)):
+            return []
+        chunk = parse(data, offset, version="luau")
+        if args.offset is None and chunk.length != len(data):
+            raise LuaError(
+                "unexpected trailing data in standalone Luau file, select --offset 0 for the first chunk"
+            )
+        return [Embedded("Luau", None, chunk)]
     kind, regions = identify(data)
     if args.offset is not None:
         for start, stop, arch in regions:
@@ -151,7 +169,7 @@ def _meta(item: Embedded) -> str:
     bits = f" size_t={h.size_t * 8}" if h.size_t is not None else ""
     if h.variant != "standard":
         bits += f" variant={h.variant}"
-    version = item.version if item.chunk.is_jit else f"Lua {item.version}"
+    version = item.version if item.chunk.is_jit or item.chunk.is_luau else f"Lua {item.version}"
     return (
         f"{item.container} {item.architecture or '?'} offset={item.offset:#x} "
         f"length={item.length} {version} {h.endian}-endian{bits} "
@@ -579,6 +597,11 @@ def main(argv: list[str] | None = None) -> int:
         args.input, args.source_map = args.source_map, True
     if args.input is None:
         cli.error("an input is required")
+    if args.luau:
+        if args.scan or args.opcode_table or args.symbols:
+            cli.error("--luau has no signature scan, opcode override or symbol import")
+        if args.mode is None and not args.extract:
+            args.mode = "dis"
     metadata = args.scan or args.mode == "info"
     args.verify = bool(args.verify or args.verify_report)
     dec = not metadata and (args.mode == "dec" or (args.mode is None and not args.extract))

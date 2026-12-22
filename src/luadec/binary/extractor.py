@@ -76,6 +76,13 @@ def identify(data: Buffer) -> tuple[str, list[tuple[int, int, str | None]]]:
 
 
 def validate_references(chunk: Chunk, table: OpcodeTable | None = None) -> None:
+    if chunk.is_luau:
+        from ..luau.disasm import listing
+
+        if table is not None:
+            raise LuaError("PUC-Lua opcode tables cannot decode Luau")
+        listing(chunk)
+        return
     if chunk.is_stack:
         if table is not None:
             raise LuaError("register opcode tables cannot decode a stack VM")
@@ -101,6 +108,8 @@ def scan(
     limits: Limits = DEFAULT_LIMITS,
 ) -> Iterator[Embedded]:
     """Find all nonoverlapping chunks. Calling scan explicitly enables raw binary input."""
+    if version == "luau":
+        raise LuaError("Luau has no fixed signature, use load_luau with a known offset")
     with mapped(source) as data:
         kind, regions = identify(data)
         attempts = 0

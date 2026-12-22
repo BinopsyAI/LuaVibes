@@ -218,6 +218,7 @@ def main() -> None:
         ("stress", ARTIFACTS / "validation/stress.json"),
         ("recovery", ARTIFACTS / "validation/recovery.json"),
         ("legacy", ARTIFACTS / "validation/legacy.json"),
+        ("luau", ARTIFACTS / "validation/luau.json"),
     ):
         if report.exists():
             receipt = json.loads(report.read_text())

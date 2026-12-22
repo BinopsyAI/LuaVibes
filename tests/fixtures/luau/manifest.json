@@ -1,0 +1,152 @@
+{
+  "v01-tests.luac": {
+    "instructions": 17,
+    "words": 22,
+    "targets": 0,
+    "lines": 17,
+    "operands": 31,
+    "revision": 1,
+    "source": "tests",
+    "sha256": "3897679647f810cfcc49335433fea99c43c183b37cda98e3f7728c53d824e6a4"
+  },
+  "v02-table.luac": {
+    "instructions": 21,
+    "words": 29,
+    "targets": 2,
+    "lines": 21,
+    "operands": 35,
+    "revision": 2,
+    "source": "table",
+    "sha256": "4317cc44b58faa21fea141cea38d94115e056b199da59292354629745c54bea4"
+  },
+  "v03-capture.luac": {
+    "instructions": 16,
+    "words": 18,
+    "targets": 0,
+    "lines": 16,
+    "operands": 25,
+    "revision": 3,
+    "source": "capture",
+    "sha256": "b2a4809724e02ae4db3847699124e7651f49da3ab08bc63394b55913999afcfe"
+  },
+  "v04-divide.luac": {
+    "instructions": 4,
+    "words": 5,
+    "targets": 0,
+    "lines": 4,
+    "operands": 7,
+    "revision": 4,
+    "source": "divide",
+    "sha256": "f5dff1d4557cbf3935a141e1a0fe34136511b1b5f1088647f2be1168ebdc1fda"
+  },
+  "v05-typed.luac": {
+    "instructions": 12,
+    "words": 14,
+    "targets": 0,
+    "lines": 12,
+    "operands": 22,
+    "revision": 5,
+    "source": "typed",
+    "sha256": "dfbb605e5d9040065dc01ea60f2a486b1beb8e7c823ce3698ef95d24d50d6564"
+  },
+  "v06-numeric.luac": {
+    "instructions": 16,
+    "words": 20,
+    "targets": 2,
+    "lines": 16,
+    "operands": 29,
+    "revision": 6,
+    "source": "numeric",
+    "sha256": "e66a3c3ea2d3b5ce7a1523fbf85dedaf45f3e58efd2e5c85fbb8abb2443b5b8e"
+  },
+  "v07-table.luac": {
+    "instructions": 13,
+    "words": 18,
+    "targets": 2,
+    "lines": 13,
+    "operands": 21,
+    "revision": 7,
+    "source": "table",
+    "sha256": "e55b76ded438480f657503e3605d035617e31a0c5052db8c732e5977abf5c2c3"
+  },
+  "v08-operators.luac": {
+    "instructions": 16,
+    "words": 17,
+    "targets": 0,
+    "lines": 16,
+    "operands": 26,
+    "revision": 8,
+    "source": "operators",
+    "sha256": "5e907a2da112823ad790f41680073c93d3805a579ad5c2997d39f3a608608b5a"
+  },
+  "v09-method.luac": {
+    "instructions": 15,
+    "words": 17,
+    "targets": 0,
+    "lines": 15,
+    "operands": 28,
+    "revision": 9,
+    "source": "method",
+    "sha256": "564e8973c32beb2bb9e6384165f479b017f64b3b791eece28c7326e391818c56"
+  },
+  "v10-nested.luac": {
+    "instructions": 14,
+    "words": 16,
+    "targets": 0,
+    "lines": 14,
+    "operands": 23,
+    "revision": 10,
+    "source": "nested",
+    "sha256": "da177f55a7e48b717af3a750e8cc1106290cf0ab915b20651d265b7bdd9b7908"
+  },
+  "v11-calls.luac": {
+    "instructions": 22,
+    "words": 30,
+    "targets": 0,
+    "lines": 22,
+    "operands": 34,
+    "revision": 11,
+    "source": "calls",
+    "sha256": "8ab1ce5819881f4b746238bafea3ebf3a7942e34de8224ecf1cf13c4b13efcd1"
+  },
+  "v12-closure.luac": {
+    "instructions": 9,
+    "words": 11,
+    "targets": 0,
+    "lines": 9,
+    "operands": 19,
+    "revision": 12,
+    "source": "closure",
+    "sha256": "849b6c38429370b1f1bc59fe6f9410fceb907973be47a7dfc6278b0f68016ec1"
+  },
+  "v13-lines.luac": {
+    "instructions": 4,
+    "words": 5,
+    "targets": 0,
+    "lines": 4,
+    "operands": 7,
+    "revision": 13,
+    "source": "lines",
+    "sha256": "78c5f4c49ab6b9a6e10548ad687aa7f536613c68bb430750170dada36097ca9d"
+  },
+  "v14-shared.luac": {
+    "instructions": 12,
+    "words": 13,
+    "targets": 0,
+    "lines": 12,
+    "operands": 17,
+    "revision": 14,
+    "source": "shared",
+    "sha256": "f2a236ea9d4b45401c01b9b9b7f063bfe0bd0f8a40ca285279aea4509b72bf29"
+  },
+  "v100-class.luac": {
+    "instructions": 11,
+    "words": 18,
+    "targets": 1,
+    "lines": 11,
+    "operands": 20,
+    "revision": 100,
+    "source": "class",
+    "sha256": "088dc4d863c9cfbd56a014e7b762940a34cbab79e332f818261f379e9071580c"
+  }
+}

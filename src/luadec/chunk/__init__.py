@@ -38,7 +38,11 @@ def parse(
         lf = data.find(b"\n", offset, min(r.end, offset + 4096))
         if lf >= 0 and data[lf + 1 : lf + 5].startswith((MAGIC, JIT_MAGIC)):
             r = Reader(data, lf + 1, r.end)
-    if data[r.start : r.start + 3] == JIT_MAGIC:
+    if version == "luau":
+        from ..luau.reader import LuauReader
+
+        chunk: Chunk = LuauReader(r, limits).read()
+    elif data[r.start : r.start + 3] == JIT_MAGIC:
         from ..jit.reader import DumpReader
 
         if version is not None:
@@ -59,6 +63,11 @@ def parse(
     with memoryview(data)[chunk.offset : chunk.offset + chunk.length] as raw:
         chunk.sha256 = hashlib.sha256(raw).hexdigest()
     return chunk
+
+
+def load_luau(source: Source, offset: int = 0, *, limits: Limits = DEFAULT_LIMITS) -> Chunk:
+    """Read an explicitly identified, standalone Luau bytecode stream."""
+    return load(source, offset, version="luau", limits=limits)
 
 
 def load(

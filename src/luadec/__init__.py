@@ -1,7 +1,7 @@
 """Static PUC Lua and LuaJIT bytecode analysis and source reconstruction."""
 
 from .binary.extractor import Embedded, scan
-from .chunk import Chunk, Limits, load
+from .chunk import Chunk, Limits, load, load_luau
 from .decompiler import decompile, reconstruct
 from .decompiler.result import Diagnostic, Reconstruction
 from .disassembler import disassemble, listing
@@ -27,6 +27,7 @@ __all__ = [
     "disassemble",
     "listing",
     "load",
+    "load_luau",
     "reconstruct",
     "scan",
     "symbol_map",

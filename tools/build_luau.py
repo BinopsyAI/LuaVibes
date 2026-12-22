@@ -33,6 +33,7 @@ PROFILES = {
     12: ("0.730", "LuauBytecodeCostModel"),
     13: ("0.744", ""),
     14: ("0.751", ""),
+    100: ("0.751", "DebugLuauUserDefinedClasses"),
 }
 
 
