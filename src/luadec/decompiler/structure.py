@@ -1,0 +1,384 @@
+"""Recover nested lexical regions, retaining explicit transfers at non-local edges."""
+
+from __future__ import annotations
+
+from bisect import bisect_left
+from collections import defaultdict
+from dataclasses import replace
+
+from ..errors import ReconstructionError
+from ..opcodes import Instruction
+from .ast import Expr, Statement, invert, truth
+
+_TRANSFERS = {"branch", "jump", "assignjump"}
+
+
+def _test_pair(test: Expr, yes: list[Statement], no: list[Statement], pc: int) -> Statement:
+    """Fold boolean diamonds, including value-producing TESTSET edges."""
+    if len(yes) == len(no) == 1:
+        a, b = yes[0], no[0]
+        if (
+            a.kind == b.kind == "assign"
+            and len(a.lhs) == len(b.lhs) == 1
+            and a.lhs[0].reg >= 0
+            and a.lhs[0].reg == b.lhs[0].reg
+            and len(a.rhs) == len(b.rhs) == 1
+        ):
+            x, y = a.rhs[0], b.rhs[0]
+            value = None
+            if (x.text, y.text) in (("true", "false"), ("false", "true")):
+                value = truth(test if x.text == "true" else invert(test))
+            elif test.kind == "reg" and x.reg == test.reg:
+                value = Expr("bin", "or", (test, y.single()))
+            elif test.kind == "reg" and y.reg == test.reg:
+                value = Expr("bin", "and", (test, x.single()))
+            elif test.kind == "un" and test.text == "not " and test.args[0].reg >= 0:
+                if x.reg == test.args[0].reg:
+                    value = Expr("bin", "and", (x, y.single()))
+                if y.reg == test.args[0].reg:
+                    value = Expr("bin", "or", (y, x.single()))
+            if value is not None:
+                return Statement("assign", pc, a.lhs, (value,), last=max(a.last, b.last))
+    if not yes and no:
+        return Statement("if", pc, rhs=(invert(test),), body=no)
+    return Statement("if", pc, rhs=(test,), body=yes, other=no)
+
+
+class Structurer:
+    def __init__(
+        self,
+        flat: list[Statement],
+        code: list[Instruction],
+        unreachable: frozenset[int] = frozenset(),
+    ):
+        self.unreachable = unreachable
+        self.flat = flat
+        self.code = code
+        self.starts = [s.start for s in flat]
+        self.edges: dict[int, int] = {}
+        self.incoming: dict[int, list[int]] = defaultdict(list)
+        self.back: dict[int, list[int]] = defaultdict(list)
+        self.labels: set[int] = set()
+        self.depth = 0
+        self.budget = 4_000_000
+        for pos, s in enumerate(flat):
+            if s.dest is not None:
+                dest = bisect_left(self.starts, s.dest)
+                self.edges[pos] = dest
+                if s.kind in _TRANSFERS:
+                    self.incoming[dest].append(pos)
+                    if dest <= pos:
+                        self.back[dest].append(pos)
+        self.entries = sorted(self.incoming)
+        # Compute lexical extents before choosing synthetic loops and if arms.
+        # A backwards goto can leave a scope on just one of its two paths.
+        self.region_ends: dict[int, int] = {}
+        for i, s in enumerate(flat):
+            if s.kind in ("for", "forin"):
+                self.region_ends[i] = self.edges[i] + 1
+            elif s.kind == "close":
+                self.region_ends[i] = self._scope_end(i + 1, code[s.pc].a)
+        self.region_starts = list(self.region_ends)
+
+    def _closed(self, lo: int, hi: int, parent: int = -1) -> bool:
+        """No external edge may enter a newly nested lexical block."""
+        # A new block must contain the whole loop or to-be-closed lifetime.
+        # The first instruction of a proposed loop can itself open a scope.
+        first = parent if parent == lo - 1 else lo
+        starts = self.region_starts
+        for j in range(bisect_left(starts, first), bisect_left(starts, hi)):
+            if self.region_ends[starts[j]] > hi:
+                return False
+        for j in range(bisect_left(self.entries, lo), bisect_left(self.entries, hi)):
+            self.budget -= 1
+            if self.budget < 0:
+                raise ReconstructionError("control-flow region limit exceeded")
+            for edge in self.incoming[self.entries[j]]:
+                if edge != parent and not lo <= edge < hi:
+                    return False
+        return True
+
+    def _leaves_loop(self, dest: int, exit_loop: int | None) -> bool:
+        """A break can be threaded past a jump at the end of an outer loop."""
+        if exit_loop is None:
+            return False
+        seen: set[int] = set()
+        while exit_loop != dest:
+            if exit_loop in seen or exit_loop >= len(self.flat):
+                return False
+            stmt = self.flat[exit_loop]
+            # A close action on the jump is observable. Do not bypass it.
+            if stmt.kind != "jump" or stmt.body:
+                return False
+            seen.add(exit_loop)
+            exit_loop = self.edges[exit_loop]
+        return True
+
+    def _transfer(self, s: Statement, dest: int, exit_loop: int | None) -> Statement:
+        if self._leaves_loop(dest, exit_loop):
+            return Statement("break", s.pc)
+        self.labels.add(dest)
+        return Statement("goto", s.pc, dest=dest)
+
+    def _scope_end(self, start: int, reg: int) -> int:
+        """Walk each live path up to its first close, including early exits."""
+        hi = len(self.flat)
+        todo = [start]
+        seen: set[int] = set()
+        end = start
+        while todo:
+            pos = todo.pop()
+            if pos == hi:
+                return hi
+            if pos in seen or not start <= pos < hi:
+                continue
+            seen.add(pos)
+            self.budget -= 1
+            if self.budget < 0:
+                raise ReconstructionError("close scope analysis limit exceeded")
+            s = self.flat[pos]
+            if s.kind == "boundary" and self.code[s.pc].a <= reg:
+                # A goto can target a distant CLOSE shared by several scopes.
+                # Its destination need not enclose the code it jumps over.
+                continue
+            end = max(end, pos + 1)
+            # Both forms of for can visit their latch without executing the
+            # body, including when the first iteration always returns.
+            if pos in self.edges:
+                todo.append(self.edges[pos])
+            if s.kind not in ("jump", "assignjump", "return"):
+                todo.append(pos + 1)
+        return end
+
+    def _body(
+        self, lo: int, hi: int, follow: set[int], exit_loop: int | None = None
+    ) -> list[Statement]:
+        self.depth += 1
+        if self.depth > 140:
+            raise ReconstructionError("control-flow nesting exceeds 140 regions")
+        result: list[Statement] = []
+        i = lo
+        while i < hi:
+            s = self.flat[i]
+            pc = s.pc
+            dest = self.edges.get(i, -1)
+            # Recover the outermost back edge at this address first.
+            tail = next((j for j in reversed(self.back.get(i, [])) if j < hi), -1)
+            if tail >= i and self._closed(i + 1, tail + 1, i):
+                latch = self.flat[tail]
+                post = tail + 1
+                if latch.kind == "branch" and not latch.body:
+                    body = self._body(i, tail, {tail}, post)
+                    if tail in self.labels:
+                        body.append(Statement("nop", latch.pc, start=latch.start))
+                    loop = Statement("repeat", pc, rhs=(invert(latch.rhs[0]),), body=body)
+                elif latch.kind == "jump":
+                    body = self._body(i, tail, {i, tail}, post)
+                    if tail in self.labels:
+                        body.append(Statement("nop", latch.pc, start=latch.start))
+                    body.extend(latch.body)
+                    guard = Expr("literal", "true")
+                    guard_last = pc
+                    if (
+                        body
+                        and body[0].kind == "if"
+                        and not body[0].other
+                        and len(body[0].body) == 1
+                        and body[0].body[0].kind == "break"
+                    ):
+                        test = body.pop(0)
+                        guard = invert(test.rhs[0])
+                        guard_last = test.last
+                    loop = Statement("while", pc, rhs=(guard,), body=body, last=guard_last)
+                elif latch.kind == "branch":
+                    # In 5.2/5.3 a conditional back edge can also close a
+                    # captured slot. The fall-through edge must leave the loop.
+                    body = self._body(i, tail, {tail}, post)
+                    if tail in self.labels:
+                        body.append(Statement("nop", latch.pc, start=latch.start))
+                    body.append(
+                        Statement(
+                            "if",
+                            latch.pc,
+                            rhs=(invert(latch.rhs[0]),),
+                            body=[Statement("break", latch.pc, last=latch.last)],
+                            last=latch.last,
+                        )
+                    )
+                    body.extend(latch.body)
+                    loop = Statement("while", pc, rhs=(Expr("literal", "true"),), body=body)
+                else:
+                    raise ReconstructionError(f"pc {pc + 1}: unsupported loop latch")
+                loop.start = s.start
+                loop.latch = latch
+                result.append(loop)
+                i = post
+                continue
+            if s.kind in ("for", "forin"):
+                if not i < dest < hi or self.flat[dest].kind != "latch":
+                    raise ReconstructionError(f"pc {pc + 1}: loop crosses a lexical boundary")
+                s.latch = self.flat[dest]
+                s.body = self._body(i + 1, dest, {dest}, dest + 1)
+                if dest in self.labels:
+                    s.body.append(Statement("nop", self.flat[dest].pc))
+                result.append(s)
+                i = dest + 1
+                continue
+            if s.kind == "latch":
+                raise ReconstructionError(f"pc {pc + 1}: missing loop header")
+            if s.kind == "close":
+                endpos = min(self.region_ends[i], hi)
+                after = {endpos} if endpos < hi else follow
+                inner = self._body(i + 1, endpos, after, exit_loop)
+                result.append(Statement("do", pc, body=[s, *inner], start=s.start))
+                i = endpos
+                continue
+            if s.kind == "branch":
+                cond = s.rhs[0]
+                at = i
+                # Collapse adjacent short-circuit tests only if the second test
+                # is entered exclusively by falling through the first one.
+                while (
+                    not s.body
+                    and i + 1 < hi
+                    and not self.incoming.get(i + 1)
+                    and self.flat[i + 1].kind == "branch"
+                    and not self.flat[i + 1].body
+                    and i + 1 not in self.back
+                ):
+                    next_dest = self.edges[i + 1]
+                    other = self.flat[i + 1].rhs[0]
+                    if next_dest == dest:
+                        cond = Expr("bin", "or", (cond, other))
+                    elif dest == i + 2:
+                        cond = Expr("bin", "and", (invert(cond), other))
+                        dest = next_dest
+                    else:
+                        break
+                    i += 1
+                # Save the final test before advancing i through the arms.
+                condition_end = self.flat[i].last
+                end = hi if dest in follow and not i < dest < hi else dest
+                if self._leaves_loop(dest, exit_loop):
+                    body = [*s.body, Statement("break", pc, last=condition_end)]
+                    node = Statement("if", pc, rhs=(cond,), body=body)
+                elif (
+                    i < end <= hi and (end < hi or dest in follow) and self._closed(i + 1, end, at)
+                ):
+                    last = self.flat[end - 1]
+                    out = self.edges.get(end - 1, -1)
+                    join = hi if out in follow and out >= hi else out
+                    if (
+                        end > i + 1
+                        and end < join <= hi
+                        and (join < hi or out in follow)
+                        and last.kind in ("jump", "assignjump")
+                        and not self.incoming.get(end - 1)
+                        and self._closed(end, join, at)
+                    ):
+                        yes = self._body(i + 1, end - 1, {end - 1, out}, exit_loop)
+                        if last.kind == "assignjump":
+                            yes.append(replace(last, kind="assign", dest=None))
+                        yes.extend(last.body)
+                        no = [*s.body, *self._body(end, join, {out}, exit_loop)]
+                        end = join
+                    else:
+                        yes = self._body(i + 1, end, {dest}, exit_loop)
+                        no = s.body
+                    node = _test_pair(invert(cond), yes, no, pc)
+                    i = end - 1
+                else:
+                    transfer = self._transfer(s, dest, exit_loop)
+                    transfer.last = condition_end
+                    node = Statement("if", pc, rhs=(cond,), body=[*s.body, transfer])
+                node.start = s.start
+                node.last = max(node.last, condition_end)
+                result.append(node)
+            elif s.kind in ("jump", "assignjump"):
+                items = list(s.body)
+                if s.kind == "assignjump":
+                    items.insert(0, replace(s, kind="assign", dest=None))
+                if not (dest == i + 1 or (i == hi - 1 and dest in follow)):
+                    items.append(self._transfer(s, dest, exit_loop))
+                if items:
+                    items[0].start = s.start
+                    result.extend(items)
+                elif self.incoming.get(i):
+                    result.append(Statement("nop", pc, start=s.start))
+            else:
+                result.append(s)
+            i += 1
+        self.depth -= 1
+        return result
+
+    def _label(self, items: list[Statement], pending: set[int]) -> list[Statement]:
+        result: list[Statement] = []
+        terminated = False
+        for stmt in items:
+            index = bisect_left(self.starts, stmt.start)
+            if index in pending and self.starts[index] == stmt.start:
+                pending.remove(index)
+                # Dropping intervening dead instructions can make a goto
+                # adjacent to its own label. Lua 5.2 can redirect the entire
+                # then-arm if such a no-op is its leading statement.
+                if result and result[-1].kind == "goto" and result[-1].dest == index:
+                    result.pop()
+                result.append(Statement("label", stmt.pc, dest=index, start=stmt.start))
+                terminated = False
+            if stmt.kind in ("nop", "boundary"):
+                continue
+            if stmt.kind == "goto" and stmt.pc in self.unreachable and stmt.dest is not None:
+                # A return or jump out of repeat can leave its backedge dead
+                # and its label inside an already closed lexical block.
+                if any(
+                    start < stmt.dest < stop <= index and self.flat[start].kind == "close"
+                    for start, stop in self.region_ends.items()
+                ):
+                    continue
+            if terminated:
+                if stmt.pc not in self.unreachable or stmt.kind in ("goto", "return", "break"):
+                    continue
+                # Preserve unreachable source for inspection, leaving the
+                # unconditional transfer in place to guard the dead region.
+                note = f"-- Unreachable code after {result[-1].kind} (instruction {stmt.pc + 1})"
+                result.append(Statement("raw", stmt.pc, rhs=(Expr("raw", note),)))
+            if stmt.body:
+                stmt.body = self._label(stmt.body, pending)
+            if stmt.other:
+                stmt.other = self._label(stmt.other, pending)
+            result.append(stmt)
+            terminated = stmt.kind in ("return", "break", "goto")
+        return result
+
+    def run(self) -> list[Statement]:
+        size = len(self.flat)
+        stmts = self._body(0, size, {size})
+        pending = self.labels.copy()
+        result = self._label(stmts, pending)
+        if size in pending:
+            result.append(Statement("label", len(self.code), dest=size))
+            pending.remove(size)
+        # Dead code after a return can contain jumps. Only edges remaining in
+        # the emitted tree need a label, including in nested branches.
+        self.labels = {
+            q.dest
+            for stmt in result
+            for q in stmt.walk()
+            if q.kind == "goto" and q.dest is not None
+        }
+        pending.intersection_update(self.labels)
+
+        def prune(items: list[Statement]) -> None:
+            items[:] = [s for s in items if s.kind != "label" or s.dest in self.labels]
+            for stmt in items:
+                if stmt.body:
+                    prune(stmt.body)
+                if stmt.other:
+                    prune(stmt.other)
+
+        prune(result)
+        if pending:
+            raise ReconstructionError(f"cannot place jump labels {sorted(pending)}")
+        if result and result[-1].kind == "return" and not result[-1].rhs:
+            result.pop()
+        return result

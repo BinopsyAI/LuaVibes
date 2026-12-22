@@ -1,0 +1,495 @@
+"""Compile recovered text in an isolated process and compare the two chunk trees.
+
+No input dump is sent to a VM. The optional LuaJIT driver only parses text
+and serializes the resulting function. It never calls that function.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+from collections import Counter
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .analysis.cfg import graph
+from .binary.extractor import validate_references
+from .chunk import Chunk, load
+from .chunk.prototype import Prototype
+from .comparison import changes, compatible, scalar
+from .decompiler.result import Reconstruction
+from .errors import LuaError
+from .folding import Key, folded_booleans
+from .jit.opcodes import PRIMITIVES, decode
+from .jit.reader import FR2, CData, JitPrototype, Table
+from .opcodes import TABLES, OpcodeTable
+from .opcodes.tables import BINARY
+
+_LIMIT = 64 * 1024 * 1024
+_JIT_DRIVER = (
+    'local s=io.read("*a"); assert(s:byte(1)~=27);'
+    'local f,e=loadstring(s,"=recovered");'
+    "if not f then io.stderr:write(e); os.exit(1) end;"
+    "io.write(string.dump(f,false))"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class Verification:
+    status: str
+    message: str
+    compiler: str | None = None
+    details: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def passed(self) -> bool:
+        return self.status in ("exact", "structural")
+
+    def as_dict(self) -> dict[str, Any]:
+        return {**asdict(self), "passed": self.passed, "executed": False}
+
+
+class _Failure(LuaError):
+    def __init__(self, status: str, reason: str):
+        super().__init__(reason)
+        self.status = status
+
+
+def _profile(c: Chunk) -> str:
+    h = c.header
+    if c.is_jit:
+        return c.version + (" FR2" if h.dump_flags & FR2 else " FR1")
+    return f"Lua {c.version} {h.variant} (integer={h.integer_size}, number={h.number_size}, integral={h.integral})"
+
+
+def _program(c: Chunk, explicit: str | Path | None) -> Path:
+    if explicit is not None:
+        p = Path(explicit).resolve()
+        if not p.is_file() or not os.access(p, os.X_OK):
+            raise _Failure("unavailable", f"compiler is missing or not executable: {p}")
+        return p
+    # Only consider the project's own checksummed native build or tools
+    # on an absolute PATH entry. Never search next to an input by default.
+    pkg = Path(__file__).resolve().parent
+    configured = os.environ.get("LUADEC_COMPILER_ROOT")
+    if (configured or pkg.parent.name == "src") and sys.platform.startswith("linux"):
+        root = Path(configured).resolve() if configured else pkg.parent.parent
+        version = c.version
+        machine = os.uname().machine
+        arch = {"i386": "x86", "i686": "x86", "armv7l": "armv7"}.get(machine, machine)
+        if c.is_jit or c.header.variant.startswith("lnum"):
+            variant = c.header.variant
+            if c.is_jit:
+                variant = (
+                    "luajit-v2.0"
+                    if c.version == "LuaJIT 2.0"
+                    else ("luajit-v2.1" if c.header.dump_flags & FR2 else "luajit-fr1")
+                )
+            directory = root / ".cache/dialects" / variant
+            name, key = ("luajit" if c.is_jit else "luac"), "files"
+        else:
+            directory = root / "artifacts" / arch / version
+            name, key = "luac", "sha256"
+        receipt = directory / "build.json"
+        candidate = directory / name
+        if candidate.is_file() and receipt.is_file():
+            try:
+                expected = json.loads(receipt.read_text())[key][name]
+                with candidate.open("rb") as stream:
+                    if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
+                        raise _Failure(
+                            "unavailable", "compiler checksum differs from its build record"
+                        )
+            except (KeyError, TypeError, json.JSONDecodeError) as exc:
+                raise _Failure("unavailable", "invalid compiler build record") from exc
+            return candidate.resolve()
+        if configured:
+            raise _Failure(
+                "unavailable", f"missing compiler or build record for {_profile(c)} under {root}"
+            )
+    commands = (
+        ("luajit-" + c.version.split()[-1], "luajit")
+        if c.is_jit
+        else (f"luac{c.version}", f"luac-{c.version}", "luac" + c.version.replace(".", ""), "luac")
+    )
+    path = os.pathsep.join(s for s in os.get_exec_path() if Path(s).is_absolute())
+    for name in commands:
+        found = shutil.which(name, path=path)
+        if found:
+            return Path(found).resolve()
+    raise _Failure("unavailable", f"no compiler for {_profile(c)}, use --compiler PATH")
+
+
+def _compile(program: Path, source: bytes, jit: bool, timeout: float) -> Chunk:
+    if b"\x00" in source or source.lstrip().startswith((b"\x1b", b"#!", b"\xef\xbb\xbf")):
+        raise _Failure(
+            "invalid-source", "expected generated Lua text without binary or loader prefixes"
+        )
+    cmd = [str(program), *(["-joff", "-e", _JIT_DRIVER] if jit else ["-o", "-", "-"])]
+    limited = sys.platform.startswith("linux") and os.path.isfile("/usr/bin/prlimit")
+    if limited:
+        cmd = [
+            "/usr/bin/prlimit",
+            f"--cpu={max(1, math.ceil(timeout))}",
+            "--as=1073741824",
+            f"--fsize={_LIMIT}",
+            "--core=0",
+            "--",
+            *cmd,
+        ]
+    env = {"PATH": os.defpath, "LC_ALL": "C"}
+    if os.name == "nt":
+        env["SystemRoot"] = os.environ.get("SystemRoot", "")
+    with (
+        tempfile.TemporaryDirectory(prefix="luadec-") as cwd,
+        tempfile.TemporaryFile() as out,
+        tempfile.TemporaryFile() as err,
+    ):
+        with subprocess.Popen(
+            cmd,
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=out,
+            stderr=err,
+            start_new_session=os.name == "posix",
+        ) as proc:
+            try:
+                proc.communicate(source, timeout=timeout)
+            except subprocess.TimeoutExpired as exc:
+                if os.name == "posix":
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                else:
+                    proc.kill()
+                proc.wait()
+                raise _Failure("timeout", f"compiler exceeded {timeout:g} seconds") from exc
+        if proc.returncode:
+            err.seek(0)
+            detail = err.read(1000).decode("utf8", "replace").strip()
+            if proc.returncode < 0:
+                raise _Failure("compiler-stopped", f"compiler stopped by signal {-proc.returncode}")
+            raise _Failure("compiler-error", detail or f"compiler exited {proc.returncode}")
+        out.seek(0)
+        binary = out.read(_LIMIT + 1)
+        if len(binary) > _LIMIT:
+            raise _Failure("compiler-error", "compiler output exceeds size limit")
+    try:
+        rebuilt = load(binary)
+        if rebuilt.offset or rebuilt.length != len(binary):
+            raise LuaError("expected exactly one compiled chunk")
+        validate_references(rebuilt)
+    except LuaError as exc:
+        raise _Failure("invalid-output", f"invalid compiler output: {exc}") from exc
+    return rebuilt
+
+
+def _arity(c: Chunk, p: Prototype) -> tuple[int, bool]:
+    flags = 2 if c.is_jit or c.version == "5.1" else (3 if c.version == "5.5" else 1)
+    return p.params, bool(p.flags & flags)
+
+
+@dataclass(slots=True)
+class _Facts:
+    items: set[Key] = field(default_factory=set)
+    returns: set[int] = field(default_factory=set)
+    calls: int = 0
+    compared_booleans: set[bool] = field(default_factory=set)
+    math_ops: Counter[str] = field(default_factory=Counter)
+
+
+def _facts(c: Chunk, p: Prototype, table: OpcodeTable | None) -> _Facts:
+    facts = _Facts()
+    items = facts.items
+    if isinstance(p, JitPrototype):
+        # The 2**52-biased TSETM index is a transport field, not a source literal.
+        for value in p.objects:
+            if isinstance(value, CData):
+                items.add((CData, value))
+            elif isinstance(value, bytes):
+                items.add(scalar(value))
+            elif isinstance(value, Table):
+                # The same numeric key can be stored in the array part or
+                # the hash part. Normalize keys only, preserving value types.
+                for key, item in value.entries():
+                    if isinstance(key, float) and key.is_integer():
+                        key = int(key)
+                    items.add(scalar(key))
+                    if item is not None:
+                        items.add(scalar(item))
+        for op in decode(p, c.version):
+            if op.name[:3] in ("ADD", "SUB", "MUL", "DIV", "MOD", "POW") or op.name in (
+                "BNOT",
+                "BAND",
+                "BOR",
+                "BXOR",
+                "BSHL",
+                "BSHR",
+                "BSAR",
+                "LEN",
+                "UNM",
+            ):
+                facts.math_ops[
+                    op.name.removesuffix("VV").removesuffix("VN").removesuffix("NV")
+                ] += 1
+            if op.name in ("CALLT", "CALLMT", "RETM"):
+                facts.returns.add(-1)
+            if op.name in ("CALL", "CALLM", "CALLMT", "CALLT"):
+                facts.calls += 1
+            if op.name == "RET1":
+                facts.returns.add(1)
+            elif op.name == "RET" and op.d > 1:
+                facts.returns.add(op.d - 1)
+            if op.modes[2] == "num" and op.name != "TSETM":
+                items.add(scalar(p.constants[op.arg]))
+            if op.name in ("TGETB", "TSETB"):
+                items.add(scalar(op.c))
+            if op.name == "KSHORT":
+                items.add(scalar(op.d - 65536 if op.d >= 32768 else op.d))
+            if op.modes[2] == "pri" and op.d in (1, 2):
+                items.add(scalar(PRIMITIVES[op.d]))
+                if op.name in ("ISEQP", "ISNEP"):
+                    facts.compared_booleans.add(op.d == 2)
+    else:
+        cfg = graph(p, c.version, table)
+        # Padding, unreachable boolean materializers and unused constant
+        # pool entries can legitimately disappear during reconstruction.
+        for i in cfg.code:
+            if cfg.owner[i.pc] not in cfg.idom or i.pc in cfg.bindings:
+                continue
+            if i.name in ("CALL", "TAILCALL"):
+                facts.calls += 1
+            if i.name == "TAILCALL" or (i.name == "RETURN" and i.b == 0):
+                facts.returns.add(-1)
+            if i.semantic in BINARY or i.name in ("BNOT", "UNM", "LEN"):
+                name = i.semantic
+                if i.name in ("SHLI", "SHRI", "ADDI") and i.pc + 1 < len(cfg.code):
+                    name = {7: "SUB", 16: "SHL"}.get(cfg.code[i.pc + 1].c, name)
+                facts.math_ops[name] += 1
+            if i.name == "RETURN1":
+                facts.returns.add(1)
+            elif i.name == "RETURN" and i.b > 1:
+                facts.returns.add(i.b - 1)
+            for n in cfg.effects[i.pc].constants:
+                constant = p.constants[n]
+                if constant is not None:
+                    items.add(scalar(constant))
+                if i.semantic == "EQ" and isinstance(constant, bool):
+                    facts.compared_booleans.add(constant)
+            if i.name == "MMBINI":
+                # The companion keeps the original signed immediate even
+                # if the primary opcode was selected by negating a shift.
+                items.add(scalar(i.sb))
+            elif i.name in ("EQI", "LTI", "LEI", "GTI", "GEI"):
+                items.add(scalar(float(i.sb) if i.c else i.sb))
+            elif i.name in ("GETI", "SETI"):
+                items.add(scalar(i.c if i.name == "GETI" else i.b))
+            elif i.name == "LOADI":
+                items.add(scalar(i.sbx))
+            elif i.name == "LOADF":
+                items.add(scalar(float(i.sbx)))
+            elif i.semantic == "LOADBOOL":
+                items.add(scalar(bool(i.b) if i.name == "LOADBOOL" else i.name == "LOADTRUE"))
+    return facts
+
+
+def compare_chunks(
+    original: Chunk,
+    rebuilt: Chunk,
+    *,
+    generated_functions: int = 0,
+    rebuilt_paths: dict[str, str] | None = None,
+    table: OpcodeTable | None = None,
+) -> Verification:
+    """Check executable identity, then report weaker preservation of structure separately."""
+    if not compatible(original, rebuilt):
+        return Verification(
+            "incompatible", f"expected {_profile(original)}, got {_profile(rebuilt)}"
+        )
+    validate_references(original, table)
+    validate_references(rebuilt)
+    old = dict(original.main.walk())
+    new = dict(rebuilt.main.walk())
+    differences: Counter[str] = Counter()
+    examples: list[dict[str, Any]] = []
+    for name, p in old.items():
+        changed = changes(p, new[name]) if name in new else ["missing-function"]
+        if changed:
+            differences.update(changed)
+            if len(examples) < 12:
+                examples.append({"function": name, "differences": changed})
+    if len(new.keys() - old.keys()):
+        differences["added-function"] += len(new.keys() - old.keys())
+    if table is not None and table != TABLES.get(original.version):
+        differences["custom-opcodes"] += 1
+    if generated_functions < 0:
+        raise ValueError("generated function count must be nonnegative")
+    if len(new) != len(old) + generated_functions:
+        differences["unexpected-functions"] += 1
+    detail: dict[str, Any] = {
+        "original_functions": len(old),
+        "rebuilt_functions": len(new),
+        "expected_helpers": generated_functions,
+        "differences": dict(differences),
+        "examples": examples,
+        "original_instructions": sum(len(p.code) for p in old.values()),
+        "rebuilt_instructions": sum(len(p.code) for p in new.values()),
+    }
+    if not differences:
+        return Verification("exact", "all executable fields match", details=detail)
+    reasons = []
+    if len(new) != len(old) + generated_functions:
+        reasons.append("unexpected prototype count")
+    mapping = rebuilt_paths or {name: name for name in old}
+    aligned = not generated_functions or bool(rebuilt_paths)
+    if aligned:
+        if (
+            set(mapping) != set(old)
+            or len(set(mapping.values())) != len(old)
+            or any(
+                mapping[k] not in new or _arity(original, p) != _arity(rebuilt, new[mapping[k]])
+                for k, p in old.items()
+            )
+        ):
+            reasons.append("function tree or arity changed")
+    elif Counter(_arity(original, p) for p in old.values()) - Counter(
+        _arity(rebuilt, p) for p in new.values()
+    ):
+        reasons.append("missing function signatures")
+    detail["aligned_functions"] = aligned
+    before = {k: _facts(original, p, table) for k, p in old.items()}
+    after = {k: _facts(rebuilt, p, None) for k, p in new.items()}
+    missing: set[Key] = set()
+    explained: set[Key] = set()
+    lost_returns = False
+    changed_math = False
+    changed_predicate = False
+    # Use the emitter's explicit helper relocation map when available.
+    # A caller that provides only a count can check global retention.
+    for k, p in new.items():
+        # A literal truth test can disappear while its string is retained
+        # in the compiled pool, with no remaining read of the slot.
+        after[k].items.update(scalar(x) for x in p.constants if isinstance(x, bytes))
+    all_values = set().union(*(f.items for f in after.values()))
+    all_returns = set().union(*(f.returns for f in after.values()))
+    for k, f in before.items():
+        target_path = mapping.get(k, k)
+        match = after.get(target_path) if aligned else None
+        values = match.items if match else all_values
+        returns = match.returns if match else all_returns
+        lost_returns |= f.returns != returns if match else bool(f.returns - returns)
+        if match:
+            changed_predicate |= bool(f.compared_booleans - match.compared_booleans)
+            if f.math_ops != match.math_ops:
+                changed_math = True
+        absent = f.items - values
+        if any(t is bool for t, _ in absent):
+            folded = absent & folded_booleans(original, old[k], table, new.get(target_path))
+            explained.update(folded)
+            absent -= folded
+        missing.update(absent)
+    detail["original_calls"] = sum(f.calls for f in before.values())
+    detail["rebuilt_calls"] = sum(f.calls for f in after.values())
+    detail["folded_inputs"] = len(explained)
+    detail["missing_strings"] = sum(t is bytes for t, _ in missing)
+    detail["missing_scalars"] = len(missing) - detail["missing_strings"]
+    if detail["missing_strings"]:
+        reasons.append("referenced string constants missing after recompilation")
+    if detail["missing_scalars"]:
+        reasons.append("numeric or boolean literals missing after recompilation")
+    if detail["original_calls"] > detail["rebuilt_calls"]:
+        reasons.append("call sites missing after recompilation")
+    if lost_returns:
+        reasons.append("return arity changed after recompilation")
+    if changed_predicate:
+        reasons.append("boolean comparison operands changed")
+    if changed_math:
+        reasons.append("arithmetic operations changed after recompilation")
+    if reasons:
+        return Verification("mismatch", ", ".join(reasons), details=detail)
+    return Verification(
+        "structural",
+        "structural checks passed, executable fields differ",
+        details=detail,
+    )
+
+
+def verify(
+    chunk: Chunk,
+    recovered: Reconstruction | str,
+    *,
+    compiler: str | Path | None = None,
+    timeout: float = 10,
+    table: OpcodeTable | None = None,
+    protected: tuple[Path, ...] = (),
+) -> Verification:
+    """Compile only source text. A successful comparison never proves runtime behavior."""
+    selected = None
+    compiling = False
+    if not 0 < timeout <= 600:
+        raise ValueError("compiler timeout must be positive and at most 600 seconds")
+    try:
+        program = _program(chunk, compiler)
+        selected = str(program)
+        if any(p.exists() and p.samefile(program) for p in protected):
+            raise _Failure("unavailable", "refusing to use an input or output as the compiler")
+        text = recovered.source if isinstance(recovered, Reconstruction) else recovered
+        if not isinstance(text, str):
+            raise _Failure("invalid-source", "expected generated Lua text")
+        if text.lstrip().startswith(("\x1b", "#!", "\ufeff")) or "\0" in text:
+            raise _Failure("invalid-source", "binary input or loader prefix in recovered source")
+        # Probe with known text before handing any generated source to a tool.
+        probe = _compile(program, b"return 1\n", chunk.is_jit, timeout)
+        if not compatible(chunk, probe):
+            raise _Failure("incompatible", f"expected {_profile(chunk)}, got {_profile(probe)}")
+        compiling = True
+        built = _compile(program, (text + "\n").encode(), chunk.is_jit, timeout)
+        tracked = recovered if isinstance(recovered, Reconstruction) else None
+        if tracked is None and sum(1 for _ in built.main.walk()) != sum(
+            1 for _ in chunk.main.walk()
+        ):
+            from .decompiler import reconstruct
+
+            candidate = reconstruct(chunk, table=table, source_map=False)
+            if text.rstrip("\n") == candidate.source.rstrip("\n"):
+                tracked = candidate
+        result = compare_chunks(
+            chunk,
+            built,
+            generated_functions=tracked.generated_functions if tracked else 0,
+            rebuilt_paths=tracked.rebuilt_paths if tracked else None,
+            table=table,
+        )
+        return Verification(result.status, result.message, selected, result.details)
+    except _Failure as exc:
+        details = {}
+        if (
+            compiling
+            and exc.status == "compiler-error"
+            and isinstance(recovered, Reconstruction)
+            and recovered.source_map
+        ):
+            match = re.search(r"\b(?:stdin|recovered):(\d+):", str(exc))
+            if match:
+                line = int(match[1])
+                trace = recovered.source_map
+                if (
+                    0 < line <= len(trace["lines"])
+                    and trace["source_sha256"]
+                    == hashlib.sha256((recovered.source + "\n").encode()).hexdigest()
+                ):
+                    details["origin"] = trace["lines"][line - 1]
+        return Verification(exc.status, str(exc), selected, details)
+    except (OSError, LuaError, UnicodeError) as exc:
+        return Verification("unavailable", str(exc), selected)

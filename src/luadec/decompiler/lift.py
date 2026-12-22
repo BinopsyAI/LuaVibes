@@ -1,0 +1,707 @@
+"""Lift register instructions to ordered Lua expressions and control transfers."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import NoReturn
+
+from ..analysis import SSA
+from ..chunk.prototype import Prototype
+from ..errors import ReconstructionError
+from ..ir import captures
+from ..literals import global_identifier, identifier, literal
+from ..opcodes import Instruction
+from ..opcodes.tables import BINARY, COMPARE, MM, TESTS, UNARY
+from .ast import Expr, Statement, invert
+from .fold import Folder
+from .names import Names
+
+ChildEmitter = Callable[[Prototype, list[str], set[str]], str]
+
+
+def _offset(i: Instruction) -> int:
+    if i.version in ("5.2", "5.3") and i.name == "JMP":
+        return i.a - 1
+    return i.a if i.name == "CLOSE" else -1
+
+
+class Lifter:
+    def __init__(
+        self,
+        p: Prototype,
+        ssa: SSA,
+        version: str,
+        variant: str,
+        names: Names,
+        ups: list[str],
+        child: ChildEmitter,
+    ):
+        self.p = p
+        self.ssa = ssa
+        self.v = version
+        self.variant = variant
+        self.names = names
+        # LNUM interning can reuse the first spelling of a numeric constant.
+        # Synthetic indices must not change a later 1.0 into integer 1.
+        self.float_indices = (
+            {int(x) for x in p.constants if type(x) is float and x.is_integer() and 0 <= x <= 2**31}
+            if variant.startswith("lnum")
+            else set()
+        )
+        self.ups = [self._binding(name) for name in ups] if variant.startswith("lnum") else ups
+        self.outer_names: set[str] = set()
+        self.child = child
+        self.code = ssa.cfg.code
+        self.captured: set[int] = set()
+        self.cells: dict[int, str] = {}
+        capture_names: dict[int, set[str]] = {}
+        self.targets = set()
+        self.skip: set[int] = set(ssa.cfg.bindings)
+        self.open_values: tuple[int, Expr] | None = None
+        self.open_start = -1
+        self.helper: str | None = None
+        self.wrapped_children: set[int] = set()
+        self.excess_iterators: dict[int, int] = {}
+        self.pc = 0
+        self.vararg_name = version == "5.5" and (
+            bool(p.flags & 2) or any(i.name == "GETVARG" for i in self.code)
+        )
+        if self.vararg_name and p.params >= p.stack:
+            self.fail("missing named vararg slot")
+        for i in self.code:
+            # Lua can leave dead boolean materializers and CLOSE instructions
+            # behind a jump. They do not belong to the preceding branch.
+            if ssa.cfg.owner[i.pc] not in ssa.cfg.idom and i.name in (
+                "LFALSESKIP",
+                "LOADBOOL",
+                "LOADTRUE",
+                "LOADFALSE",
+                "CLOSE",
+                "TBC",
+            ):
+                self.skip.add(i.pc)
+            if (
+                i.name == "JMP"
+                and ssa.cfg.owner[i.pc] not in ssa.cfg.idom
+                and (
+                    i.target == i.pc + 1
+                    or (
+                        i.pc
+                        and self.code[i.pc - 1].name == "JMP"
+                        and self.code[i.pc - 1].target == i.target
+                    )
+                )
+            ):
+                self.skip.add(i.pc)
+            if not i.known:
+                self.fail(f"unsupported instruction {i.name} ({i.word:#010x})", i.pc)
+            if i.name == "CLOSURE":
+                for reg in ssa.cfg.effects[i.pc].reads:
+                    self.captured.add(reg)
+                    capture_names.setdefault(reg, set()).add(names.capture(i.pc, reg))
+            if i.target is not None:
+                self.targets.add(i.target)
+        # Closed register slots can be reused while the older binding is still live.
+        # An escaping closure retains the cell that was active when it was created.
+        jumps_back = [
+            (i.target, i.pc)
+            for i in self.code
+            if i.name == "JMP"
+            and i.target is not None
+            and i.target <= i.pc
+            and not (self.v == "5.1" and i.pc and self.code[i.pc - 1].name == "TFORLOOP")
+        ]
+        for reg in sorted(self.captured):
+            explicit = all(
+                n in names.scopes and not any(a <= names.scopes[n][0] <= b for a, b in jumps_back)
+                for n in capture_names[reg]
+            )
+            if not explicit and any(0 <= _offset(i) <= reg for i in self.code):
+                self.cells[reg] = names.allocate(names.regs[reg] + "_cell")
+        self.volatile = {n for reg, bindings in capture_names.items() for n in bindings}
+        self.volatile.update(f"{c}[{self.index_text(1)}]" for c in self.cells.values())
+        # Expressions with many results or arguments need a contiguous
+        # temporary range at the top of the compiler's register frame.
+        width = max((i.b for i in self.code if i.name in ("CALL", "TAILCALL", "RETURN")), default=0)
+        threshold = min(155, max(0, 225 - width))
+        self.spilled = {
+            r
+            for r in range(max(p.params + int(self.vararg_name), threshold), p.stack)
+            if r not in self.cells
+        }
+        # Capturing the original select or error can add upvalues to a
+        # closure at its VM's limit. Group some stable parent bindings in
+        # one table, never slots that can be closed and reused.
+        cap = 60 if version == "5.1" else 255
+        if any(len(child.upvalues) >= cap - 1 for child in p.children):
+            closed = min((_offset(i) for i in self.code if _offset(i) >= 0), default=p.stack)
+            for ins in self.code:
+                if ins.name != "CLOSURE" or len(p.children[ins.bx].upvalues) < cap - 1:
+                    continue
+                candidates = [
+                    reg
+                    for reg in ssa.cfg.effects[ins.pc].reads
+                    if p.params + int(self.vararg_name) <= reg < closed
+                ]
+                if len(candidates) > 1:
+                    self.spilled.update(candidates[:3])
+        self.volatile.update(
+            f"{names.spill}[{self.index_text(r)}]" for r in self.spilled & self.captured
+        )
+        self.folder = Folder(ssa, self.volatile, set(names.scopes), self.targets)
+
+    def index_text(self, n: int) -> str:
+        return f"{n}.0" if n in self.float_indices else str(n)
+
+    def _binding(self, name: str) -> str:
+        # A closed variable or spill table can be used in a child with a
+        # different numeric constant pool.
+        base, bracket, suffix = name.partition("[")
+        if bracket and suffix.endswith("]"):
+            n = suffix[:-1].removesuffix(".0")
+            if n.isdecimal():
+                return f"{base}[{self.index_text(int(n))}]"
+        return name
+
+    def fail(self, reason: str, pc: int | None = None) -> NoReturn:
+        raise ReconstructionError(f"pc {(self.pc if pc is None else pc) + 1}: {reason}")
+
+    def reg(self, r: int, write: bool = False, *, loop: bool = False) -> Expr:
+        if not 0 <= r < self.p.stack:
+            self.fail(f"register R{r} outside frame")
+        pc = self.pc
+        if write and self.code[pc].name == "TESTSET":
+            pc += 1
+        name = self.names.at(pc, r, write)
+        if loop:
+            name = self.names.starts.get((pc + 1, r), self.names.regs[r])
+        if r in self.cells:
+            name = f"{self.cells[r]}[{self.index_text(1)}]"
+        elif r in self.spilled:
+            name = f"{self.names.spill}[{self.index_text(r)}]"
+        return Expr("reg", name, reg=r, pc=self.pc)
+
+    def const(self, idx: int) -> Expr:
+        if not 0 <= idx < len(self.p.constants):
+            self.fail(f"invalid constant K{idx}")
+        if idx in self.p.extended_literals:
+            return Expr("literal", self.p.extended_literals[idx])
+        return Expr("literal", literal(self.p.constants[idx], self.v, self.variant))
+
+    def rk(self, idx: int, constant: bool = False) -> Expr:
+        if self.v < "5.4" and idx >= 256:
+            return self.const(idx - 256)
+        return self.const(idx) if constant else self.reg(idx)
+
+    def field(self, base: Expr, key: Expr) -> Expr:
+        if key.kind == "literal" and key.text.startswith('"'):
+            name = identifier(key.text[1:-1].encode())
+            if name and name != "global":
+                if (
+                    base.kind == "name"
+                    and base.text == "_ENV"
+                    and name not in self.names.used
+                    and name not in self.outer_names
+                ):
+                    self.names.chunk.bare_globals.add(name)
+                    return Expr("name", name)
+                return Expr("field", name, (base,))
+        return Expr("index", args=(base, key))
+
+    def up(self, n: int) -> Expr:
+        if n >= len(self.ups):
+            self.fail(f"invalid upvalue U{n}")
+        return Expr("name", self.ups[n])
+
+    def close(self, i: Instruction) -> list[Statement]:
+        level = _offset(i)
+        if level < 0:
+            return []
+        return [
+            Statement(
+                "assign", i.pc, (Expr("name", name),), (Expr("table", args=(self.reg(reg),)),)
+            )
+            for reg, name in self.cells.items()
+            if reg >= level
+        ]
+
+    def closure(self, i: Instruction) -> Expr:
+        bound = []
+        references = []
+        parameters: dict[str, str] = {}
+        for u in captures(self.p, self.code, i):
+            if u.index is None:
+                self.fail("unbound upvalue")
+            if not u.instack:
+                bound.append(self.up(u.index).text)
+            elif u.index in self.cells:
+                cell = self.cells[u.index]
+                if cell not in parameters:
+                    parameters[cell] = self.names.allocate(self.names.regs[u.index] + "_ref")
+                bound.append(parameters[cell] + "[1]")
+            else:
+                name = (
+                    self.reg(u.index).text
+                    if u.index in self.spilled
+                    else self.names.capture(i.pc, u.index)
+                )
+                bound.append(name)
+                references.append(Expr("capture", name, reg=u.index, pc=i.pc))
+        function = self.child(self.p.children[i.bx], bound, self.names.used)
+        if not parameters:
+            return Expr("function", function, tuple(references), pc=i.pc)
+        text = (
+            f"(function({', '.join(parameters.values())})\n  return "
+            + function.replace("\n", "\n  ")
+            + f"\nend)({', '.join(parameters)})"
+        )
+        self.wrapped_children.add(i.bx)
+        return Expr("wrapped", text, tuple(references), pc=i.pc)
+
+    def condition(self, i: Instruction) -> Expr:
+        """The test for executing the paired JMP, not for skipping over it."""
+        n = i.name
+        if n in ("TEST", "TESTSET"):
+            test = self.reg(i.a if n == "TEST" else i.b)
+            take = i.k if i.modern else i.c
+        else:
+            take = i.k if i.modern else i.a
+            if not i.modern:
+                left, right = self.rk(i.b), self.rk(i.c)
+            else:
+                left = self.reg(i.a)
+                if n.endswith("I"):
+                    right = Expr("literal", str(float(i.sb)) if i.c else str(i.sb))
+                else:
+                    right = self.rk(i.b, n == "EQK")
+            test = Expr("bin", COMPARE[i.semantic], (left, right))
+        return test if take else invert(test)
+
+    def arithmetic(self, i: Instruction) -> Expr:
+        left = self.rk(i.b)
+        op = BINARY[i.semantic]
+        if i.name in ("SHLI", "SHRI", "ADDI"):
+            right = Expr("literal", str(i.sc))
+        else:
+            right = self.rk(i.c, i.name.endswith("K"))
+        if i.modern:
+            if i.pc + 1 >= len(self.code) or self.code[i.pc + 1].name not in MM:
+                self.fail("missing arithmetic metamethod companion")
+            mm = self.code[i.pc + 1]
+            self.skip.add(mm.pc)
+            # ADDI and SHRI also encode subtractions and left shifts by negated
+            # immediates. The MM instruction records the original operation.
+            if mm.name == "MMBINI":
+                right = Expr("literal", str(mm.sb))
+                if mm.c == 7:
+                    op = "-"
+                elif mm.c == 16:
+                    op = "<<"
+            if mm.k or i.name == "SHLI":
+                left, right = right, left
+        return Expr("bin", op, (left, right))
+
+    def regs(
+        self, start: int, stop: int, write: bool = False, *, loop: bool = False
+    ) -> tuple[Expr, ...]:
+        return tuple(self.reg(r, write, loop=loop) for r in range(start, stop))
+
+    def values(self, start: int, count: int) -> tuple[Expr, ...]:
+        if count >= 0:
+            return self.regs(start, start + count)
+        if self.open_values is None or self.open_values[0] < start:
+            self.fail("open argument list without preceding open result")
+        base, value = self.open_values
+        self.open_values = None
+        return (*self.regs(start, base), value)
+
+    def call(self, i: Instruction) -> Statement | None:
+        pc, a, n = i.pc, i.a, i.name
+        count = i.count
+        if n == "VARARG":
+            if not self.p.flags:
+                self.fail("vararg instruction in a fixed-arity function")
+            expr = Expr("vararg", expand=count != 2)
+        else:
+            args = (self.reg(a), *self.values(a + 1 + self.p.call_gap, i.b - 1))
+            expr = Expr("call", args=args, expand=count != 2 or n == "TAILCALL")
+        if n == "TAILCALL":
+            last = pc
+            if (
+                pc + 1 < len(self.code)
+                and self.code[pc + 1].name == "RETURN"
+                and pc + 1 not in self.targets
+            ):
+                last = pc + 1
+                self.skip.add(last)
+            return Statement("return", pc, rhs=(expr,), last=last)
+        if count == 0:
+            self.open_values = a, expr
+            if self.open_start < 0:
+                self.open_start = pc
+            return None
+        if count == 1:
+            return None if n == "VARARG" else Statement("call", pc, rhs=(expr,))
+        return Statement("assign", pc, self.regs(a, a + count - 1, True), (expr,))
+
+    def setlist(self, i: Instruction) -> Statement:
+        base = i.c
+        last = i.pc
+        if i.modern:
+            if i.k:
+                base += self.code[i.pc + 1].ax << (10 if self.v == "5.5" else 8)
+                last = i.pc + 1
+                self.skip.add(last)
+        else:
+            if not base:
+                extra = self.code[i.pc + 1]
+                base = extra.word if self.v == "5.1" else extra.ax
+                last = i.pc + 1
+                self.skip.add(last)
+            base = (base - 1) * 50
+        base = self.p.list_offsets.get(i.pc, base)
+        if base < 0:
+            self.fail("negative table index")
+        items = self.values(i.a + 1, i.b or -1)
+        return Statement("setlist", i.pc, (self.reg(i.a),), items, base, last=last)
+
+    def for_loop(self, i: Instruction) -> Statement | None:
+        target = i.target
+        if target is None:
+            return None
+        a = i.a
+        if i.name == "FORPREP":
+            last = target - int(i.modern)
+            if last <= i.pc or self.code[last].name != "FORLOOP" or self.code[last].a != a:
+                self.fail("unmatched FORPREP")
+            var = a + (2 if self.v == "5.5" else 3)
+            return Statement("for", i.pc, (self.reg(var, loop=True),), self.regs(a, a + 3), last)
+        call = self.code[target]
+        expected = "TFORLOOP" if self.v == "5.1" else "TFORCALL"
+        if call.name != expected or target <= i.pc or target + 1 >= len(self.code):
+            return None
+        latch = self.code[target + 1]
+        if latch.target != i.pc + 1 or latch.name != ("JMP" if self.v == "5.1" else "TFORLOOP"):
+            return None
+        self.skip.add(target + 1)
+        a = call.a
+        first = a + (4 if self.v == "5.4" else 3)
+        loop = Statement(
+            "forin",
+            i.pc,
+            self.regs(first, first + call.c, loop=True),
+            self.regs(a, a + (4 if i.modern else 3)),
+            target,
+        )
+        if self.v <= "5.3" and self.variant != "normalized":
+            self._legacy_iterator(loop, first, target)
+        return loop
+
+    def _legacy_iterator(self, loop: Statement, first: int, target: int) -> None:
+        """Preserve the excess iterator slots emitted by Lua 5.1 through 5.3.3."""
+        pc = loop.pc
+        if not pc or pc + 1 >= target or not self.folder.output:
+            return
+        previous = self.folder.output[-1]
+        # Discarded varargs have no standalone statement. A folded table or
+        # closure can span several instructions, so use its producing opcode.
+        before = self.code[pc - 1]
+        varargs = before.name == "VARARG" and before.count == 1
+        if not varargs:
+            before = self.code[previous.pc]
+        if (
+            varargs
+            or (before.name == "CALL" and before.c == 1)
+            or before.name in ("SETTABLE", "SETLIST")
+        ):
+            last = before.a
+        elif previous.kind == "assign" and len(previous.rhs) == 1:
+            last = max(self.ssa.writes[previous.pc], default=-1)
+        else:
+            return
+        count = last - first + 1
+        reg = first + len(loop.lhs)
+        body = self.ssa.cfg.blocks[self.ssa.cfg.owner[pc + 1]]
+        if count <= 0 or not any(r in body.live_in for r in range(reg, reg + count)):
+            return
+        # The first local is read from the original slot while its initializer
+        # writes above the surplus slots. Comparisons can precede that write.
+        writes = self.ssa.writes
+        first_write = next((min(writes[p]) for p in range(pc + 1, target) if writes[p]), -1)
+        if first_write != reg + count:
+            return
+        if varargs:
+            extras = (*self.regs(first, last), Expr("vararg", expand=True))
+        elif pc in self.targets or before.name in ("SETTABLE", "SETLIST"):
+            # Keep conditional values and table updates in their original blocks.
+            extras = self.regs(first, last + 1)
+        else:
+            extras = self.regs(first, before.a)
+            if before.name == "LOADNIL":
+                # A nil range may include part of the control tuple.
+                extras += (Expr("literal", "nil"),) * (count - len(extras))
+            else:
+                extras += previous.rhs
+            if before.a >= first:
+                self.folder.output.pop()
+                loop.start = previous.start
+        loop.rhs += extras
+        self.excess_iterators[pc] = reg
+
+    def lift(self, i: Instruction) -> Statement | None:
+        pc, n, a, b, c = i.pc, i.name, i.a, i.b, i.c
+        if pc in self.skip or n == "VARARGPREP":
+            return None
+        if n in ("FORPREP", "TFORPREP", "JMP"):
+            loop = self.for_loop(i)
+            if loop:
+                return loop
+            if n == "JMP":
+                return Statement("jump", pc, dest=i.target, body=self.close(i))
+            self.fail(f"unmatched {n}")
+        if n in ("FORLOOP", "TFORCALL", "TFORLOOP"):
+            if n == "TFORLOOP" and self.v != "5.1":
+                return None
+            # Generic loops pair the iterator call with a separate back edge.
+            return Statement("latch", pc, last=pc if n == "FORLOOP" else pc + 1)
+        if n in TESTS:
+            if pc + 1 >= len(self.code) or self.code[pc + 1].name != "JMP":
+                self.fail("test without jump")
+            branch = self.code[pc + 1]
+            self.skip.add(pc + 1)
+            edge = self.close(branch)
+            if n == "TESTSET":
+                edge.insert(0, Statement("assign", pc, (self.reg(a, True),), (self.reg(b),)))
+            return Statement(
+                "branch",
+                pc,
+                rhs=(self.condition(i),),
+                dest=branch.target,
+                body=edge,
+                last=branch.pc,
+            )
+        if n in ("RETURN", "RETURN0", "RETURN1"):
+            count = {"RETURN0": 0, "RETURN1": 1}.get(n, b - 1)
+            return Statement("return", pc, rhs=self.values(a, count))
+        if n in ("CALL", "TAILCALL", "VARARG"):
+            return self.call(i)
+        if n == "CLOSE":
+            self.folder.output.append(Statement("boundary", pc))
+            self.folder.output.extend(self.close(i))
+            return None
+        if n == "TBC":
+            close_name = self.names.allocate(self.reg(a).text.split("[")[0] + "_close")
+            return Statement("close", pc, (Expr("name", close_name),), (self.reg(a),))
+        if n == "ERRNNIL":
+            label = self.p.constants[i.bx - 1] if i.bx else b"?"
+            msg = b"global '" + (label if isinstance(label, bytes) else b"?") + b"' already defined"
+            test = Expr("bin", "~=", (self.reg(a), Expr("literal", "nil")))
+            call = Expr(
+                "call",
+                args=(
+                    Expr("name", self.names.chunk.builtin("error")),
+                    Expr("literal", literal(msg, self.v)),
+                ),
+            )
+            return Statement("if", pc, rhs=(test,), body=[Statement("call", pc, rhs=(call,))])
+        if n == "SETLIST":
+            return self.setlist(i)
+        if n == "SETUPVAL":
+            return Statement("store", pc, (self.up(b),), (self.reg(a),))
+        if n in ("SETTABLE", "SETTABUP", "SETFIELD", "SETI"):
+            base = self.up(a) if n == "SETTABUP" else self.reg(a)
+            key = (
+                Expr("literal", str(b))
+                if n == "SETI"
+                else self.rk(b, i.modern and n in ("SETFIELD", "SETTABUP"))
+            )
+            return Statement("store", pc, (self.field(base, key),), (self.rk(c, bool(i.k)),))
+        if n == "LOADNIL":
+            lhs = self.regs(a, b + 1 if self.v == "5.1" else a + b + 1, True)
+            return Statement("assign", pc, lhs, (Expr("literal", "nil"),))
+        last = pc
+        if n == "MOVE":
+            value = self.reg(b)
+        elif n in ("LOADI", "LOADF"):
+            value = Expr("literal", str(float(i.sbx)) if n == "LOADF" else str(i.sbx))
+        elif n in ("LOADK", "LOADKX"):
+            if n == "LOADKX":
+                last = pc + 1
+                self.skip.add(last)
+            value = self.const(i.bx if n == "LOADK" else self.code[pc + 1].ax)
+        elif i.semantic == "LOADBOOL":
+            val = n == "LOADTRUE" or (n == "LOADBOOL" and b != 0)
+            value = Expr("literal", "true" if val else "false")
+            if i.target is not None:
+                return Statement("assignjump", pc, (self.reg(a, True),), (value,), i.target)
+        elif n == "GETUPVAL":
+            value = self.up(b)
+        elif n in ("GETGLOBAL", "SETGLOBAL"):
+            label = self.p.constants[i.bx]
+            name = global_identifier(label, self.variant)
+            if name:
+                value = Expr("name", name)
+            elif isinstance(label, bytes):
+                # A LuaJIT name can include high bytes that are not UTF-8.
+                # Resolve the current function's environment, including a
+                # per-function setfenv, and keep the table key byte-exact.
+                get_env = Expr("name", self.names.chunk.builtin("getfenv"))
+                env = Expr("call", args=(get_env, Expr("literal", "1")))
+                value = Expr("index", args=(env, self.const(i.bx)))
+            else:
+                self.fail("Lua 5.1 non-string global name")
+            if n == "SETGLOBAL":
+                return Statement("store", pc, (value,), (self.reg(a),))
+        elif n in ("GETTABLE", "GETTABUP", "GETI", "GETFIELD", "GETVARG", "SELF"):
+            base = self.up(b) if n == "GETTABUP" else self.reg(b)
+            iskey = i.modern and (
+                n in ("GETFIELD", "GETTABUP") or (n == "SELF" and (bool(i.k) or self.v == "5.5"))
+            )
+            key = Expr("literal", str(c)) if n == "GETI" else self.rk(c, iskey)
+            value = self.field(base, key)
+            if n == "SELF":
+                return Statement("self", pc, self.regs(a, a + 2, True), (value, base))
+        elif n == "NEWTABLE":
+            if i.modern:
+                last = pc + 1
+                self.skip.add(last)
+            fields = []
+            next_index = 1
+            for template_key, item in self.p.templates.get(pc, ()):
+                # Nil hash slots are emitted immediately after the constructor.
+                if item is None:
+                    continue
+                entry = Expr("literal", literal(item, self.v))
+                if type(template_key) is int and template_key == next_index:
+                    fields.append(entry)
+                    next_index += 1
+                else:
+                    field_name = (
+                        identifier(template_key) if isinstance(template_key, bytes) else None
+                    )
+                    if field_name:
+                        fields.append(Expr("pair", field_name, (entry,)))
+                    else:
+                        fields.append(
+                            Expr(
+                                "pair", args=(Expr("literal", literal(template_key, self.v)), entry)
+                            )
+                        )
+            value = Expr("table", args=tuple(fields))
+        elif n == "CLOSURE":
+            value = self.closure(i)
+            if self.v == "5.1":
+                last += len(self.p.children[i.bx].upvalues)
+        elif n in UNARY:
+            value = Expr("un", UNARY[n], (self.reg(b),))
+        elif n == "CONCAT":
+            values = self.regs(a, a + b) if i.modern else self.regs(b, c + 1)
+            value = Expr("concat", args=values)
+        elif i.semantic in BINARY:
+            value = self.arithmetic(i)
+            if i.modern:
+                last = pc + 1
+        else:
+            self.fail(f"unsupported standalone {n}")
+        return Statement("assign", pc, (self.reg(a, True),), (value,), last=last)
+
+    def run(self) -> list[Statement]:
+        for i in self.code:
+            self.pc = i.pc
+            if self.open_values is not None and i.name not in (
+                "SETLIST",
+                "CALL",
+                "TAILCALL",
+                "RETURN",
+            ):
+                self.fail("unconsumed open results")
+            stmt = self.lift(i)
+            if stmt is None:
+                continue
+            if self.open_start >= 0:
+                if self.open_values is not None:
+                    self.fail("open result list used by a fixed-arity instruction")
+                stmt.start, self.open_start = self.open_start, -1
+            if i.name == "LOADNIL" and len(stmt.lhs) > 24:
+                # A single assignment with 150+ destinations can exhaust Lua's
+                # register file when mixed with spill-table writes. Nil loads
+                # have no dependent RHS evaluations and can be split safely.
+                for pos in range(0, len(stmt.lhs), 24):
+                    self.folder.add(
+                        Statement("assign", stmt.pc, stmt.lhs[pos : pos + 24], stmt.rhs)
+                    )
+            else:
+                self.folder.add(stmt)
+            if i.pc in self.p.templates:
+                # LuaJIT 2.0 can discard a nil hash key when a template
+                # is recompiled, even if the literal appeared in source.
+                for key, value in self.p.templates[i.pc]:
+                    if value is None:
+                        target = self.field(
+                            self.reg(i.a, True), Expr("literal", literal(key, self.v))
+                        )
+                        self.folder.add(
+                            Statement("store", i.pc, (target,), (Expr("literal", "nil"),))
+                        )
+        if self.open_values:
+            self.fail("unconsumed open results")
+        for stmt in self.folder.output:
+            if (
+                stmt.kind == "assign"
+                and len(stmt.lhs) > 64
+                and len(stmt.rhs) == 1
+                and stmt.rhs[0].expand
+            ):
+                # Evaluate the producer once and index explicitly. This
+                # preserves holes, trailing nils, truncation and padding.
+                packed = Expr("name", self.names.allocate("results"))
+                body = [
+                    Statement(
+                        "assign",
+                        stmt.pc,
+                        (packed,),
+                        (Expr("table", args=stmt.rhs),),
+                        local=True,
+                        start=stmt.start,
+                        last=stmt.last,
+                    )
+                ]
+                for pos in range(0, len(stmt.lhs), 24):
+                    group = stmt.lhs[pos : pos + 24]
+                    values = tuple(
+                        Expr("index", args=(packed, Expr("literal", self.index_text(index))))
+                        for index in range(pos + 1, pos + 1 + len(group))
+                    )
+                    body.append(Statement("assign", stmt.pc, group, values))
+                stmt.kind, stmt.lhs, stmt.rhs, stmt.body = "do", (), (), body
+            if stmt.kind == "self":
+                # VM SELF saves the receiver before performing the field lookup.
+                stmt.lhs, stmt.rhs = stmt.lhs[::-1], stmt.rhs[::-1]
+            if stmt.kind in ("self", "store"):
+                stmt.kind = "assign"
+            if stmt.kind == "setlist":
+                if stmt.dest is not None and stmt.rhs and not stmt.rhs[-1].expand:
+                    # A fixed-length flush needs no global helper. Assignment
+                    # preserves nil holes and commits from right to left.
+                    base = stmt.lhs[0]
+                    stmt.lhs = tuple(
+                        Expr("index", args=(base, Expr("literal", self.index_text(k))))
+                        for k in range(stmt.dest + 1, stmt.dest + len(stmt.rhs) + 1)
+                    )
+                    stmt.kind, stmt.dest = "assign", None
+                    continue
+                if not self.helper:
+                    self.helper = self.names.allocate("append_values")
+                call = Expr(
+                    "call",
+                    args=(
+                        Expr("name", self.helper),
+                        stmt.lhs[0],
+                        Expr(
+                            "literal", self.index_text(stmt.dest) if stmt.dest is not None else "0"
+                        ),
+                        *stmt.rhs,
+                    ),
+                )
+                stmt.kind, stmt.lhs, stmt.rhs, stmt.dest = "call", (), (call,), None
+        return self.folder.output

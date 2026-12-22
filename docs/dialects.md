@@ -1,0 +1,68 @@
+# Embedded Lua layouts and LuaJIT
+
+The package auto-detects the following layouts. No target interpreter is required for normal use. A leading `#!` line ending within the first 4096 bytes is accepted if a complete binary signature immediately follows. The parser measures length and alignment from the signature. A scan can find the same signature at an arbitrary offset.
+
+| Format | Recognition | Handling |
+|---|---|---|
+| Lua 5.1 LNUM | Last header byte is 4 or 8 | Separate signed integer constants with tag 9, plus ordinary Lua numbers. The integer width is independent of `size_t`. |
+| Compact Lua 5.4 | Observed 4/8/8 layout with a zero byte replacing the usual integer and floating-point sentinels | Read little-endian instructions and values, then check the prototype, main upvalue count and all references. Detection is limited to this observed layout. |
+| LuaJIT 2.0 | `1b 4c 4a 01` | Dump revision 1 with its own opcode numbering. |
+| LuaJIT 2.1 | `1b 4c 4a 02` | Dump revision 2 with FR1 and FR2 call frames, both byte orders and optional bit-operation instructions. |
+
+The JSON header field `variant` is `standard`, `lnum32`, `lnum64`, `compact54-le`, `luajit-v1` or `luajit-v2`. LuaJIT listings have a separate `objects` pool for strings, table templates, cdata and child functions. The LuaJIT header flags are retained in `dump_flags`.
+
+## How to inspect a dump
+
+```sh
+luadec --info --json tests/fixtures/dialects/lnum64-debug.luac
+luadec --disasm tests/fixtures/dialects/jit-armv7-debug.luac
+luadec -d --json tests/fixtures/dialects/jit-mips64-strip.luac -o mips.json
+luadec --ssa-dump tests/fixtures/dialects/luajit-fr1-debug.luac
+luadec --annotate tests/fixtures/dialects/luajit-v2.1-debug.luac
+```
+
+```python
+from luadec import decompile, listing, load
+
+chunk = load("tests/fixtures/dialects/jit-mips64-debug.luac")
+assert chunk.is_jit and chunk.header.endian == "big"
+first = listing(chunk)["functions"][0]["instructions"][0]
+print(first["name"], first["operands"], first["roles"])
+print(decompile(chunk))
+```
+
+## Format details
+
+LuaJIT uses little-significance-first base-128 integers, a postorder prototype stream and a zero-length terminator. The first byte in an instruction word is the low eight bits after converting from the dump byte order. The decoder retains both the ABC and AD fields, signed short immediates, biased jumps and the original PC. GC constants are addressed in reverse wire order. Numeric constants can have an extra tag bit. Debug records have variable-width line deltas, terminated upvalue names and compressed local lifetimes.
+
+The native disassembler operates directly on the dump. For SSA and source reconstruction the translator maps LuaJIT operations into the register semantics used by LuaDec, records PC relocations, preserves the FR2 argument gap and handles table templates, open results and captures. A LuaJIT close instruction can branch to an appended copy of a return instruction. The translator reconnects that return to its original expression. The lifted instruction sequence is internal and is never sent to a Lua VM. `--ssa-dump` labels its normalized PC numbering explicitly.
+
+PUC-Lua custom opcode tables and `--lua-version` overrides do not apply to LuaJIT. Unknown instructions retain diagnostic words in listings. Runtime-only trace operations, private dump revisions, non-literal complex cdata and some unusual control flow can be unavailable for source recovery. Recovered FFI literals or newer bitwise syntax require a compatible LuaJIT compiler. The bytecode cannot recreate external environment or upvalue contents.
+
+## Numeric values and global names
+
+LNUM distinguishes integer `2` from floating-point `2.0`. The text listing and reconstructed source retain that distinction. The JSON constant type is `integer` or `number` respectively. The difference can affect arithmetic at large magnitudes.
+
+Lua 5.1 and LuaJIT accept `goto` as a global identifier. LuaJIT also accepts high bytes in identifiers. The emitter can reproduce valid UTF-8 identifiers directly. If a byte sequence cannot round-trip through UTF-8, the recovered code indexes the current function's environment using an escaped byte string. It captures `getfenv` when the chunk begins, so assigning to that global later does not change the lookup. The `byte_global` diagnostic program intentionally contains Latin-1 bytes.
+
+## Reproduction
+
+These optional checks require GCC, Make and GNU patch. Install the main project first. To test the native variants, run the following from the checkout.
+
+```sh
+python tools/build_lua.py --arch x86_64 --version 5.4
+python tools/build_dialects.py
+python tools/check_dialects.py --seeds 150
+```
+
+Add the project's cross toolchains and QEMU to exercise real x86, ARMv7, AArch64 and big-endian MIPS64 LuaJIT binaries.
+
+```sh
+python tools/build_dialects.py --cross
+python tools/check_dialects.py --cross --seeds 150
+python tools/make_dialect_corpus.py
+```
+
+The 32-bit builds use a static i686 build helper. The Linux x86-64 build host must be able to run it. `--offline` on the build command reuses verified archives. `make_dialect_corpus.py` rebuilds the small synthetic fixtures used by pytest. It needs the optional cross builds as well as the standard x86-64 Lua 5.4 build.
+
+The LNUM variants use the published Lua 5.1.5 source plus [OpenWrt's 24.10.0 Lua patches](https://github.com/openwrt/openwrt/tree/v24.10.0/package/utils/lua/patches). The compact 5.4 test uses a deliberately shortened header on a stock compiler output. No claim is made about the identity of its original vendor compiler. The [LuaJIT 2.0](https://github.com/LuaJIT/LuaJIT/tree/d7b8df8edd962bd5acb800c86be5ad88d407bd37/src) and [LuaJIT 2.1](https://github.com/LuaJIT/LuaJIT/tree/b82d612fe6d4d9901e63cb9fb9d7ddd201b03180/src) builds use pinned commits. `toolchains/dialects.json` records every download and SHA-256 digest. `check_dialects.py` compares native opcode names, fields and compiler listings before comparing behavior on trusted and generated cases.

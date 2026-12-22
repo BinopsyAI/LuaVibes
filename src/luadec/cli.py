@@ -1,0 +1,748 @@
+"""Command-line interface. All analysis and extraction is static."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import sys
+import tempfile
+from contextlib import ExitStack
+from dataclasses import asdict, replace
+from pathlib import Path
+from typing import Any
+
+from . import __version__, apply_symbols, disassemble, reconstruct, scan, verify
+from .analysis import dump_ssa
+from .binary.extractor import Embedded, identify
+from .binary.reader import Buffer, mapped
+from .chunk import parse
+from .chunk.header import MAGIC, version_name
+from .errors import LuaError
+from .jit import MAGIC as JIT_MAGIC
+from .opcodes import OpcodeTable
+from .symbols import MissingSymbols, symbol_file
+
+
+def parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="luadec",
+        allow_abbrev=False,
+        description="Statically inspect and decompile Lua 5.1 through 5.5 and LuaJIT 2.0/2.1 bytecode.",
+    )
+    p.add_argument("input", type=Path, nargs="?", help="chunk, binary container or directory")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--dec",
+        dest="mode",
+        action="store_const",
+        const="dec",
+        help="reconstruct Lua source (default)",
+    )
+    mode.add_argument(
+        "-d",
+        "--disasm",
+        "--dis",
+        dest="mode",
+        action="store_const",
+        const="dis",
+        help="disassemble all function prototypes",
+    )
+    mode.add_argument(
+        "--ssa-dump",
+        dest="mode",
+        action="store_const",
+        const="ssa",
+        help="show the control-flow graph, SSA values and lifetimes",
+    )
+    mode.add_argument(
+        "--info", dest="mode", action="store_const", const="info", help="show chunk metadata"
+    )
+    action = p.add_mutually_exclusive_group()
+    action.add_argument("--scan", action="store_true", help="list chunks, including in raw files")
+    action.add_argument(
+        "--extract",
+        action="store_true",
+        help="write embedded .luac files to -o DIR (combine with --dec for source)",
+    )
+    p.add_argument("--offset", type=lambda x: int(x, 0), help="chunk start, decimal or hexadecimal")
+    p.add_argument("-o", "--output", type=Path, help="output file or directory")
+    p.add_argument(
+        "--recursive", action="store_true", help="process chunks and containers in a tree"
+    )
+    p.add_argument("--lua-version", type=version_name, help="override header version (51 to 55)")
+    p.add_argument("--opcode-table", type=Path, help="external opcode mapping")
+    p.add_argument("--annotate", action="store_true", help="add instructions as Lua comments")
+    p.add_argument(
+        "--symbols",
+        type=Path,
+        metavar="DUMP_OR_MAP",
+        help="borrow names and lines from matching bytecode, a JSON map or map directory",
+    )
+    p.add_argument(
+        "--strict",
+        action="store_true",
+        help="decline uncertain reconstruction and require exact results when verifying",
+    )
+    p.add_argument(
+        "--source-map",
+        type=Path,
+        nargs="?",
+        const=True,
+        metavar="PATH",
+        help="save generated-line to original PC mappings (default: append .map.json to -o)",
+    )
+    p.add_argument(
+        "--verify",
+        action="store_true",
+        help="compile recovered text and compare structure without running it",
+    )
+    p.add_argument(
+        "--verify-report",
+        type=Path,
+        metavar="FILE",
+        help="write verification JSON separately and enable --verify",
+    )
+    p.add_argument(
+        "--compiler",
+        type=Path,
+        metavar="PROGRAM",
+        help="trusted luac or LuaJIT executable used for --verify",
+    )
+    p.add_argument(
+        "--verify-timeout",
+        type=float,
+        default=10,
+        metavar="SECONDS",
+        help="time limit for each compiler invocation (default: 10)",
+    )
+    p.add_argument(
+        "--json",
+        action="store_true",
+        help="machine-readable disassembly, metadata or verification report",
+    )
+    p.add_argument("--debug", action="store_true", help="write analysis diagnostics to stderr")
+    p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    return p
+
+
+def _chunks(data: Buffer, args: argparse.Namespace, table: OpcodeTable | None) -> list[Embedded]:
+    kind, regions = identify(data)
+    if args.offset is not None:
+        for start, stop, arch in regions:
+            if start <= args.offset < stop:
+                chunk = parse(data, args.offset, end=stop, version=args.lua_version)
+                return [Embedded(kind, arch, chunk)]
+        raise LuaError("offset is outside the input or its Mach-O slices")
+    if kind in ("Lua", "LuaJIT") and not (args.scan or args.extract):
+        first = parse(data, version=args.lua_version)
+        if all(data.find(sig, first.offset + first.length) < 0 for sig in (MAGIC, JIT_MAGIC)):
+            return [Embedded(kind, None, first)]
+    if kind == "raw" and not (args.scan or args.extract):
+        if args.recursive:
+            return []
+        raise LuaError("unrecognized input, use --scan for raw files or --offset to select a chunk")
+    return list(scan(data, version=args.lua_version, table=table))
+
+
+def _meta(item: Embedded) -> str:
+    h = item.chunk.header
+    source = json.dumps(item.source, ensure_ascii=True) if item.source is not None else "?"
+    bits = f" size_t={h.size_t * 8}" if h.size_t is not None else ""
+    if h.variant != "standard":
+        bits += f" variant={h.variant}"
+    version = item.version if item.chunk.is_jit else f"Lua {item.version}"
+    return (
+        f"{item.container} {item.architecture or '?'} offset={item.offset:#x} "
+        f"length={item.length} {version} {h.endian}-endian{bits} "
+        f"number={h.number_size * 8} stripped={item.chunk.stripped} source={source}"
+    )
+
+
+def _output(path: Path | None, data: str | bytes, source: Path) -> None:
+    if path is None:
+        if isinstance(data, bytes):
+            sys.stdout.buffer.write(data)
+        else:
+            print(data)
+        return
+    _protect(path, (source,))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = data if isinstance(data, bytes) else (data + "\n").encode()
+    if path.is_file() and not path.is_symlink() and path.stat().st_nlink > 1:
+        # Existing reports can be hardlinked duplicates. Replacing only
+        # this directory entry leaves the other results independent.
+        with tempfile.TemporaryDirectory(prefix=".luadec-", dir=path.parent) as tmp:
+            dest = Path(tmp) / "output"
+            dest.write_bytes(payload)
+            dest.chmod(path.stat().st_mode & 0o777)
+            dest.replace(path)
+    else:
+        path.write_bytes(payload)
+
+
+def _write_pair(source: Path, text: str, sidecar: Path, document: str) -> None:
+    """Stage both files before publication, restoring the first on a failed rename."""
+    with ExitStack() as stack:
+        staged = []
+        for dest, body in ((source, text), (sidecar, document)):
+            if dest.is_symlink() or (dest.exists() and not dest.is_file()):
+                raise LuaError(f"expected a regular file for paired output: {dest}")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            scratch = Path(
+                stack.enter_context(tempfile.TemporaryDirectory(prefix=".luadec-", dir=dest.parent))
+            )
+            temp = scratch / "new"
+            temp.write_bytes((body + "\n").encode())
+            if dest.exists():
+                temp.chmod(dest.stat().st_mode & 0o777)
+            staged.append(temp)
+        backup = staged[0].with_name("previous")
+        if source.exists():
+            source.replace(backup)
+        try:
+            staged[0].replace(source)
+            staged[1].replace(sidecar)
+        except OSError:
+            if backup.exists():
+                backup.replace(source)
+            elif not staged[0].exists():
+                source.unlink(missing_ok=True)
+            raise
+
+
+def _prior_report(path: Path, verify_mode: bool) -> bool:
+    """Recognize only prior LuaDec reports when an output is also a tree input."""
+    if path.stat().st_size > 64 * 1024 * 1024:
+        return False
+    try:
+        text = path.read_text(encoding="utf8")
+    except UnicodeError:
+        return False
+    try:
+        rows = json.loads(text)
+    except (ValueError, RecursionError):
+        return (
+            not verify_mode
+            and bool(text.strip())
+            and all(
+                " offset=0x" in line and " length=" in line and " stripped=" in line
+                for line in text.splitlines()
+            )
+        )
+    required = (
+        {"file", "status", "passed", "executed"}
+        if verify_mode
+        else {"file", "offset", "length", "version", "container"}
+    )
+    return isinstance(rows, list) and all(
+        isinstance(row, dict) and required <= row.keys() for row in rows
+    )
+
+
+def _protect(path: Path, sources: tuple[Path, ...]) -> None:
+    for source in sources:
+        if path.resolve() == source.resolve() or (
+            path.exists() and source.exists() and path.samefile(source)
+        ):
+            raise LuaError(f"output would overwrite an input or another output: {source}")
+    if path.is_dir():
+        raise LuaError(f"expected an output file, got directory {path}")
+
+
+def _identity(path: Path) -> tuple[int, int]:
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino
+
+
+class _Batch:
+    """Keep output names distinct from each other and all recursive inputs."""
+
+    def __init__(self, source: Path, output: Path, paths: list[Path], map_root: Path | None):
+        self.output = output
+        self.map_root = map_root
+        self.inputs = {_identity(path) for path in paths}
+        self.occupied: set[Path] = set()
+        # Each input may produce a directory of embedded chunks.
+        # Reserve those names and every parent needed by nested inputs.
+        for path in paths:
+            dest = output / path.relative_to(source)
+            while dest != output and dest not in self.occupied:
+                self.occupied.add(dest)
+                dest = dest.parent
+
+    def destination(self, output: Path, suffix: str) -> Path:
+        def destinations(p: Path) -> set[Path]:
+            names = {p}
+            if self.map_root:
+                names.add(self.map_root / (str(p.relative_to(self.output)) + ".map.json"))
+            return names
+
+        full = Path(str(output) + suffix)
+        candidate = output.with_suffix(suffix) if output.suffix == ".luac" else full
+        serial = 1
+        while True:
+            names = destinations(candidate)
+            if not names & self.occupied and not any(path.is_dir() for path in names):
+                self.occupied.update(names)
+                return candidate
+            if candidate != full and serial == 1:
+                candidate = full
+            else:
+                serial += 1
+                candidate = Path(f"{output}.{serial}{suffix}")
+
+    def check(self, path: Path, root: Path | None = None) -> None:
+        if path.resolve() != (root or self.output).resolve() / path.relative_to(
+            root or self.output
+        ):
+            raise LuaError(f"recursive output follows a symbolic link: {path}")
+        if path.exists() and _identity(path) in self.inputs:
+            raise LuaError(f"recursive output would overwrite an input: {path}")
+
+
+class _Run:
+    """One CLI invocation, including sidecar destinations and verification receipts."""
+
+    def __init__(self, args: argparse.Namespace):
+        self.args = args
+        self.reports: list[dict[str, Any]] = []
+        self.claimed: set[Path] = set()
+        self.report_blocked = False
+        self.inputs = tuple(
+            p for p in (args.input, args.opcode_table, args.symbols, args.compiler) if p is not None
+        )
+        self.protected = self.inputs + ((args.verify_report,) if args.verify_report else ())
+
+    def sidecar(self, path: Path, dest: Path | None, multiple: bool) -> Path | None:
+        a = self.args
+        if not a.source_map:
+            return None
+        if a.source_map is True:
+            if dest is None and (a.recursive or multiple):
+                raise LuaError("batch source maps need a source output directory")
+            return Path(str(dest or path) + ".map.json")
+        root: Path = a.source_map
+        if multiple or a.recursive or a.extract or root.is_dir():
+            if root == Path("-") or root.is_file():
+                raise LuaError("multiple source maps require a directory")
+            if dest is None:
+                raise LuaError("batch source maps need -o DIR")
+            relative = (
+                dest.relative_to(a.output)
+                if a.output and (a.recursive or multiple or a.extract or a.output.is_dir())
+                else Path(dest.name)
+            )
+            return root / (str(relative) + ".map.json")
+        return root
+
+    def check(
+        self,
+        source: Path,
+        dest: Path | None,
+        sidecar: Path | None,
+        batch: _Batch | None,
+        ref: Path | None,
+    ) -> None:
+        forbidden = self.protected + (source,) + ((ref,) if ref else ())
+        paths = [p for p in (dest, sidecar if sidecar != Path("-") else None) if p]
+        if self.args.verify_report:
+            try:
+                _protect(self.args.verify_report, tuple(paths) + ((ref,) if ref else ()))
+            except LuaError:
+                self.report_blocked = True
+                raise
+        if len(paths) == 2:
+            _protect(paths[0], (paths[1],))
+            if paths[0] in paths[1].parents or paths[1] in paths[0].parents:
+                raise LuaError("source and source map paths overlap")
+        for p in paths:
+            _protect(p, forbidden)
+            if batch:
+                root = (
+                    self.args.source_map
+                    if p == sidecar and self.args.source_map is not True
+                    else None
+                )
+                batch.check(p, root)
+            if p.resolve() in self.claimed:
+                raise LuaError(f"duplicate output destination: {p}")
+        self.claimed.update(p.resolve() for p in paths)
+
+    def recover(
+        self,
+        item: Embedded,
+        table: OpcodeTable | None,
+        receipt: dict[str, Any],
+        outputs: tuple[Path, ...],
+    ) -> tuple[str, dict[str, Any] | None]:
+        a = self.args
+        result = reconstruct(
+            item.chunk, table=table, annotate=a.annotate, source_map=bool(a.source_map or a.verify)
+        )
+        receipt["diagnostics"] = [asdict(d) for d in result.diagnostics]
+        receipt["source_sha256"] = hashlib.sha256((result.source + "\n").encode()).hexdigest()
+        if a.strict:
+            receipt["status"] = "refused"
+            result.require_strict()
+        if a.verify:
+            check = verify(
+                item.chunk,
+                result,
+                compiler=a.compiler,
+                timeout=a.verify_timeout,
+                table=table,
+                protected=outputs,
+            )
+            receipt.update(check.as_dict())
+            if check.compiler and a.verify_report:
+                try:
+                    _protect(a.verify_report, (Path(check.compiler),))
+                except LuaError:
+                    self.report_blocked = True
+                    raise
+            if not check.passed:
+                raise LuaError(f"verification {check.status}: {check.message}")
+            if a.strict and check.status != "exact":
+                receipt["status"] = "refused"
+                receipt["comparison"] = check.status
+                raise LuaError("strict verification requires matching executable fields")
+            if not a.json:
+                print(
+                    f"luadec: {receipt['file']} {item.offset:#x}: {check.status}: {check.message}",
+                    file=sys.stderr,
+                )
+        if a.debug or a.strict or a.verify or a.source_map or a.symbols:
+            for issue in result.diagnostics:
+                if issue.severity == "warning" or a.debug:
+                    print(f"luadec: {receipt['file']} {item.offset:#x}: {issue}", file=sys.stderr)
+        if result.source_map is not None:
+            result.source_map["file"] = receipt["file"]
+            if a.verify:
+                result.source_map["verification"] = check.as_dict()
+        return result.source, result.source_map
+
+    def finish(self) -> None:
+        a = self.args
+        if a.verify and (a.json or a.verify_report):
+            value: Any = self.reports
+            if not a.recursive and len(self.reports) == 1:
+                value = self.reports[0]
+            text = json.dumps(value, indent=2, allow_nan=False)
+            if a.verify_report and not self.report_blocked:
+                _protect(a.verify_report, self.inputs)
+                if a.verify_report.resolve() in self.claimed:
+                    raise LuaError("verification report would overwrite another result")
+                _output(a.verify_report, text, a.input)
+            if a.json:
+                print(text)
+
+
+def _process(
+    path: Path,
+    run: _Run,
+    table: OpcodeTable | None,
+    output: Path | None,
+    records: list[dict[str, Any]],
+    batch: _Batch | None = None,
+) -> int:
+    args = run.args
+    with mapped(path) as data:
+        items = _chunks(data, args, table)
+        if args.debug:
+            print(f"{path}: {len(data)} bytes, {len(items)} chunks", file=sys.stderr)
+            for item in items:
+                print(_meta(item), file=sys.stderr)
+        if args.scan or args.mode == "info":
+            for item in items:
+                records.append(dict(file=str(path), **item.metadata(), text=_meta(item)))
+            return len(items)
+        if not items:
+            if args.recursive:
+                return 0
+            raise LuaError("no valid Lua chunks found")
+        mode = args.mode or ("extract" if args.extract else "dec")
+        multiple = len(items) > 1
+        directory = (
+            args.extract
+            or multiple
+            or (not args.recursive and output is not None and output.is_dir())
+        )
+        if (
+            multiple
+            and not (args.verify and args.json and output is None)
+            and (
+                output is None
+                or output.is_file()
+                or (
+                    not output.exists()
+                    and output.suffix
+                    and not args.recursive
+                    and not args.extract
+                )
+            )
+        ):
+            raise LuaError(
+                "multiple chunks, select --offset or specify an output directory with -o"
+            )
+        suffix = (
+            ".json"
+            if args.json and mode == "dis"
+            else {"dis": ".dis.txt", "ssa": ".ssa.txt", "dec": ".lua", "extract": ".luac"}[mode]
+        )
+        if batch is not None and output is not None and not directory:
+            output = batch.destination(output, suffix)
+        failures = []
+        for item in items:
+            dest = output
+            if directory and output is not None:
+                tag = item.version.replace(".", "").lower().replace(" ", "_")
+                dest = output / f"chunk_{item.offset:08x}_{tag}{suffix}"
+            receipt: dict[str, Any] = dict(
+                file=str(path),
+                offset=item.offset,
+                version=item.version,
+                chunk_sha256=item.chunk.sha256,
+                passed=False,
+                executed=False,
+                status="failed",
+            )
+            if args.verify:
+                run.reports.append(receipt)
+            try:
+                chunk = item.chunk
+                ref = None
+                if args.symbols:
+                    try:
+                        ref = symbol_file(args.symbols, chunk)
+                    except MissingSymbols:
+                        if args.strict or not (args.recursive or multiple):
+                            raise
+                        receipt["symbols"] = None
+                        if args.debug:
+                            print(f"luadec: {path}: no matching symbol file", file=sys.stderr)
+                sidecar = run.sidecar(path, dest, multiple)
+                run.check(path, dest, sidecar, batch, ref)
+                if ref is not None:
+                    chunk = apply_symbols(chunk, ref, table=table)
+                    item = replace(item, chunk=chunk)
+                    assert chunk.symbols
+                    receipt["symbols"] = asdict(chunk.symbols)
+                    print(
+                        f"luadec: {path} {item.offset:#x}: candidate symbols from {ref}",
+                        file=sys.stderr,
+                    )
+                result: str | bytes
+                doc = None
+                if mode == "extract":
+                    result = bytes(data[item.offset : item.offset + item.length])
+                elif mode == "dis":
+                    result = disassemble(chunk, table=table, as_json=args.json)
+                elif mode == "ssa":
+                    result = dump_ssa(chunk, table)
+                else:
+                    result, doc = run.recover(
+                        item,
+                        table,
+                        receipt,
+                        tuple(p for p in (path, ref, dest, sidecar, args.verify_report) if p),
+                    )
+                if sidecar is not None and doc is not None:
+                    map_text = json.dumps(doc, indent=2, allow_nan=False)
+                    if dest is not None and sidecar != Path("-"):
+                        assert isinstance(result, str)
+                        _write_pair(dest, result, sidecar, map_text)
+                        continue
+                    if sidecar == Path("-") and dest is not None:
+                        _output(dest, result, path)
+                        _output(None, map_text, path)
+                        continue
+                    _output(sidecar, map_text, path)
+                if not (dest is None and args.verify and args.json):
+                    _output(dest, result, path)
+            except (OSError, ValueError, OverflowError) as exc:
+                if receipt.get("passed") and receipt["status"] != "refused":
+                    receipt["status"] = "output-error"
+                receipt.update(passed=False, message=str(exc))
+                if not multiple:
+                    raise
+                failures.append(f"offset {item.offset:#x}: {exc}")
+        if failures:
+            raise LuaError("\n".join(failures))
+        return len(items)
+
+
+def main(argv: list[str] | None = None) -> int:
+    cli = parser()
+    args = cli.parse_args(argv)
+    if args.input is None and isinstance(args.source_map, Path):
+        args.input, args.source_map = args.source_map, True
+    if args.input is None:
+        cli.error("an input is required")
+    metadata = args.scan or args.mode == "info"
+    args.verify = bool(args.verify or args.verify_report)
+    dec = not metadata and (args.mode == "dec" or (args.mode is None and not args.extract))
+    if not dec and (args.source_map or args.strict or args.verify):
+        cli.error("--source-map, --strict and --verify require source reconstruction")
+    if args.symbols and (metadata or (args.extract and not args.mode)):
+        cli.error("--symbols requires decompilation, disassembly or SSA output")
+    if args.compiler and not args.verify:
+        cli.error("--compiler requires --verify")
+    if not 0 < args.verify_timeout <= 600:
+        cli.error("--verify-timeout must be positive and at most 600 seconds")
+    if args.source_map == Path("-") and (
+        not args.output or args.json or args.recursive or args.extract
+    ):
+        cli.error("--source-map - requires a single source output file with -o")
+    if args.verify_report and args.verify_report.is_dir():
+        cli.error("--verify-report requires a file")
+    if args.scan and args.mode not in (None, "info"):
+        cli.error("--scan lists metadata, use --extract for other modes")
+    if args.extract and (not args.output or metadata):
+        cli.error("--extract requires -o DIR and cannot be combined with --info")
+    if args.annotate and (
+        metadata or args.mode not in (None, "dec") or (args.extract and not args.mode)
+    ):
+        cli.error("--annotate requires decompilation")
+    if args.json and not (metadata or args.mode == "dis" or args.verify):
+        cli.error("--json requires --disasm, --scan, --info or --verify")
+    if args.recursive and not args.input.is_dir():
+        cli.error("--recursive requires an input directory")
+    if (
+        args.recursive
+        and not metadata
+        and not args.output
+        and not (args.verify and args.json and not args.source_map)
+    ):
+        cli.error("--recursive requires -o DIR")
+    if args.recursive and args.output and args.input.resolve() == args.output.resolve():
+        cli.error("the input and output directories must be distinct")
+    if args.recursive and args.offset is not None:
+        cli.error("--offset requires a single input")
+    if (
+        args.output
+        and args.output.is_file()
+        and (args.extract or (args.recursive and not metadata))
+    ):
+        cli.error("output must be a directory")
+    run = _Run(args)
+    try:
+        if args.verify_report:
+            extra_paths = []
+            if args.output:
+                extra_paths.append(args.output)
+            if isinstance(args.source_map, Path) and args.source_map != Path("-"):
+                extra_paths.append(args.source_map)
+            if args.source_map is True and not args.recursive:
+                extra_paths.append(Path(str(args.output or args.input) + ".map.json"))
+            _protect(args.verify_report, (*run.inputs, *extra_paths))
+        table = OpcodeTable.read(args.opcode_table) if args.opcode_table else None
+        records: list[dict[str, Any]] = []
+        found = failures = 0
+        if args.recursive:
+            exclude = None
+            if (
+                not metadata
+                and args.output
+                and args.output.resolve().is_relative_to(args.input.resolve())
+            ):
+                exclude = args.output.resolve()
+            maps_root = None
+            if isinstance(args.source_map, Path):
+                if args.source_map.is_file() or args.input.resolve().is_relative_to(
+                    args.source_map.resolve()
+                ):
+                    cli.error("recursive maps require a separate directory")
+                if args.source_map.resolve().is_relative_to(args.input.resolve()):
+                    maps_root = args.source_map.resolve()
+            paths = sorted(
+                p
+                for p in args.input.rglob("*")
+                if not p.is_symlink()
+                and p.is_file()
+                and not (exclude and p.resolve().is_relative_to(exclude))
+                and not (maps_root and p.resolve().is_relative_to(maps_root))
+            )
+            report = args.output if metadata else args.verify_report
+            if report and report.is_file():
+                identity = _identity(report)
+                for p in paths:
+                    if _identity(p) == identity and (
+                        p.absolute() != report.absolute() or not _prior_report(p, args.verify)
+                    ):
+                        raise LuaError("report would overwrite a recursive input")
+            map_root = args.output if args.source_map is True else args.source_map
+            batch = (
+                None
+                if metadata or not args.output
+                else _Batch(args.input, args.output, paths, map_root)
+            )
+            for path in paths:
+                out = args.output / path.relative_to(args.input) if args.output else None
+                before = len(run.reports)
+                try:
+                    found += _process(path, run, table, out, records, batch)
+                except (OSError, ValueError, OverflowError) as exc:
+                    if args.verify and len(run.reports) == before:
+                        run.reports.append(
+                            dict(
+                                file=str(path),
+                                status="failed",
+                                message=str(exc),
+                                passed=False,
+                                executed=False,
+                            )
+                        )
+                    print(f"luadec: {path}: {exc}", file=sys.stderr)
+                    failures += 1
+        else:
+            try:
+                found = _process(args.input, run, table, args.output, records)
+            except (OSError, ValueError, OverflowError) as exc:
+                if args.verify and not run.reports:
+                    run.reports.append(
+                        dict(
+                            file=str(args.input),
+                            status="failed",
+                            message=str(exc),
+                            passed=False,
+                            executed=False,
+                        )
+                    )
+                run.finish()
+                raise
+        run.finish()
+        if not found and not args.scan and not failures:
+            raise LuaError("no valid Lua chunks found")
+        if metadata:
+            if (
+                args.output is not None
+                and args.output.exists()
+                and any(args.output.samefile(row["file"]) for row in records)
+            ):
+                raise LuaError("metadata output would overwrite an input")
+            if args.json:
+                for record in records:
+                    del record["text"]
+                obj = (
+                    records[0]
+                    if args.mode == "info"
+                    and not args.scan
+                    and not args.recursive
+                    and len(records) == 1
+                    else records
+                )
+                text = json.dumps(obj, indent=2)
+            else:
+                text = "\n".join(
+                    (r["file"] + " " if args.recursive else "") + r["text"] for r in records
+                )
+            _output(args.output, text, args.input)
+        return 1 if failures else 0
+    except (OSError, ValueError, OverflowError) as exc:
+        print(f"luadec: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,242 @@
+"""Pruned iterated dominance-frontier SSA, liveness and value propagation."""
+
+from __future__ import annotations
+
+from collections import defaultdict, deque
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from typing import TypeAlias
+
+from ..chunk.header import Header
+from ..chunk.prototype import Constant, Local, Prototype
+from ..errors import LuaError
+from ..opcodes import OpcodeTable
+from .cfg import Graph, graph
+from .constants import FOLDABLE, evaluate, same
+
+Value: TypeAlias = tuple[int, int]
+
+
+@dataclass(slots=True)
+class Phi:
+    reg: int
+    value: Value
+    incoming: dict[int, Value] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class SSA:
+    cfg: Graph
+    phis: dict[int, dict[int, Phi]]
+    reads: list[dict[int, Value]]
+    writes: list[dict[int, Value]]
+    uses: dict[Value, list[int]]
+    lifetimes: dict[Value, tuple[int, int]]
+    constants: dict[Value, Constant]
+    entries: dict[tuple[int, int], Value]
+
+
+def _liveness(g: Graph) -> None:
+    use: dict[int, set[int]] = {}
+    kill: dict[int, set[int]] = {}
+    for v, b in g.blocks.items():
+        use[v], kill[v] = set(), set()
+        for pc in range(b.start, b.stop):
+            use[v].update(set(g.effects[pc].reads) - kill[v])
+            kill[v].update(g.effects[pc].writes)
+    todo = deque(reversed(g.blocks))
+    queued = set(todo)
+    while todo:
+        v = todo.popleft()
+        queued.remove(v)
+        block = g.blocks[v]
+        block.live_out = set().union(*(g.blocks[s].live_in for s in block.successors))
+        new = use[v] | (block.live_out - kill[v])
+        if new != block.live_in:
+            block.live_in = new
+            for p in block.predecessors:
+                if p not in queued:
+                    todo.append(p)
+                    queued.add(p)
+
+
+def _place(g: Graph) -> dict[int, dict[int, Phi]]:
+    fronts: dict[int, set[int]] = defaultdict(set)
+    defs: dict[int, set[int]] = defaultdict(set)
+    budget = 2_000_000
+    for v in g.idom:
+        b = g.blocks[v]
+        for pc in range(v, b.stop):
+            for reg in g.effects[pc].writes:
+                defs[reg].add(v)
+        previous = [p for p in b.predecessors if p in g.idom]
+        if len(previous) > 1 or (previous and v == 0):
+            for p in previous:
+                while p != g.idom[v]:
+                    if v in fronts[p]:
+                        break
+                    fronts[p].add(v)
+                    p = g.idom[p]
+                    budget -= 1
+                    if budget < 0:
+                        raise LuaError("dominance frontier limit exceeded")
+                if v == 0:
+                    fronts[0].add(0)
+    phis: dict[int, dict[int, Phi]] = {v: {} for v in g.idom}
+    for reg, starts in sorted(defs.items()):
+        work = list(starts)
+        while work:
+            for v in fronts[work.pop()]:
+                if reg in g.blocks[v].live_in and reg not in phis[v]:
+                    phis[v][reg] = Phi(reg, (reg, -1))
+                    if v not in starts:
+                        work.append(v)
+    return phis
+
+
+def _propagate(p: Prototype, ssa: SSA, captured: set[int], header: Header | None) -> None:
+    """Only fold exact, portable values. Captured slots can change across calls."""
+    constants = ssa.constants
+    copies: dict[Value, list[Value]] = defaultdict(list)
+    pending: dict[Value, list[int]] = defaultdict(list)
+    merges: dict[Value, list[Phi]] = defaultdict(list)
+    for phis in ssa.phis.values():
+        for phi in phis.values():
+            if phi.reg not in captured:
+                for value in phi.incoming.values():
+                    merges[value].append(phi)
+    for pc, i in enumerate(ssa.cfg.code):
+        for reg, value in ssa.writes[pc].items():
+            if reg in captured:
+                continue
+            n = i.name
+            if n in ("LOADK", "LOADKX"):
+                constant_index = ssa.cfg.effects[pc].constants[0]
+                if constant_index not in p.extended_literals:
+                    constants[value] = p.constants[constant_index]
+            elif n == "LOADI":
+                constants[value] = i.sbx
+            elif n == "LOADF":
+                constants[value] = float(i.sbx)
+            elif n == "LOADNIL":
+                constants[value] = None
+            elif i.semantic == "LOADBOOL":
+                constants[value] = bool(i.b) if n == "LOADBOOL" else n == "LOADTRUE"
+            elif n == "MOVE":
+                copies[ssa.reads[pc][i.b]].append(value)
+            elif n == "JMP" and pc and ssa.cfg.code[pc - 1].name == "TESTSET":
+                copies[ssa.reads[pc][ssa.cfg.code[pc - 1].b]].append(value)
+            elif i.semantic in FOLDABLE:
+                for arg in ssa.reads[pc].values():
+                    pending[arg].append(pc)
+    queue = deque(constants)
+    while queue:
+        value = queue.popleft()
+        for dest in copies.get(value, ()):
+            constants[dest] = constants[value]
+            queue.append(dest)
+        for pc in pending.get(value, ()):
+            inputs = ssa.reads[pc]
+            i = ssa.cfg.code[pc]
+            result = ssa.writes[pc][i.a]
+            if result in constants or not all(v in constants for v in inputs.values()):
+                continue
+            registers = {r: constants[v] for r, v in inputs.items()}
+            folded = evaluate(i, registers, p.constants, header)
+            if folded is not None:
+                constants[result] = folded
+                queue.append(result)
+        for phi in merges.get(value, ()):
+            if phi.value in constants:
+                continue
+            c = constants[value]
+            if all(v in constants and same(c, constants[v]) for v in phi.incoming.values()):
+                constants[phi.value] = c
+                queue.append(phi.value)
+
+
+def local_slots(p: Prototype) -> Iterator[tuple[int, Local]]:
+    """Map debug records to stack slots using Lua's active-local ordering."""
+    active: list[int] = []
+    for var in p.locals:
+        active = [end for end in active if end > var.start]
+        reg = len(active)
+        if reg >= p.stack and var.start < var.end:
+            raise LuaError("more active locals than stack slots")
+        if reg < p.stack:
+            yield reg, var
+        if var.start < var.end:
+            active.append(var.end)
+
+
+def analyze(
+    p: Prototype, version: str, table: OpcodeTable | None = None, *, header: Header | None = None
+) -> SSA:
+    """Supply the header for numeric-layout-specific constant propagation."""
+    g = graph(p, version, table)
+    _liveness(g)
+    phis = _place(g)
+    children: dict[int, list[int]] = defaultdict(list)
+    for v, parent in g.idom.items():
+        if v != parent:
+            children[parent].append(v)
+    reads: list[dict[int, Value]] = [{} for _ in g.code]
+    writes: list[dict[int, Value]] = [{} for _ in g.code]
+    uses: dict[Value, list[int]] = defaultdict(list)
+    lifetime: dict[Value, tuple[int, int]] = {}
+    serial = [0] * p.stack
+    active = [[(reg, 0)] for reg in range(p.stack)]
+    captured: set[int] = set()
+    entries: dict[tuple[int, int], Value] = {}
+    starts: dict[int, list[int]] = defaultdict(list)
+    for reg, local in local_slots(p):
+        starts[local.start].append(reg)
+
+    def define(reg: int, pc: int) -> Value:
+        serial[reg] += 1
+        value = reg, serial[reg]
+        active[reg].append(value)
+        lifetime[value] = pc, pc
+        return value
+
+    def use(reg: int, pc: int) -> Value:
+        value = active[reg][-1]
+        uses[value].append(pc)
+        start, end = lifetime.get(value, (0, pc))
+        lifetime[value] = min(start, pc), max(end, pc)
+        return value
+
+    for reg, phi in phis[0].items():
+        phi.incoming[-1] = use(reg, 0)
+    # Explicit enter/exit events avoid consuming Python frames for long CFGs.
+    stack: list[tuple[int, list[int] | None]] = [(0, None)]
+    while stack:
+        v, pushed = stack.pop()
+        if pushed is not None:
+            for reg in pushed:
+                active[reg].pop()
+            continue
+        block = g.blocks[v]
+        pushed = []
+        for reg, phi in phis[v].items():
+            phi.value = define(reg, v)
+            pushed.append(reg)
+        for pc in range(v, block.stop):
+            for reg in starts.get(pc, ()):
+                entries[pc, reg] = active[reg][-1]
+            e = g.effects[pc]
+            if g.code[pc].name == "CLOSURE":
+                captured.update(e.reads)
+            for reg in e.reads:
+                reads[pc][reg] = use(reg, pc)
+            for reg in e.writes:
+                writes[pc][reg] = define(reg, pc)
+                pushed.append(reg)
+        for s in block.successors:
+            for reg, phi in phis[s].items():
+                phi.incoming[v] = use(reg, block.stop - 1)
+        stack.append((v, pushed))
+        stack.extend((child, None) for child in reversed(children[v]))
+    ssa = SSA(g, phis, reads, writes, dict(uses), lifetime, {}, entries)
+    _propagate(p, ssa, captured, header)
+    return ssa

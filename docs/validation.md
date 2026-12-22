@@ -1,0 +1,113 @@
+# Validation
+
+The validation programs only execute pinned, reviewed Lua sources and generated programs from a fixed grammar. The analysis package does not import the build tools. Never put arbitrary samples into the trusted manifest.
+
+## Commands
+
+Run from the project root after the [build steps](build.md).
+
+```sh
+pytest
+python tools/validate.py --arch armv7,aarch64
+python tools/validate.py --arch x86_64 --version 5.5
+python tools/validate.py --cross-architecture
+python tools/validate.py --all
+python tools/check_references.py --offline
+python tools/check_numeric.py
+python tools/check_large_chunks.py
+python tools/stress.py --seeds 1000
+python tools/check_upstream.py
+python tools/check_releases.py
+python tools/build_dialects.py --cross
+python tools/check_dialects.py --cross --seeds 150
+python tools/check_recovery.py --dialects --matrix
+python tools/make_edge_pack.py
+```
+
+Omit `--offline` on the first independent compiler run to populate the additional archive cache. `--all` includes cross-architecture validation. The separate `--cross-architecture` invocation also defaults to all targets and can be combined with `--arch` to check a smaller set. A selected subset is useful for iteration and cannot satisfy `tools/package_release.py`.
+
+See the [recovery guide](recovery.md) for verification and line-map semantics. See the [0.2.1 review](review-0.2.1.md) for the behavior covered by the additional regressions.
+
+## What counts as passing
+
+1. Verify the official archive hashes and compare every ordinal, name and instruction mode to the pinned `lopcodes.c`. Require every mnemonic to appear in the test listings for each producer and version.
+2. Require the matching GCC, static Python, `lua`, `luac`, library and headers. Inspect the ELF class, encoding and machine, compare build hashes and run both Lua tools. Check Python version, pointer width and byte order inside the target interpreter.
+3. Compile all applicable trusted fixtures twice, with line/local metadata and with `-s`. Save the chunks, original stdout and stderr, and normalized `luac -p -l -l` results. Compare PC, line, mnemonic and numeric operands, omitting pointer addresses and presentation-specific comments.
+4. Run the unit, container and CLI tests under each target Python. The launcher invokes the CLI module separately with the target runner so QEMU works without a host binfmt registration. A missing tool or skipped target test fails the run.
+5. Parse, disassemble and decompile each producer's files with its own target Python. Recompile the recovered text with that producer's compiler and run the resulting trusted chunk under the matching Lua VM. Require successful exits and identical standard output and standard error.
+6. Run every other target Python on those same chunks. Each must match the producer's compiler listing and generate byte-identical disassembly, source and source maps. Equal outputs share the producer's runtime comparison.
+7. Reject a change to the implementation, tools, tests or fixtures while the matrix is running. Save results to `artifacts/validation/all/report.json`. Only a report with `status` equal to `passed` is a completed run.
+
+The full grid has 35 local architecture/version combinations and 245 ordered producer/consumer/version combinations, including the local ones. The fixture counts below include both debug modes.
+
+| Version | Opcodes | Cases per producer |
+|---|---:|---:|
+| Lua 5.1 | 38 | 130 |
+| Lua 5.2 | 40 | 136 |
+| Lua 5.3 | 47 | 146 |
+| Lua 5.4 | 83 | 158 |
+| Lua 5.5 | 85 | 162 |
+| **Total** | **293** | **732** |
+
+This gives 5,124 runtime comparisons and 35,868 target analyses. Each comparison covers the paths the fixture exercises. For example, a function defined but never called can still have its instructions checked and its recovered source compiled.
+
+## Test inputs
+
+- `tests/fixtures/trusted.json` pins the supported minimum version and SHA-256 of each executable source. `tools/validate.py` checks the file path and digest before any interpreter invocation. Runtime commands use an isolated working directory, explicit input, timeouts, CPU and virtual memory limits, bounded output files and disabled core dumps. These resource limits are for test reliability and do not make untrusted Lua safe to run.
+- `runtime/` and `reference/` contain adaptations from the Pascal project's runtime and edge cases. Changes include supplying missing example globals, replacing address and elapsed-time prints with deterministic observations, calling returned functions, shortening the Life run and making printed iteration order reproducible. [NOTICE](../NOTICE) gives the original commit and license.
+- `features/` contains additional cases for integer bounds, float representations, embedded NULs, closure lifetimes, control flow, metamethod argument order, varargs, multiple results and resource closing. A small extended-constant case is deliberate. For Lua 5.2 and later `tools/extended.py` replaces two adjacent loads in the reviewed fixture with a legal `LOADKX` and `EXTRAARG` referencing the same live constant. This exercises the large-index encoding without shipping hundreds of thousands of constants. The matching compiler lists the resulting instructions.
+- `bytecode/shopcommon.luac` is a source-less sample. Tests compare its 818 instruction rows to the stored Lua 5.1 listing and validate its pinned digest. They do not run the sample or claim source-level behavioral equivalence.
+- `chunks/` holds a small 70-file ABI corpus and SHA-256 digests of normalized compiler listings. `python tools/make_corpus.py` rebuilds it from `features/numeric.lua` after all compilers are built.
+- `containers/` holds actual ELF, PE and Mach-O images, including a two-slice universal file. Each thin image carries two valid chunks with different byte orders and one false signature. `python tools/make_containers.py` rebuilds them with GCC, Clang, `lld-link` and `ld64.lld`. The container tests read the resulting files statically.
+- `tools/stress.py` generates bounded boolean expressions, nested conditionals, table constructors, loops, closures with mutable captured values and functions returning multiple results. A trace function records operand evaluation order. A run with 1,000 seeds compares 60,000 outputs across the five native Lua releases and both debug modes.
+
+## What the tests catch
+
+An output can compile while omitting a function or moving an observable operation. The register-pressure cases explicitly compare the child function count and retain an otherwise unreachable string. The loop and boolean cases record calls in order. Wide assignments use up to 195 results, nil holes, and a counter that must be incremented exactly once. Additional probes cover 200 parameters and closures at the 60 or 255 upvalue limit. The large-input probe also checks the returned values at batch boundaries. The bytecode-only corpus lets these checks run independently of any user files.
+
+## Recovery checks
+
+`python tools/check_recovery.py` checks the architecture fixtures. Add `--dialects` after building the optional compilers and `--matrix` after the full matrix run. The complete set covers 822 inputs, checks both plain and annotated maps and validates their offsets and line tables. The debug pairs are tested as both a binary reference and a serialized symbol map. The report separates exact and structural comparisons and strict refusals. The target workers also check source-map digests for every producer and consumer pair.
+
+## Additional compiler checks
+
+- `tools/check_upstream.py` downloads five [official Lua test archives](https://www.lua.org/tests/) and checks their published SHA-256 hashes. It compiles all 146 Lua source files with and without debugging information, compares the decoded instruction sequences and recompiles the output. It never runs the downloaded programs. The suites used are 5.1, 5.2.2, 5.3.4, 5.4.9 and 5.5.1.
+- `tools/check_releases.py` builds the 30 [official releases](https://www.lua.org/ftp/) from 5.1 through 5.5.1 listed in `toolchains/official.json`. It checks each release against its own compiler and interpreter. Lua 5.4.0 through 5.4.3 omit the k suffix for RETURN and TAILCALL in their listings. The comparison adapts the displayed suffix only. Runtime errors are compared explicitly and recorded separately from normal execution. In both debug modes 5.4.3 and 5.4.4 report the same iterator-close error on the original and recovered `iteration_close_54` program.
+- The [dialect checks](dialects.md) include real LNUM and LuaJIT dumps and a synthetic compact Lua 5.4 preamble. The ordinary PUC-Lua grid remains a separate release requirement.
+- The focused regression programs use high register numbers, long debug lifetimes, live phi inputs at a final instruction, unreachable closures, threaded loop exits, and variable-length result lists. `tools/edge_programs.py` generates wide assignments with nil holes to expose truncation or re-evaluation.
+
+## Portable example archive
+
+The [edge-case walkthrough](edge-cases.md) identifies individual instruction sequences, expected outputs and failure modes.
+
+After running the build and release checks above, `python tools/make_edge_pack.py` assembles `dist/luadec-0.3.0-edge-cases.zip`. It pairs each compiled input with a source fixture, an instruction listing, recovered Lua and the output of the original program. It verifies those outputs against the recompiled source before packaging. Its TSV index maps each case name to its directory and records compiler configuration, byte order, format, size and SHA-256.
+
+The collection uses 30 x86-64 Lua releases, 30 additional PUC-Lua architecture/version combinations, seven LuaJIT configurations, two LNUM layouts and one synthetic compact header. The count is per producer and debug setting. Multiple compilers can emit identical bytes. The source comes from reviewed fixtures and fixed generators. No external firmware is included.
+
+## Large stock chunks
+
+`python tools/check_large_chunks.py` uses the unmodified native compilers to generate table constructors that exceed the short instruction encodings. It exercises the raw Lua 5.1 `SETLIST` continuation, and actual `LOADKX` instructions on 5.2 through 5.5. The largest input has 262,151 distinct table elements. The script compares compiler listings, recompiles recovered source and checks both length and selected elements. This standalone stress check needs more time and memory than the compact extended-constant fixture used throughout the target grid.
+
+## Revision checks
+
+The matrix and the optional validation tools record SHA-256 hashes of the code, harness, tests, fixtures and pinned input manifests. The matrix also checks the packaged Python and Lua trees before and after the run, including library files and executable permissions. The packager repeats those checks. Generated bytecode caches are excluded from both the fingerprint and the archive. The release packager checks the wheel and source archive against the working tree and excludes optional reports from other revisions. In the independent compiler, alternate numeric and large-input reports, the per-configuration data is under `results`. The adjacent `source_sha256` field identifies the tested files. The example archive records the same inputs in `revision.json`.
+
+## Alternate numeric layouts
+
+`python tools/check_numeric.py` builds temporary 32-bit-number variants for ARMv7 and big-endian PowerPC64 from the pinned source cache. Lua 5.1 and 5.2 use a float configuration. Lua 5.3 onward also use 32-bit Lua integers. The tool compares real debug and stripped compiler listings, recompiles recovered output and checks behavior on each target. It leaves the standard toolchain artifacts intact.
+
+## Independent references
+
+`tools/check_references.py` uses a separate compiler from each of [Debian](https://packages.debian.org/) and [LuaBinaries](https://luabinaries.sourceforge.net/) for each minor version. It verifies the downloaded archives against `toolchains/references.json` and uses only the compiler member. For each applicable fixture it compares the disassembly and recompiles the reconstructed source. These compiler-only checks are additional to the local and QEMU behavioral checks. Linux x86-64 and GNU `ar` are required.
+
+## Development checks
+
+```sh
+pytest tests/unit tests/integration
+pytest tests/regression
+ruff check src tools tests
+ruff format --check src tools tests
+mypy src tools
+```
+
+The first command works with the checked-in corpus without a Lua build. The regression tests require the pinned x86-64 tools and the official source archive cache. Run `python tools/build_dialects.py` to include all optional native LNUM and LuaJIT cases. The complete matrix additionally requires all the GCC sysroots, Python environments and QEMU tools. Test workers never substitute a host interpreter for a missing foreign target.

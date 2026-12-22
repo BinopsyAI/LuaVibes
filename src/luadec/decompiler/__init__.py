@@ -1,0 +1,446 @@
+"""Structured source reconstruction. No interpreter, binary loader or input execution."""
+
+from __future__ import annotations
+
+from ..analysis import analyze
+from ..chunk.prototype import Chunk, Prototype
+from ..disassembler.operands import operands
+from ..errors import ReconstructionError
+from ..literals import global_identifier
+from ..opcodes import OpcodeTable, instructions
+from .ast import Expr, Statement, render
+from .iterators import restore_initializers
+from .lift import Lifter
+from .names import ChunkNames, Names
+from .result import Diagnostic, LineMap, Origin, Reconstruction, make_map, native
+from .simplify import simplify
+from .structure import Structurer
+
+
+def _redirect_continues(items: list[Statement], next_label: int) -> None:
+    """Move residual jumps to an enclosing loop head to a forward tail label.
+
+    A Lua 5.1 break can be threaded through several latches. A forward skip
+    leaves each intervening loop and resets the flag before the next test.
+    """
+
+    def visit(body: list[Statement]) -> None:
+        nonlocal next_label
+        for index, stmt in enumerate(body):
+            if index and stmt.kind in ("while", "repeat") and body[index - 1].kind == "label":
+                head = body[index - 1].dest
+                jumps = [s for s in stmt.walk() if s.kind == "goto" and s.dest == head]
+                if jumps:
+                    if stmt.kind == "repeat":
+                        # A transfer to the header must bypass the until test.
+                        stmt.body.append(
+                            Statement(
+                                "if", stmt.pc, rhs=stmt.rhs, body=[Statement("break", stmt.pc)]
+                            )
+                        )
+                        stmt.kind = "while"
+                        stmt.rhs = (Expr("literal", "true"),)
+                    for jump in jumps:
+                        jump.dest = next_label
+                    stmt.body.append(Statement("label", stmt.pc, dest=next_label))
+                    next_label += 1
+            if stmt.body:
+                visit(stmt.body)
+            if stmt.other:
+                visit(stmt.other)
+
+    visit(items)
+
+
+def _forward_skips(items: list[Statement], flag: str) -> list[Statement]:
+    """Lua 5.1 has no goto. Guard the intervening statements of non-local forward edges."""
+    out: list[Statement] = []
+    guarded = False
+    test = Expr("un", "not ", (Expr("name", flag),))
+    for s in items:
+        if s.kind == "label":
+            text = f"if {flag} == {s.dest} then {flag} = nil end"
+            out.append(Statement("raw", s.pc, rhs=(Expr("raw", text),)))
+            continue
+        jumps = any(q.kind == "goto" for q in s.walk())
+        if s.kind == "goto":
+            s = Statement("assign", s.pc, (Expr("name", flag),), (Expr("literal", str(s.dest)),))
+        elif jumps:
+            s.body = _forward_skips(s.body, flag)
+            s.other = _forward_skips(s.other, flag)
+            if s.kind in ("for", "forin", "while", "repeat"):
+                s.body.append(
+                    Statement(
+                        "if", s.pc, rhs=(Expr("name", flag),), body=[Statement("break", s.pc)]
+                    )
+                )
+        out.append(Statement("if", s.pc, rhs=(test,), body=[s]) if guarded else s)
+        guarded |= jumps
+    return out
+
+
+def _loop_variables(items: list[Statement], lift: Lifter) -> None:
+    for s in items:
+        _loop_variables(s.body, lift)
+        _loop_variables(s.other, lift)
+        if s.kind not in ("for", "forin"):
+            continue
+        bindings = list(s.lhs)
+        if s.pc in lift.excess_iterators and s.dest is not None:
+            # Recreate leading locals in stack order. Their observable values
+            # depend on the iterator call frame, including any holes.
+            first = lift.excess_iterators[s.pc]
+            stop = first + len(s.rhs) - 3
+            cfg = lift.ssa.cfg
+            live = cfg.blocks[cfg.owner[s.pc + 1]].live_in
+            reads: dict[int, int] = {}
+            for pc in range(s.pc + 1, s.dest):
+                for reg in lift.ssa.reads[pc]:
+                    if first <= reg < stop and reg in live:
+                        reads.setdefault(reg, pc)
+            for reg in range(first, max(reads, default=first - 1) + 1):
+                read = reads.get(reg)
+                text = lift.names.at(read, reg) if read is not None else lift.names.regs[reg]
+                bindings.append(Expr("reg", text, reg=reg))
+        variables = []
+        init = []
+        for var in bindings:
+            reg = var.reg
+            original = (
+                lift.names.regs[reg] if reg in lift.cells or reg in lift.spilled else var.text
+            )
+            name = Expr("name", original)
+            if reg in lift.cells:
+                init.append(
+                    Statement(
+                        "assign",
+                        s.pc,
+                        (Expr("name", lift.cells[reg]),),
+                        (Expr("table", args=(name,)),),
+                    )
+                )
+            elif reg in lift.spilled:
+                slot = Expr("reg", f"{lift.names.spill}[{lift.index_text(reg)}]", reg=reg)
+                init.append(Statement("assign", s.pc, (slot,), (name,)))
+            variables.append(name)
+        count = len(s.lhs)
+        s.lhs = tuple(variables[:count])
+        if len(variables) > count:
+            leading = tuple(variables[count:])
+            init.insert(0, Statement("assign", s.pc, leading, (s.lhs[0],), local=True))
+        s.body[:0] = init
+        s.locals.update(x.text for x in variables)
+        if s.kind == "for" and s.rhs[-1] == Expr("literal", "1"):
+            s.rhs = s.rhs[:-1]
+        # Locals introduced in a loop need fresh bindings on every iteration.
+        if s.dest is not None:
+            s.locals.update(
+                n
+                for n, (start, end) in lift.names.scopes.items()
+                if s.pc < start <= s.dest and end <= s.dest + 1
+            )
+    if lift.v == "5.2" and lift.excess_iterators and lift.names.scopes:
+        restore_initializers(items, lift)
+
+
+def _references(expressions: tuple[Expr, ...]) -> set[str]:
+    return {
+        part.text
+        for expr in expressions
+        for part in expr.walk()
+        if part.kind in ("reg", "capture") and "[" not in part.text
+    }
+
+
+def _declare(
+    items: list[Statement], allowed: set[str], declared: set[str], jumps: bool
+) -> list[str]:
+    used: set[str] = set()
+    for s in items:
+        left = {x.text for x in s.lhs if x.kind == "reg"}
+        reads = _references(s.rhs)
+        self_function = len(s.rhs) == 1 and s.rhs[0].kind == "function"
+        if (
+            not jumps
+            and s.kind == "assign"
+            and len(left) == len(s.lhs)
+            and left <= allowed
+            and not left & (used | declared)
+            and (not left & reads or self_function)
+        ):
+            s.local = True
+            declared.update(left)
+        used.update(_references(s.lhs) | reads)
+        nested = _nested_names(s.body) | _nested_names(s.other)
+        used.update(nested - s.locals)
+    return sorted((used & allowed) - declared)
+
+
+def _nested_names(items: list[Statement]) -> set[str]:
+    refs: set[str] = set()
+    for s in items:
+        refs.update(_references(s.lhs) | _references(s.rhs))
+        refs.update((_nested_names(s.body) | _nested_names(s.other)) - s.locals)
+    return refs
+
+
+def _declare_loops(items: list[Statement], jumps: bool) -> None:
+    for s in items:
+        if s.locals:
+            declared = {x.text for x in s.lhs}
+            # No hoisted declaration may consume the legacy iterator slots.
+            pos = 0
+            if s.body and s.body[0].local and s.body[0].pc == s.pc:
+                declared.update(x.text for x in s.body[0].lhs)
+                pos = 1
+            local = _declare(s.body, s.locals, declared, jumps)
+            if local:
+                s.body.insert(
+                    pos, Statement("raw", s.pc, rhs=(Expr("raw", "local " + ", ".join(local)),))
+                )
+        _declare_loops(s.body, jumps)
+        _declare_loops(s.other, jumps)
+
+
+def _declarations(items: list[Statement], lift: Lifter, jumps: bool) -> list[str]:
+    prelude = []
+    declared = set(lift.names.params[: lift.p.params + int(lift.vararg_name)])
+    if lift.v == "5.1" and lift.p.flags & 4:
+        var = lift.names.params[lift.p.params]
+        if var != "arg":
+            prelude.append(f"local {var} = arg")
+        declared.add(var)
+    for reg, cell in lift.cells.items():
+        value = lift.names.params[reg] if lift.names.params[reg] in declared else ""
+        prelude.append(f"local {cell} = {{{value}}}")
+    # A wide frame can use all 200 locals for parameters. Folding may
+    # have removed every spilled temporary, including in nested loops.
+    if lift.spilled and any(
+        node.reg in lift.spilled
+        for item in items
+        for stmt in item.walk()
+        for expr in (*stmt.lhs, *stmt.rhs)
+        for node in expr.walk()
+    ):
+        prelude.append(f"local {lift.names.spill} = {{}}")
+    if lift.helper:
+        select_name = lift.names.chunk.builtin("select")
+        prelude.extend(
+            [
+                f"local function {lift.helper}(t, offset, ...)",
+                f"  for i = 1, {select_name}('#', ...) do",
+                f"    t[offset + i] = {select_name}(i, ...)",
+                "  end",
+                "end",
+            ]
+        )
+    _declare_loops(items, jumps)
+    top = _declare(items, set(lift.names.regs) | set(lift.names.scopes), declared, jumps)
+    if top:
+        prelude.append("local " + ", ".join(top))
+    return prelude
+
+
+def decompile(
+    chunk: Chunk, *, table: OpcodeTable | None = None, annotate: bool = False, strict: bool = False
+) -> str:
+    """Return recovered source. For line origins and caveats use reconstruct()."""
+    return reconstruct(
+        chunk, table=table, annotate=annotate, strict=strict, source_map=False
+    ).source
+
+
+def reconstruct(
+    chunk: Chunk,
+    *,
+    table: OpcodeTable | None = None,
+    annotate: bool = False,
+    strict: bool = False,
+    source_map: bool = True,
+) -> Reconstruction:
+    """Reconstruct source and optional native PC mappings, without running a VM."""
+    original = chunk
+    issues: list[Diagnostic] = []
+    frames: dict[str, list[Origin]] = {}
+    helpers: set[str] = set()
+    wrapped: set[str] = set()
+    if chunk.symbols and chunk.symbols.missing_lines:
+        issues.append(
+            Diagnostic(
+                "partial-symbols",
+                f"no trusted lines for {len(chunk.symbols.missing_lines)} functions",
+            )
+        )
+    if chunk.is_jit:
+        from ..jit.lower import IR_TABLE, lower
+
+        if table is not None:
+            raise ReconstructionError("PUC-Lua opcode tables cannot decode LuaJIT")
+        chunk = lower(chunk)
+        table = IR_TABLE
+    if original.stripped and not original.symbols:
+        issues.append(
+            Diagnostic(
+                "stripped", "original names and source lines are unavailable", severity="info"
+            )
+        )
+    version = chunk.version
+    reserved: set[str] = set()
+    if version == "5.1":
+        for _, proto in chunk.main.walk():
+            for inst in instructions(proto, version, table):
+                if inst.name in ("GETGLOBAL", "SETGLOBAL") and inst.bx < len(proto.constants):
+                    key = proto.constants[inst.bx]
+                    if name := global_identifier(key, chunk.header.variant):
+                        reserved.add(name)
+    scope = ChunkNames(reserved, version)
+    initial = []
+    ups = []
+    for idx, _u in enumerate(chunk.main.upvalues):
+        if idx == 0 and version != "5.1":
+            if _u.name not in (None, b"_ENV", b""):
+                issues.append(
+                    Diagnostic(
+                        "external-upvalue",
+                        "the first upvalue was not named _ENV in the debug records",
+                    )
+                )
+            ups.append("_ENV")
+        else:
+            issues.append(
+                Diagnostic(
+                    "external-upvalue", f"initial value of top-level upvalue {idx} is unavailable"
+                )
+            )
+            name = scope.reserve(f"upvalue_{idx}")
+            ups.append(name)
+            initial.append("local " + name)
+
+    paths = {id(p): path for path, p in chunk.main.walk()}
+
+    def emit(p: Prototype, bindings: list[str], occupied: set[str], depth: int) -> str:
+        path = paths[id(p)]
+        ssa = analyze(p, version, table, header=chunk.header)
+        # A nested local may shadow an unrelated local, but never one
+        # referenced as an upvalue or a 5.1 bare global.
+        bound_names = {name.partition("[")[0] for name in bindings}
+        names = Names(p, ssa, scope, bound_names, depth)
+        lift = Lifter(
+            p,
+            ssa,
+            version,
+            chunk.header.variant,
+            names,
+            bindings,
+            lambda child, bound, used: emit(child, bound, used | occupied, depth + 1),
+        )
+        lift.outer_names = occupied
+        flat = lift.run()
+        if lift.helper:
+            helpers.add(path)
+        wrapped.update(f"{path}.{n}" for n in lift.wrapped_children)
+        for risky in lift.excess_iterators:
+            issues.append(
+                Diagnostic(
+                    "legacy-iterator",
+                    "excess iterator expressions expose compiler-specific frame slots and can depend on garbage collection timing",
+                    path,
+                    native(p, risky) + 1,
+                )
+            )
+        dead = frozenset(pc for pc, block in enumerate(ssa.cfg.owner) if block not in ssa.cfg.idom)
+        struct = Structurer(flat, lift.code, dead)
+        items = struct.run()
+        struct.labels = simplify(items, lift.volatile, set(names.scopes))
+        _loop_variables(items, lift)
+        params = names.params[: p.params]
+        if p.flags & (3 if version == "5.5" else 2 if version == "5.1" else 1):
+            params.append("..." + (names.params[p.params] if lift.vararg_name else ""))
+        lines: list[str] = []
+        mapping = LineMap(path, lift, frames) if source_map else None
+        if annotate and not original.is_jit:
+            for i in lift.code:
+                if mapping:
+                    mapping.rows.append(Origin(path, "annotation", i.pc))
+                line = str(p.lines[i.pc]) if p.lines else "-"
+                lines.append(f"-- {i.pc + 1:4} [{line}] {i.name} {operands(i)}".rstrip())
+        if version == "5.1" and struct.labels:
+            _redirect_continues(items, len(flat) + 1)
+            for s in (stmt for item in items for stmt in item.walk()):
+                if (
+                    s.kind == "goto"
+                    and s.dest is not None
+                    and s.dest < len(flat)
+                    and flat[s.dest].pc <= s.pc
+                ):
+                    raise ReconstructionError(f"pc {s.pc + 1}: unstructured Lua 5.1 backward edge")
+            flag = names.allocate("skip_to")
+            lines.append(f"local {flag}")
+            items = _forward_skips(items, flag)
+        lines.extend(_declarations(items, lift, bool(struct.labels)))
+        if mapping:
+            mapping.rows.extend(
+                Origin(path, "prelude") for _ in range(len(lines) - len(mapping.rows))
+            )
+        lines.extend(render(items, record=mapping.record if mapping else None))
+        if mapping:
+            frames[path] = mapping.rows
+        if not depth and not p.params and not lift.vararg_name:
+            return "\n".join(lines)
+        definition = "function(" + ", ".join(params) + ")\n"
+        definition += "".join("  " + line + "\n" for line in lines) + "end"
+        if not depth:
+            wrapped.add("main")
+            if mapping:
+                frames[path] = [Origin(path, "wrapper"), *mapping.rows, Origin(path, "delimiter")]
+            return "return (" + definition + ")(...)"
+        return definition
+
+    try:
+        result = emit(chunk.main, ups, reserved, 0)
+    except RecursionError as exc:
+        raise ReconstructionError(
+            "function or expression nesting exceeds the emission limit"
+        ) from exc
+    for alias, builtin in scope.builtins.items():
+        issues.append(
+            Diagnostic(
+                "standard-helper", f"requires the standard {builtin} function at chunk entry"
+            )
+        )
+        initial.append(f"local {alias} = {builtin}")
+    text = "\n".join([*initial, result])
+    rows = (
+        [Origin("main", "prelude") for _ in initial] + frames.get("main", []) if source_map else []
+    )
+    if not result and source_map:
+        rows.append(Origin("main", "empty"))
+    text = text or "-- empty chunk"
+    if original.is_jit and annotate:
+        from ..jit.disasm import disassemble
+
+        positions: dict[int, tuple[str, int | None]] = {}
+        comments = disassemble(original, positions=positions if source_map else None).splitlines()
+        text = "\n".join("-- " + line for line in comments) + "\n" + text
+        if source_map:
+            annotations = []
+            for n in range(len(comments)):
+                function_path, at = positions.get(n, ("main", None))
+                annotations.append(
+                    Origin(function_path, "annotation" if at is not None else "listing", at)
+                )
+            rows = annotations + rows
+    result_map = make_map(original, text, rows, issues) if source_map else None
+    rebuilt_paths: dict[str, str] = {}
+    if helpers or wrapped:
+        for path, _ in chunk.main.walk():
+            parent, _, number = path.rpartition(".")
+            index = int(number) + int(parent in helpers) if parent else 0
+            dest = f"{rebuilt_paths[parent]}.{index}" if parent else "main"
+            rebuilt_paths[path] = dest + ".0" if path in wrapped else dest
+    outcome = Reconstruction(
+        text, tuple(issues), result_map, len(helpers) + len(wrapped), rebuilt_paths
+    )
+    if strict:
+        outcome.require_strict()
+    return outcome

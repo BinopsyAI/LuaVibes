@@ -1,0 +1,181 @@
+"""Register and operand effects for each normalized instruction."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from ..chunk.prototype import Prototype, Upvalue
+from ..errors import ChunkError
+from ..opcodes import Instruction
+from ..opcodes.tables import BINARY, COMPARE, UNARY
+
+
+@dataclass(frozen=True, slots=True)
+class Effects:
+    reads: tuple[int, ...] = ()
+    writes: tuple[int, ...] = ()
+    constants: tuple[int, ...] = ()
+    upvalues: tuple[int, ...] = ()
+
+
+def captures(p: Prototype, code: list[Instruction], i: Instruction) -> list[Upvalue]:
+    if i.bx >= len(p.children):
+        raise ChunkError(f"pc {i.pc + 1}: invalid child reference {i.bx}")
+    upvalues = p.children[i.bx].upvalues
+    if i.version != "5.1":
+        return upvalues
+    bindings = code[i.pc + 1 : i.pc + 1 + len(upvalues)]
+    if len(bindings) != len(upvalues) or any(b.name not in ("MOVE", "GETUPVAL") for b in bindings):
+        raise ChunkError(f"pc {i.pc + 1}: missing Lua 5.1 capture bindings")
+    return [
+        Upvalue(b.name == "MOVE", b.b, name=u.name) for b, u in zip(bindings, upvalues, strict=True)
+    ]
+
+
+def effects(p: Prototype, code: list[Instruction], i: Instruction) -> Effects:
+    n, a, b, c = i.name, i.a, i.b, i.c
+    reads: list[int] = []
+    writes: list[int] = []
+    const: list[int] = []
+    uv: list[int] = []
+
+    def rk(index: int, is_constant: bool = False) -> None:
+        if not i.modern and index >= 256:
+            const.append(index - 256)
+        elif is_constant:
+            const.append(index)
+        else:
+            reads.append(index)
+
+    def span(start: int, count: int) -> range:
+        return range(start, start + count if count >= 0 else p.stack)
+
+    if n == "MOVE" or n in UNARY:
+        reads.append(b)
+        writes.append(a)
+    elif n == "LOADNIL":
+        writes.extend(range(a, b + 1 if i.version == "5.1" else a + b + 1))
+    elif n.startswith("LOAD") or n in ("LFALSESKIP", "NEWTABLE", "CLOSURE"):
+        writes.append(a)
+        if n == "LOADK":
+            const.append(i.bx)
+        if n == "LOADKX" and i.pc + 1 < len(code):
+            const.append(code[i.pc + 1].ax)
+        if n == "CLOSURE":
+            for u in captures(p, code, i):
+                if u.index is not None:
+                    (reads if u.instack else uv).append(u.index)
+    elif n in ("GETGLOBAL", "SETGLOBAL"):
+        const.append(i.bx)
+        (reads if n == "SETGLOBAL" else writes).append(a)
+    elif n in ("GETUPVAL", "SETUPVAL"):
+        uv.append(b)
+        (reads if n == "SETUPVAL" else writes).append(a)
+    elif n in ("GETTABLE", "GETTABUP", "GETFIELD", "GETI", "SELF", "GETVARG"):
+        writes.append(a)
+        if n == "SELF":
+            writes.append(a + 1)
+        (uv if n == "GETTABUP" else reads).append(b)
+        if n != "GETI":
+            rk(
+                c,
+                i.modern
+                and (
+                    n in ("GETFIELD", "GETTABUP")
+                    or (n == "SELF" and (i.k == 1 or i.version == "5.5"))
+                ),
+            )
+    elif n in ("SETTABLE", "SETTABUP", "SETFIELD", "SETI"):
+        (uv if n == "SETTABUP" else reads).append(a)
+        if n != "SETI":
+            rk(b, i.modern and n in ("SETFIELD", "SETTABUP"))
+        rk(c, bool(i.k))
+    elif i.semantic in BINARY:
+        writes.append(a)
+        rk(b)
+        if n not in ("ADDI", "SHLI", "SHRI"):
+            rk(c, n.endswith("K"))
+    elif n == "CONCAT":
+        reads.extend(range(a, a + b) if i.modern else range(b, c + 1))
+        writes.append(a)
+    elif n in ("MMBIN", "MMBINI", "MMBINK"):
+        reads.append(a)
+        if n != "MMBINI":
+            rk(b, n == "MMBINK")
+    elif i.semantic in COMPARE:
+        if i.modern:
+            reads.append(a)
+            if not n.endswith("I"):
+                rk(b, n == "EQK")
+        else:
+            rk(b)
+            rk(c)
+    elif n in ("TEST", "TBC", "ERRNNIL"):
+        reads.append(a)
+        if n == "ERRNNIL" and i.bx:
+            const.append(i.bx - 1)
+    elif n == "TESTSET":
+        reads.append(b)
+        writes.append(a)
+    elif n in ("CALL", "TAILCALL"):
+        reads.append(a)
+        reads.extend(span(a + 1 + p.call_gap, b - 1))
+        if n == "CALL":
+            writes.extend(span(a, c - 1))
+    elif n == "VARARG":
+        if i.k:
+            reads.append(b)
+        writes.extend(span(a, i.count - 1))
+    elif n == "RETURN":
+        reads.extend(span(a, b - 1))
+    elif n == "RETURN1":
+        reads.append(a)
+    elif n in ("FORPREP", "FORLOOP"):
+        reads.extend(span(a, 3))
+        writes.append(a)
+        if i.modern:
+            writes.append(a + 1)
+        if n == "FORLOOP" or i.modern:
+            writes.append(a + (2 if i.version == "5.5" else 3))
+    elif n == "TFORPREP":
+        reads.append(a + 3)
+        if i.version == "5.5":
+            reads.append(a + 2)
+            writes.extend([a + 2, a + 3])
+    elif n == "TFORCALL" or (n == "TFORLOOP" and i.version == "5.1"):
+        reads.extend([a, a + 1, a + (3 if i.version == "5.5" else 2)])
+        writes.extend(span(a + (4 if i.version == "5.4" else 3), c))
+        if i.version == "5.1":
+            writes.append(a + 2)
+    elif n == "TFORLOOP":
+        reads.append(a + {"5.4": 4, "5.5": 3}.get(i.version, 1))
+        if i.version != "5.5":
+            writes.append(a + (2 if i.modern else 0))
+    elif n == "SETLIST":
+        reads.append(a)
+        reads.extend(span(a + 1, b or -1))
+    return Effects(tuple(dict.fromkeys(reads)), tuple(writes), tuple(const), tuple(uv))
+
+
+def check(p: Prototype, code: list[Instruction], i: Instruction, e: Effects) -> None:
+    def invalid(message: str) -> None:
+        raise ChunkError(f"pc {i.pc + 1} {i.name}: {message}")
+
+    for values, length, kind in (
+        (e.constants, len(p.constants), "constant"),
+        (e.upvalues, len(p.upvalues), "upvalue"),
+        (e.reads + e.writes, p.stack, "register"),
+    ):
+        for value in values:
+            if not 0 <= value < length:
+                invalid(f"invalid {kind} reference {value}")
+    if i.target is not None and not 0 <= i.target < len(code):
+        invalid(f"branch target {i.target + 1} outside function")
+    if (
+        i.name == "LOADKX"
+        or (i.name == "NEWTABLE" and i.modern)
+        or (i.name == "SETLIST" and (i.k if i.modern else i.c == 0))
+    ):
+        expected = "DATA" if i.version == "5.1" else "EXTRAARG"
+        if i.pc + 1 >= len(code) or code[i.pc + 1].name != expected:
+            invalid(f"missing {expected}")

@@ -1,0 +1,122 @@
+# Source recovery and verification
+
+LuaDec 0.3 adds symbol import, strict reconstruction, source maps and an optional compiler comparison. Normal analysis runs in Python. Only `--verify` and `--verify-report` start a compiler. They send it a small text probe and the generated source. They never send the original dump, run a reconstructed function or run a firmware program.
+
+## Try a complete example
+
+From the checkout, build the trusted host compiler once. The two example chunks encode the same program for different byte orders. The unstripped reference provides candidate names and line numbers.
+
+```sh
+python tools/build_lua.py --arch x86_64 --version 5.5
+luadec tests/fixtures/chunks/ppc64-5.5-strip.luac \
+  --symbols tests/fixtures/chunks/x86_64-5.5-debug.luac \
+  --source-map recovered.map.json --verify-report check.json \
+  -o recovered.lua
+```
+
+Inspect `check.json` before using the source. A `structural` result means the output compiled and passed the listed structural checks. Use `--strict --verify` if you require the executable fields to match exactly. Use `-d --json` on the original input to inspect a disputed instruction.
+
+## Importing symbols
+
+`--symbols PATH` accepts a matching unstripped dump, a JSON map or a directory of maps. It works with source recovery, `-d` and `--ssa-dump`. The original bytecode and its stripped status are preserved. Names may be sanitized, renamed to avoid collisions or replaced by temporaries.
+
+- With a debug dump, LuaDec compares every nested prototype in order. It checks the version, numeric and call layouts, instruction words, typed constants, parameter flags, stack size and capture descriptors. It also compares LuaJIT templates, child objects and FFI values. Pointer width and byte order may differ when these decoded fields agree.
+- A JSON map binds to the SHA-256 of the original chunk, from its first signature byte to the end of its last record. The hash excludes container padding and a leading shebang. LuaDec checks function paths, instruction counts, local scope boundaries, upvalue indices, capture consistency and line ranges. It never opens a path named inside the JSON document.
+- A directory can contain `<sha256>.json` directly or in a `maps/` subdirectory. This supports the earlier private debug-reference maps. A missing entry fails a single-file request. In a batch the default is to recover unmatched inputs without additional symbols. Use `--strict` to require matches in the batch. Invalid or conflicting maps always fail the affected input.
+
+Matching code can come from sources with different variable names. A digest identifies the input. It cannot authenticate an invented name or a plausible source location. Use references whose origin you trust. The map flags imported locations as `symbols`. When a function's retained definition range disagrees with the reference, the binary importer omits that function's line table. A JSON map offering conflicting lines is rejected.
+
+Generate a portable JSON map from an independently verified pair with the Python API.
+
+```python
+from pathlib import Path
+import json
+from luadec import apply_symbols, load, symbol_map
+
+target = load("tests/fixtures/chunks/ppc64-5.5-strip.luac")
+debug = load("tests/fixtures/chunks/x86_64-5.5-debug.luac")
+data = symbol_map(target, debug)
+path = Path(f"{target.sha256}.json")
+path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+assisted = apply_symbols(target, path)
+assert assisted.sha256 == target.sha256
+```
+
+The `luadec.symbols.v1` format uses `stripped_sha256` and an array of `functions`. Each function has `path`, `instructions`, `target_definition_range`, `reference_definition_ranges`, `candidate_line_by_pc`, `locals` and `upvalues`. An unavailable line table is `null`. Names have a display value and a lossless `name_hex`. Local lifetimes use one-based `start_pc` and `end_pc_exclusive`. Upvalue indices begin at zero.
+
+## Reading a source map
+
+`--source-map FILE` writes `luadec.source-map.v1` JSON. With the flag alone after the input, a file named `example.lua` gets `example.lua.map.json`. Without `-o` the default sidecar is next to the input. Use `--source-map -` with a single `-o FILE` to print the map. In a batch, an explicit map directory mirrors the output tree. LuaDec stages paired source and map files together before replacing either result.
+
+The array `lines` has one entry per physical output line, including annotations, nested function bodies and helper code. Index it by generated line number minus one. The map's `source_sha256` covers the UTF-8 output including the final newline written by the CLI. Check this hash again after editing the source.
+
+| Field | Interpretation |
+|---|---|
+| `generated_line` | One-based line in the reconstructed source |
+| `function` | Original prototype path, such as `main.0` |
+| `kind` | Statement, annotation, delimiter, generated wrapper or prelude |
+| `pc` | Anchor instruction, numbered from 1 within this function |
+| `start_pc`, `end_pc` | Inclusive span associated with a folded statement or a control transfer |
+| `offset` | Absolute, zero-based byte offset in the input supplied to LuaDec |
+| `source_line` | Source position from a retained or imported line table, or `null` |
+| `line_origin` | `input`, `symbols` or `null` |
+| `related_pcs` | Additional native locations such as a relocated LuaJIT return |
+
+A statement can combine multiple operations. The anchor and span aid navigation. They do not assign each output token to a unique instruction. Purely generated lines have no instruction offset. LuaJIT maps refer to the native dump, including when a single native instruction expanded into several internal operations.
+
+To look up line 4 in an error report, check the file hash first.
+
+```python
+import hashlib
+import json
+from pathlib import Path
+
+doc = json.loads(Path("recovered.map.json").read_text(encoding="utf-8"))
+assert hashlib.sha256(Path("recovered.lua").read_bytes()).hexdigest() == doc["source_sha256"]
+print(doc["lines"][4 - 1])
+```
+
+## Strict mode and errors
+
+`--strict` refuses reconstructions with known semantic risks. These include unbound top-level upvalues, anomalous legacy iterator slots, incomplete symbol line tables and helpers that require a standard global at chunk entry. An ordinary stripped input can still be reconstructed with generated names. Missing debug metadata alone is informational. Unknown opcodes and invalid references remain errors in ordinary mode.
+
+Some older Lua compilers leave excess generic-for expressions active during the first local declaration. On Lua 5.2, compatible debug records let LuaDec restore the control expressions and initializer group together. The observed result of some stripped programs can depend on the original runtime's garbage-collection timing. Strict mode declines that identifiable pattern. Keep the original dump and its disassembly whenever a result depends on host state.
+
+Line numbers, local names, error messages and stack traces may change. If an application reads error strings as program data, compare that text explicitly in a trusted test. A source map cannot recreate deleted debug records.
+
+## Compiler selection
+
+Use `--compiler PATH` for a trusted, matching `luac` or LuaJIT executable. Do not point this option at a program from an untrusted input tree. In a Linux checkout the default is a native build whose hash matches its build record. For an installed wheel set `LUADEC_COMPILER_ROOT` to a trusted extracted project directory containing `artifacts/` and, for optional dialects, `.cache/dialects/`. An explicitly configured root must contain the selected compiler and record. Without a configured root or checkout build, LuaDec searches absolute entries in `PATH` for a versioned or generic compiler. The portable wheel itself contains no Lua tools.
+
+The probe checks the Lua version, integer and number representation, and LuaJIT call frame. The chunk header generally identifies a minor release. If patch-level behavior matters, select the exact patch release yourself. A compact Lua 5.4 header can be checked with a stock 5.4 writer. LNUM32 and LNUM64 need their matching builds. LuaJIT needs the corresponding dump revision and FR1 or FR2 call layout. See [dialect builds](dialects.md).
+
+Each invocation uses a temporary working directory and a minimal environment. The default timeout is 10 seconds per invocation. `--verify-timeout SECONDS` accepts a positive value up to 600. On Linux with `/usr/bin/prlimit`, CPU time, address space, output file size and core dumps are also bounded. This contains ordinary compiler failures. The executable itself must be trusted.
+
+## Comparison results
+
+`--verify` prints a short result on standard error. `--verify-report FILE` enables verification and saves the JSON receipt. `--verify --json` prints receipts on standard output, suppressing source on that stream. Add `-o FILE` or `-o DIR` to keep the source separately. A batch report is an array. Failed checks return a nonzero exit code, leave existing source and map files intact, and allow other batch items to continue.
+
+| Result | Meaning |
+|---|---|
+| `exact` | The decoded executable fields match throughout the tree, independently of debug data and file layout. |
+| `structural` | Recompiled source passed the structural comparison. The receipt lists fields that differ. Strict verification refuses this outcome. |
+| `mismatch` | The function shape, checked values, return arity, calls or arithmetic inventory did not pass. |
+| `refused` | Strict reconstruction or strict verification declined the output. |
+| `unavailable`, `incompatible` | The compiler is missing, fails its build check or has a different profile. |
+| `timeout`, `compiler-stopped`, `compiler-error` | The compiler timed out, stopped or reported a failure. When available, `details.origin` connects the diagnostic to a generated line. |
+| `invalid-source`, `invalid-output`, `failed`, `output-error` | Input to the compiler was unsuitable, the compiler did not return a valid dump, recovery failed or the output could not be written. |
+
+The structural comparison checks callable signatures, helper counts, retained referenced literal values, selected comparison operands, fixed and open return widths, the lower bound on call sites and arithmetic operator counts. LuaDec tracks changed child indices for its own generated helper functions. A compiler may legitimately remove a constant in a test or replace a pair of boolean assignments with double negation. Checks on sets of literals or counts cannot catch every change of order, control flow, table layout or side effect. Neither status proves runtime equivalence.
+
+```python
+from luadec import load, reconstruct, verify
+
+chunk = load("tests/fixtures/chunks/ppc64-5.5-strip.luac")
+result = reconstruct(chunk, annotate=True)
+print(result.diagnostics)
+print(result.source_map["lines"][0])
+check = verify(chunk, result, compiler="artifacts/x86_64/5.5/luac")
+print(check.as_dict())
+```
+
+Verify only trusted generated tests by running them. Keep analysis of external firmware static.

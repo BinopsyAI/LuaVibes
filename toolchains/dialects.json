@@ -1,0 +1,34 @@
+{
+  "010-lua-5.1.3-lnum-full-260308.patch": {
+    "url": "https://raw.githubusercontent.com/openwrt/openwrt/v24.10.0/package/utils/lua/patches/010-lua-5.1.3-lnum-full-260308.patch",
+    "sha256": "cd32b2abbd10953422dd68ffcfa089e3f53bcb492cf7178fb5b7acd77fbab064"
+  },
+  "011-lnum-use-double.patch": {
+    "url": "https://raw.githubusercontent.com/openwrt/openwrt/v24.10.0/package/utils/lua/patches/011-lnum-use-double.patch",
+    "sha256": "4284e1d30796b3d91878603b3e22ecb6c7232ba6ba7c7bca9eeb9d7263a4aec9"
+  },
+  "012-lnum-fix-ltle-relational-operators.patch": {
+    "url": "https://raw.githubusercontent.com/openwrt/openwrt/v24.10.0/package/utils/lua/patches/012-lnum-fix-ltle-relational-operators.patch",
+    "sha256": "44c4cb48b73cfdbb33f216ac2f5f2f40726a97c91394b90080cbb68932ff1256"
+  },
+  "013-lnum-strtoul-parsing-fixes.patch": {
+    "url": "https://raw.githubusercontent.com/openwrt/openwrt/v24.10.0/package/utils/lua/patches/013-lnum-strtoul-parsing-fixes.patch",
+    "sha256": "a87e8133821014292ce8efaf8af74ab5ce717bcb89ca1e0220cb60a8f9026a7e"
+  },
+  "015-lnum-ppc-compat.patch": {
+    "url": "https://raw.githubusercontent.com/openwrt/openwrt/v24.10.0/package/utils/lua/patches/015-lnum-ppc-compat.patch",
+    "sha256": "134db797bade3c114e94c14ef331b454a49aba33b9a5fcb20bc155d4de2fef28"
+  },
+  "030-archindependent-bytecode.patch": {
+    "url": "https://raw.githubusercontent.com/openwrt/openwrt/v24.10.0/package/utils/lua/patches/030-archindependent-bytecode.patch",
+    "sha256": "a4c0f33770e6d004e495d093b66ab6641596fe546fd608473e1f59916a07b37d"
+  },
+  "luajit-v2.0": {
+    "url": "https://codeload.github.com/LuaJIT/LuaJIT/tar.gz/d7b8df8edd962bd5acb800c86be5ad88d407bd37",
+    "sha256": "c78a85c498d61027ab2800e8493877cf28f830a49083202016b93c083b49c8e7"
+  },
+  "luajit-v2.1": {
+    "url": "https://codeload.github.com/LuaJIT/LuaJIT/tar.gz/b82d612fe6d4d9901e63cb9fb9d7ddd201b03180",
+    "sha256": "f3d3ac2702e8fac5e7db30d8ac8092e5180113f769d6f5ae0ac88d1f79c2ae9e"
+  }
+}

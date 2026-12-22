@@ -1,0 +1,326 @@
+{
+  "features/after_return.lua": {
+    "minimum": "5.1",
+    "sha256": "c9d5148251cc65bbbfdcbfa9b63e8971e9330f9b9413f98d16b51e9fc43162fa"
+  },
+  "features/close_54.lua": {
+    "minimum": "5.4",
+    "sha256": "0246f2b477bd4f5939e85e11c4bb679177fe112ca2c94d0a210563b8d4f5bcc0"
+  },
+  "features/close_exits_54.lua": {
+    "minimum": "5.4",
+    "sha256": "5073a532cc53c443d4465b6c14df5ebf80fdedc6434bb610fca8c4049fca65d8"
+  },
+  "features/conditions.lua": {
+    "minimum": "5.1",
+    "sha256": "651d2aaada83ae798d811e4b39251928dbbdac0982d4650eee55ffa9132c2aab"
+  },
+  "features/extended_constants.lua": {
+    "minimum": "5.1",
+    "sha256": "88edaecd36df2b2b30bae7a5861d30d4ce170720fb793cf1a87f8afb558b285e"
+  },
+  "features/for_restart_52.lua": {
+    "minimum": "5.2",
+    "sha256": "b9ccbce5a42ff658ef4d3d735e97bebca6675ee1dec05f2037a42f566e7badf6"
+  },
+  "features/globals_55.lua": {
+    "minimum": "5.5",
+    "sha256": "71edd00b9996a25b484a39416b8e1affb8d48f7c4ae79d096142f7b71518566c"
+  },
+  "features/goto_52.lua": {
+    "minimum": "5.2",
+    "sha256": "ae8685b2fb0d7cae2f5893ccb4f960ec53cb58da9ad7e28a104485fd163e1161"
+  },
+  "features/high_capture.lua": {
+    "minimum": "5.1",
+    "sha256": "5bfe0380aea70dc3f6aeb2d47f1d8ade3620178060a00e4311a4c88f8f878209"
+  },
+  "features/integers_53.lua": {
+    "minimum": "5.3",
+    "sha256": "69accd0c7d30d0a22cff4ce6e9b053cec5e4c7ba675de4393a13dafa9bbf9220"
+  },
+  "features/iteration_close_54.lua": {
+    "minimum": "5.4",
+    "sha256": "8a8a4502381a77b9fdfee39b0142d7959f5951b931cb1f0724514580190ba743"
+  },
+  "features/legacy_excess.lua": {
+    "minimum": "5.1",
+    "sha256": "849b0764dcf992d32c413eec73e580378f6d5b715891d7535e6c65edf27485a9"
+  },
+  "features/loop_bindings.lua": {
+    "minimum": "5.1",
+    "sha256": "12216c01c566642b7844e1d759cfbd5e60687ded6a541650bddb803e9706c547"
+  },
+  "features/metamethods_53.lua": {
+    "minimum": "5.3",
+    "sha256": "1adcf1e44cbba3c28646631e1e61b0ba4782c8984b566a065e02342fa36f2967"
+  },
+  "features/multivalues.lua": {
+    "minimum": "5.1",
+    "sha256": "3adb3b66ef94333e575dee6c5cfd21cf129887d72eccbecd157d08b9ef69458f"
+  },
+  "features/numeric.lua": {
+    "minimum": "5.1",
+    "sha256": "a8a0c5f89daa9733df2a807bba4532a1c3822c2b63a08eead1481e433bbf917c"
+  },
+  "features/open_flush.lua": {
+    "minimum": "5.1",
+    "sha256": "b627f07dfb8e51cd28b5de3f5b9af8c36bf2c5a7fff6d94b6520c387992ac232"
+  },
+  "features/ordered_stores.lua": {
+    "minimum": "5.1",
+    "sha256": "8c5c158583ca6f5d323cc1f827863b67ed262d39f965d3e4fafcbbca9c948d92"
+  },
+  "features/phi_use.lua": {
+    "minimum": "5.1",
+    "sha256": "e1677bcd4fa72cea91374d24498d1ce6f88b999efb304ac0beabdc81049a96dd"
+  },
+  "features/precedence.lua": {
+    "minimum": "5.1",
+    "sha256": "e3b5592af301bf94248e71d1c84b8bbfcf744d772564bb44318f9e8d4ef2a4ea"
+  },
+  "features/scope.lua": {
+    "minimum": "5.1",
+    "sha256": "fdd3aa53d3ab5ae008f2582b6b91394fbab654158254cef4419d4dc8c8b14dc5"
+  },
+  "features/side_effects.lua": {
+    "minimum": "5.1",
+    "sha256": "fa5d4480f23051d6e223b4132b2db329395e32d84bbfa06889cea964bfd2c7f9"
+  },
+  "features/threaded_break.lua": {
+    "minimum": "5.1",
+    "sha256": "08acb2d4c68b2ca2f9cc9af8eeb4522f2a5900d8867f79c74bb617dea8cb36ac"
+  },
+  "features/tuple_calls.lua": {
+    "minimum": "5.1",
+    "sha256": "f642592463a3e116bf781ea344299d28740c2d0d3c3aaf1016b568b0a251b639"
+  },
+  "features/vararg_55.lua": {
+    "minimum": "5.5",
+    "sha256": "0397cb062ba10813da50b4e3ede2f16f6b919b83d9dd8d2a233a2b625fc298cf"
+  },
+  "reference/edge_boolean_complex.lua": {
+    "minimum": "5.1",
+    "sha256": "7abb9ad7099211f464a7c1c269cbfd0484157bf931594d7b8f8e232b2e3cd32b"
+  },
+  "reference/edge_closures.lua": {
+    "minimum": "5.1",
+    "sha256": "da3ae17a15fdd2befdac2b7f7468f9fbb8a22906c8c62959dfc05428e6f55bf3"
+  },
+  "reference/edge_complex_control_flow.lua": {
+    "minimum": "5.1",
+    "sha256": "7715dda9b9bf0610018d13a36106d812f5cf749fcca610c588cf6b900a0c0f1e"
+  },
+  "reference/edge_concat_chain.lua": {
+    "minimum": "5.1",
+    "sha256": "4f1396fbe64683a76c8925ccc0a0ec7fdee52b69504f5ecfa7e241592a0928d4"
+  },
+  "reference/edge_coroutine.lua": {
+    "minimum": "5.1",
+    "sha256": "1609a7f64322f5ab06ca2db7a7575f5f4ac3ea42c2d2d1b14686f6d08891c0be"
+  },
+  "reference/edge_deep_nesting.lua": {
+    "minimum": "5.1",
+    "sha256": "1e5a5a766cee8c1302b7119c6c22b061134df245a5fbd726aaf342dea53516b0"
+  },
+  "reference/edge_do_return.lua": {
+    "minimum": "5.1",
+    "sha256": "a10ab69a26bb8aa61e1cfd7dcba12a101e2d19f4c83c1c095ca5bfb91d89a37a"
+  },
+  "reference/edge_empty_functions.lua": {
+    "minimum": "5.1",
+    "sha256": "0e5326560d3e3274ccdb70fc73864caa8bac9155cb612166e84887d98b43af6d"
+  },
+  "reference/edge_env_52.lua": {
+    "minimum": "5.2",
+    "sha256": "b5a2dd8e40591a9a5202d1021ce388ffc976ef8500e51d6bfb8b283f25586e02"
+  },
+  "reference/edge_generalized_for_54.lua": {
+    "minimum": "5.4",
+    "sha256": "d63e423ac40a437a8d97815ac6b3c1e7aa1d27212139420993008113e214e74f"
+  },
+  "reference/edge_global_patterns.lua": {
+    "minimum": "5.1",
+    "sha256": "6257307cd17dd35f233ce820ff52b337a082016b15216ff964287f2bc660b428"
+  },
+  "reference/edge_guard_in_loop.lua": {
+    "minimum": "5.1",
+    "sha256": "84c47c7ee85cde8340ab2212c02a5acb5a291c30d1ef33fb59f51e538e28393d"
+  },
+  "reference/edge_guard_trampoline.lua": {
+    "minimum": "5.1",
+    "sha256": "1d8d2c7b3e5e7fc875f20d3162960f4863af00fd26edabcf60dd87c18796b1b2"
+  },
+  "reference/edge_if_else_chains.lua": {
+    "minimum": "5.1",
+    "sha256": "953ab2100dfd06f2a144758e4ae40022fd71c8e3490a02cb0262164019cc7ec0"
+  },
+  "reference/edge_intdiv_bitwise_53.lua": {
+    "minimum": "5.3",
+    "sha256": "927a1a7c725e5cddcccd72c1774e5bcc500233146443a8bf4a9b2f80c748805d"
+  },
+  "reference/edge_integers_53.lua": {
+    "minimum": "5.3",
+    "sha256": "b5456ca7e803412cdbcc8260f7e37101df0dea2d73beacbe644833de1d661079"
+  },
+  "reference/edge_loadnil_loadbool.lua": {
+    "minimum": "5.1",
+    "sha256": "0d9f8ae85c609a63f6973db99b63f48c3108000b27c11e84c5bf0ad775aebfed"
+  },
+  "reference/edge_local_function_patterns.lua": {
+    "minimum": "5.1",
+    "sha256": "47526df1a38bea13ade94b0e6271c8f4ee72226310da9a82ff9e846cbad00349"
+  },
+  "reference/edge_loops.lua": {
+    "minimum": "5.1",
+    "sha256": "a7d1c85d847fd3253ee7841ba0da8748487e4bca4f2426b29fa95987759e0a98"
+  },
+  "reference/edge_lua55.lua": {
+    "minimum": "5.1",
+    "sha256": "fb5019ad0b3cf44278b62d1c264bf7cb32866195f75d3c6b2db7211c49603fc3"
+  },
+  "reference/edge_metatables.lua": {
+    "minimum": "5.1",
+    "sha256": "65ae70ec7c0ea724779d77eee6b37b75db30b2f63c33ca55b32577bd6c70ccad"
+  },
+  "reference/edge_mixed_expressions.lua": {
+    "minimum": "5.1",
+    "sha256": "be8f5c3e7b1d9b4cc72b313ac048f7f136274a5956bcde31521d3217b6a603f8"
+  },
+  "reference/edge_multi_assign_reverse.lua": {
+    "minimum": "5.1",
+    "sha256": "27ddb38c4524584bd8cefcfd123813c0890128cfff51615ea3d28d48544122f3"
+  },
+  "reference/edge_multiassign_complex.lua": {
+    "minimum": "5.1",
+    "sha256": "d5804a34f19ccf02039d1aa7e75e9c943e99eaef97875668bf8ffcbbcfbb4562"
+  },
+  "reference/edge_multireturn.lua": {
+    "minimum": "5.1",
+    "sha256": "bc8fefffbd4612694c4f45bfe27c935d17ba01f981080f08f63483789977c6fd"
+  },
+  "reference/edge_pcall_xpcall.lua": {
+    "minimum": "5.1",
+    "sha256": "47de626488da580b73759a11fa6ad5a4888d28cb92e803f5ac3a660568396541"
+  },
+  "reference/edge_phi_stress.lua": {
+    "minimum": "5.1",
+    "sha256": "9955bb543766000d4984d31e8aba3b9bd740e1b6a94b15a785c3e159241036d0"
+  },
+  "reference/edge_register_pressure.lua": {
+    "minimum": "5.1",
+    "sha256": "8b5f53d4ba0007a1b183a8c7abf37366a2e0b02dba16d07a8f0e366ee8e35743"
+  },
+  "reference/edge_scope_lifetime.lua": {
+    "minimum": "5.1",
+    "sha256": "7f77d5d57e436c01572f137d75aec9d3e125527dcd5f13b984965d266620c56d"
+  },
+  "reference/edge_self_method.lua": {
+    "minimum": "5.1",
+    "sha256": "221c4e24c2c1aaa2af80365facba6a40c9c31c67b9d508391b1bfc1e6529f781"
+  },
+  "reference/edge_setlist_large.lua": {
+    "minimum": "5.1",
+    "sha256": "87216931f38b75cfb2fab904fd705f4d13424db300b137fdecedae4a26600183"
+  },
+  "reference/edge_string_ops.lua": {
+    "minimum": "5.1",
+    "sha256": "c60bbcadba847ba66c49b8f1df23743a0f545c1e13526ae4fa1905dd13071307"
+  },
+  "reference/edge_table_access_patterns.lua": {
+    "minimum": "5.1",
+    "sha256": "de5ad3d5ba96f30a17453dc08b61f321bf034a46a539757d91549e4b6a898f66"
+  },
+  "reference/edge_table_constructors.lua": {
+    "minimum": "5.1",
+    "sha256": "53e6fff522212f1b710e5a6359eeb515a824371cefd797561a583e0f30ee5e37"
+  },
+  "reference/edge_tailcall.lua": {
+    "minimum": "5.1",
+    "sha256": "a74fab9d6a806f26f2d20e24bb7b9b7e552cdfa07cf4ca54d107b85d88a67681"
+  },
+  "reference/edge_tbc_54.lua": {
+    "minimum": "5.4",
+    "sha256": "71274c0b9bd391d9b2a7708bb7394d2a0fc2f5347161b27ce445ea20ff365836"
+  },
+  "reference/edge_unop_len.lua": {
+    "minimum": "5.1",
+    "sha256": "d9a68b4b310824d404fe5412064ef9b89cd220d5be2c27e2bd79f170f0aab719"
+  },
+  "reference/edge_upvalues.lua": {
+    "minimum": "5.1",
+    "sha256": "f8cfd974d1d894a33951e18971497404a0a4753ba1a40dec599b2a98c99c487e"
+  },
+  "reference/edge_vararg.lua": {
+    "minimum": "5.1",
+    "sha256": "3e5bcc85de3be8698da763f018d46abaa6ae35b579e7365d51a31f336a7426d1"
+  },
+  "reference/edge_warn_54.lua": {
+    "minimum": "5.4",
+    "sha256": "322c8d45fed6e145e57a57529d1eb343f7cf246ae2912ba6c33a9edc954f7369"
+  },
+  "reference/fib.lua": {
+    "minimum": "5.1",
+    "sha256": "e7cb5dbc76c052233ae5d8faff114a062a80e883a886bed3beed9e6b4f43f60d"
+  },
+  "reference/fibfor.lua": {
+    "minimum": "5.1",
+    "sha256": "34735e769e6dd4f7d2880b9ca4004e8a4fbeba6209e41f3c46141f857830b244"
+  },
+  "reference/life.lua": {
+    "minimum": "5.1",
+    "sha256": "41040eba9f0de0cb887817ee1c84907e86665506bbbb1363ebdf6f8a851c077f"
+  },
+  "reference/multi_assign_semantics_test.lua": {
+    "minimum": "5.1",
+    "sha256": "585723c90a521a8a203d5b309ffe60cf52d73b8eb41e70a0d0416aff790a4f10"
+  },
+  "reference/upvalues.lua": {
+    "minimum": "5.1",
+    "sha256": "8c00e9e2b8255534ec64b34200049af1913cf33954308804249f2755827c6f00"
+  },
+  "runtime/break_guard_reverse_loop.lua": {
+    "minimum": "5.1",
+    "sha256": "d32ed8b929d630775abc816c77f188276d08bbb887fd031a1ef4a8fbf2221709"
+  },
+  "runtime/closure_phi_callbacks.lua": {
+    "minimum": "5.1",
+    "sha256": "ceb9008ea9fa3a14e7139c8cd7e2b52bd9440ab4d4cd32c29c26f0b64a62e23c"
+  },
+  "runtime/closures_vararg.lua": {
+    "minimum": "5.1",
+    "sha256": "22c12a72e3be940594f09cdcd932c715d607413d4510318fe01d58491f201be4"
+  },
+  "runtime/control_flow.lua": {
+    "minimum": "5.1",
+    "sha256": "c601a0e74eb6a288005c832977fffa9adf9352c3f485644ad5568f97c841ea22"
+  },
+  "runtime/core_values.lua": {
+    "minimum": "5.1",
+    "sha256": "f5dced170c5a08498cfa04193fa26dab329a45e5357dcfef34d2b31ccd14b430"
+  },
+  "runtime/elseif_table_guard.lua": {
+    "minimum": "5.1",
+    "sha256": "af36917769c98c2ac78f812574a4d67f5dfb90464c04915cdc47c56c17cc4987"
+  },
+  "runtime/integer_bitwise_53.lua": {
+    "minimum": "5.3",
+    "sha256": "8259342cabd63d44edfd16ea27a23aadd6356a0ebc09f977bdeb1b9a7e3e1c0b"
+  },
+  "runtime/newworld_stripped_patterns.lua": {
+    "minimum": "5.1",
+    "sha256": "8d5cdc285c3f7bdb8ed123fd99582aa980641117833f6ea829d94b9189b135f3"
+  },
+  "runtime/raw_byte_strings.lua": {
+    "minimum": "5.1",
+    "sha256": "cbec8dc2b0a07fff7ad41946370053fb3accd42e81908e565d39957705354f8a"
+  },
+  "runtime/shared_false_guards.lua": {
+    "minimum": "5.1",
+    "sha256": "392ca545f9d7c7fa38c268175de9fcc4944f35d41a42f74b39387956ad300ba7"
+  },
+  "runtime/table_phi_mutation.lua": {
+    "minimum": "5.1",
+    "sha256": "9f0b72ccf5a7941cbb55fbf7e1dd808ea25804e2dbaa026ae2850e9f62836db5"
+  }
+}

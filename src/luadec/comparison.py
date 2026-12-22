@@ -1,0 +1,76 @@
+"""Executable identity across containers, pointer widths, endianness and debug levels."""
+
+from __future__ import annotations
+
+import struct
+from collections.abc import Iterator
+
+from .chunk.prototype import Chunk, Constant, Prototype
+from .jit.reader import FR2, JitPrototype, Table
+
+
+def scalar(value: Constant) -> tuple[type, object]:
+    # True, integer 1 and floating 1.0 are different constants. Compare float
+    # bits to retain signed zero and avoid NaN equality rules.
+    return type(value), struct.pack(">d", value) if isinstance(value, float) else value
+
+
+def compatible(left: Chunk, right: Chunk) -> bool:
+    a, b = left.header, right.header
+    return (
+        a.version == b.version
+        and a.integer_size == b.integer_size
+        and a.number_size == b.number_size
+        and a.integral == b.integral
+        and left.is_jit == right.is_jit
+        and (not left.is_jit or (a.dump_flags & FR2) == (b.dump_flags & FR2))
+    )
+
+
+def constants(p: Prototype) -> Iterator[Constant]:
+    yield from p.constants
+    if isinstance(p, JitPrototype):
+        for obj in p.objects:
+            if isinstance(obj, bytes):
+                yield obj
+            elif isinstance(obj, Table):
+                yield from obj.array
+                for key, value in obj.pairs:
+                    yield key
+                    yield value
+
+
+def _objects(p: Prototype) -> Iterator[object]:
+    if isinstance(p, JitPrototype):
+        for obj in p.objects:
+            if isinstance(obj, Table):
+                yield (
+                    tuple(map(scalar, obj.array)),
+                    tuple((scalar(k), scalar(v)) for k, v in obj.pairs),
+                )
+            else:
+                yield obj
+
+
+def changes(p: Prototype, q: Prototype) -> list[str]:
+    """Compare one prototype, including its executable upvalue descriptors."""
+    result = []
+    if (p.params, p.flags) != (q.params, q.flags):
+        result.append("signature")
+    if p.stack != q.stack:
+        result.append("stack")
+    if len(p.children) != len(q.children):
+        result.append("children")
+    if [(u.instack, u.index, u.kind) for u in p.upvalues] != [
+        (u.instack, u.index, u.kind) for u in q.upvalues
+    ]:
+        result.append("captures")
+    if p.code != q.code:
+        result.append("instructions")
+    if len(p.constants) != len(q.constants) or any(
+        scalar(x) != scalar(y) for x, y in zip(p.constants, q.constants, strict=True)
+    ):
+        result.append("constants")
+    if list(_objects(p)) != list(_objects(q)):
+        result.append("objects")
+    return result

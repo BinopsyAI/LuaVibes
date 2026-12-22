@@ -1,0 +1,562 @@
+{
+  "aarch64-5.1-debug.luac": {
+    "bits": 64,
+    "endian": "little",
+    "sha256": "1b45989a08e7151528181a001fb5cff0a35344c040e0f79b576abcd857d3833d",
+    "signature": "70019bb7a10c41d6c264fd7b4d083507aea0443d9ef7d340bee2625354723667",
+    "strip": false,
+    "version": "5.1"
+  },
+  "aarch64-5.1-strip.luac": {
+    "bits": 64,
+    "endian": "little",
+    "sha256": "5c0ff798c9346cf2c8ebaa2f6ea6d815bbd619d49d280ba150d3a3824c4c1ff7",
+    "signature": "d67a97c122bd55caa53a2c9ed36da7f86677a10471308ad632c9eb891fad1e98",
+    "strip": true,
+    "version": "5.1"
+  },
+  "aarch64-5.2-debug.luac": {
+    "bits": 64,
+    "endian": "little",
+    "sha256": "ccfb9c1a33e05269b885a6d7cf782cfb26a45271626155610f1f17a9bdcf00df",
+    "signature": "48c2771b235c36101fb8606b51377cb97f09416ae255a0c47e4afe78081a75d0",
+    "strip": false,
+    "version": "5.2"
+  },
+  "aarch64-5.2-strip.luac": {
+    "bits": 64,
+    "endian": "little",
+    "sha256": "0bc0635eb71a7214a1ff978a7fe020e39f2a0e10d65bc8e88b1d81b9f0d44a9e",
+    "signature": "c0ff4b8c16bc381dc2f4431c7fc46a0dd4bd4b1a696983887b3c322c8744a226",
+    "strip": true,
+    "version": "5.2"
+  },
+  "aarch64-5.3-debug.luac": {
+    "bits": 64,
+    "endian": "little",
+    "sha256": "33a406f35a79055709d33d0e5103f3b5f9d7f25275ba87c598538790c5826363",
+    "signature": "2ae9d671c8dc496f793270969014244305f9c67220f9aeb56bc3f163b66f9c0c",
+    "strip": false,
+    "version": "5.3"
+  },
+  "aarch64-5.3-strip.luac": {
+    "bits": 64,
+    "endian": "little",
+    "sha256": "3a7a9ad550fcedbc99e0381feee2cb68989948635f5504e64eaf8bb6754f8f6a",
+    "signature": "a87aca0317d5d209e214df7bf175e4fb958fb203ba7a74446bc99a4888e23fdb",
+    "strip": true,
+    "version": "5.3"
+  },
+  "aarch64-5.4-debug.luac": {
+    "bits": 64,
+    "endian": "little",
+    "sha256": "b4e582dc99a59951d999b35d9ad136bef14e9fdccb8319d1e30ec976388b9fa7",
+    "signature": "5ae5be8d03d351bfe11237e63384da355d380182dae61172765f9e845db8b7e0",
+    "strip": false,
+    "version": "5.4"
+  },
+  "aarch64-5.4-strip.luac": {
+    "bits": 64,
+    "endian": "little",
+    "sha256": "96c0056c5f5df57a7a00a867131e85a251faec3c7fcfbe43a6361ae32a15a62b",
+    "signature": "3899984cd17cf340faef9fac3b3301e5706b3beaad3c3e474a4f7ca03059524d",
+    "strip": true,
+    "version": "5.4"
+  },
+  "aarch64-5.5-debug.luac": {
+    "bits": 64,
+    "endian": "little",
+    "sha256": "f618e0d4982d7bd22318acaa7402ec3ea1af9bba977b2c64e8af963264b09e91",
+    "signature": "9f7eb0b0b4fd30d3f44304cacd253bd3c396a508423a0a40cea242c6db6e663e",
+    "strip": false,
+    "version": "5.5"
+  },
+  "aarch64-5.5-strip.luac": {
+    "bits": 64,
+    "endian": "little",
+    "sha256": "236e3bdfdb4b8b968fec1631fd61d9695958c6731a92843f945d8dfcadfa1152",
+    "signature": "451cb288c420d404aae78ec6796309ce91cb34c4fbaecb4550d149d290c908f4",
+    "strip": true,
+    "version": "5.5"
+  },
+  "armv7-5.1-debug.luac": {
+    "bits": 32,
+    "endian": "little",
+    "sha256": "d674074222548dd35816c25f77c79a858e7be21e53201fd478e5705f0a7d0ff4",
+    "signature": "70019bb7a10c41d6c264fd7b4d083507aea0443d9ef7d340bee2625354723667",
+    "strip": false,
+    "version": "5.1"
+  },
+  "armv7-5.1-strip.luac": {
+    "bits": 32,
+    "endian": "little",
+    "sha256": "4dea4c2a8cb663edc4b3483f9200f5c1a6c35b75adf0ea1d8f37fbcb53529f6b",
+    "signature": "d67a97c122bd55caa53a2c9ed36da7f86677a10471308ad632c9eb891fad1e98",
+    "strip": true,
+    "version": "5.1"
+  },
+  "armv7-5.2-debug.luac": {
+    "bits": 32,
+    "endian": "little",
+    "sha256": "5e88eef031940351f6670608396f39e4c6eab4d4d9734fb20767bcdf1573d863",
+    "signature": "48c2771b235c36101fb8606b51377cb97f09416ae255a0c47e4afe78081a75d0",
+    "strip": false,
+    "version": "5.2"
+  },
+  "armv7-5.2-strip.luac": {
+    "bits": 32,
+    "endian": "little",
+    "sha256": "e3107ee7212cd66335e98190a1a062b9206c7c637914fa8964d088e9017e4f71",
+    "signature": "c0ff4b8c16bc381dc2f4431c7fc46a0dd4bd4b1a696983887b3c322c8744a226",
+    "strip": true,
+    "version": "5.2"
+  },
+  "armv7-5.3-debug.luac": {
+    "bits": 32,
+    "endian": "little",
+    "sha256": "d2e492d965dbdfd590b06d52e0840ef93a6bcae6ad8cec92303f8f5e016365b4",
+    "signature": "2ae9d671c8dc496f793270969014244305f9c67220f9aeb56bc3f163b66f9c0c",
+    "strip": false,
+    "version": "5.3"
+  },
+  "armv7-5.3-strip.luac": {
+    "bits": 32,
+    "endian": "little",
+    "sha256": "108d106d5945f69212bbf3a825f650b79d657b8631429409a26e73de6fb1e1c8",
+    "signature": "a87aca0317d5d209e214df7bf175e4fb958fb203ba7a74446bc99a4888e23fdb",
+    "strip": true,
+    "version": "5.3"
+  },
+  "armv7-5.4-debug.luac": {
+    "bits": 32,
+    "endian": "little",
+    "sha256": "b4e582dc99a59951d999b35d9ad136bef14e9fdccb8319d1e30ec976388b9fa7",
+    "signature": "5ae5be8d03d351bfe11237e63384da355d380182dae61172765f9e845db8b7e0",
+    "strip": false,
+    "version": "5.4"
+  },
+  "armv7-5.4-strip.luac": {
+    "bits": 32,
+    "endian": "little",
+    "sha256": "96c0056c5f5df57a7a00a867131e85a251faec3c7fcfbe43a6361ae32a15a62b",
+    "signature": "3899984cd17cf340faef9fac3b3301e5706b3beaad3c3e474a4f7ca03059524d",
+    "strip": true,
+    "version": "5.4"
+  },
+  "armv7-5.5-debug.luac": {
+    "bits": 32,
+    "endian": "little",
+    "sha256": "f618e0d4982d7bd22318acaa7402ec3ea1af9bba977b2c64e8af963264b09e91",
+    "signature": "9f7eb0b0b4fd30d3f44304cacd253bd3c396a508423a0a40cea242c6db6e663e",
+    "strip": false,
+    "version": "5.5"
+  },
+  "armv7-5.5-strip.luac": {
+    "bits": 32,
+    "endian": "little",
+    "sha256": "236e3bdfdb4b8b968fec1631fd61d9695958c6731a92843f945d8dfcadfa1152",
+    "signature": "451cb288c420d404aae78ec6796309ce91cb34c4fbaecb4550d149d290c908f4",
+    "strip": true,
+    "version": "5.5"
+  },
+  "mips64-5.1-debug.luac": {
+    "bits": 64,
+    "endian": "big",
+    "sha256": "88952ed45d6ca9e42a1fc102420ff6b0b8cb9e37b83cccc5fe6480d581b5dd7d",
+    "signature": "70019bb7a10c41d6c264fd7b4d083507aea0443d9ef7d340bee2625354723667",
+    "strip": false,
+    "version": "5.1"
+  },
+  "mips64-5.1-strip.luac": {
+    "bits": 64,
+    "endian": "big",
+    "sha256": "fc30e8a4e281a32dc0e2f2bcde9f92e467d02d1068d16b1f5bb4a732c28cbe77",
+    "signature": "d67a97c122bd55caa53a2c9ed36da7f86677a10471308ad632c9eb891fad1e98",
+    "strip": true,
+    "version": "5.1"
+  },
+  "mips64-5.2-debug.luac": {
+    "bits": 64,
+    "endian": "big",
+    "sha256": "7325f8a59b696e8fd6bf3398d2fa724ba6bcc07dd401920dda289ded9a96a98f",
+    "signature": "48c2771b235c36101fb8606b51377cb97f09416ae255a0c47e4afe78081a75d0",
+    "strip": false,
+    "version": "5.2"
+  },
+  "mips64-5.2-strip.luac": {
+    "bits": 64,
+    "endian": "big",
+    "sha256": "d6f9ab7bf26237747781e80492de55af18ee79139adb69348bb3935d52560562",
+    "signature": "c0ff4b8c16bc381dc2f4431c7fc46a0dd4bd4b1a696983887b3c322c8744a226",
+    "strip": true,
+    "version": "5.2"
+  },
+  "mips64-5.3-debug.luac": {
+    "bits": 64,
+    "endian": "big",
+    "sha256": "4067e43946f666b77d101fd5d59eda0d6737793725ec219efc498e042a743f39",
+    "signature": "2ae9d671c8dc496f793270969014244305f9c67220f9aeb56bc3f163b66f9c0c",
+    "strip": false,
+    "version": "5.3"
+  },
+  "mips64-5.3-strip.luac": {
+    "bits": 64,
+    "endian": "big",
+    "sha256": "59f483d3aef708173cde10591500dcbba42d8bee212ae98e7fd8b793323ddbb6",
+    "signature": "a87aca0317d5d209e214df7bf175e4fb958fb203ba7a74446bc99a4888e23fdb",
+    "strip": true,
+    "version": "5.3"
+  },
+  "mips64-5.4-debug.luac": {
+    "bits": 64,
+    "endian": "big",
+    "sha256": "d30b08c1f169380e7acbdf87070116da02932b9ae03ba02c8795b8616df60cfe",
+    "signature": "5ae5be8d03d351bfe11237e63384da355d380182dae61172765f9e845db8b7e0",
+    "strip": false,
+    "version": "5.4"
+  },
+  "mips64-5.4-strip.luac": {
+    "bits": 64,
+    "endian": "big",
+    "sha256": "a0c7c46e33b7c4dca924cc67fe49e167ae9709fffbf42d360e40b55a44f00c94",
+    "signature": "3899984cd17cf340faef9fac3b3301e5706b3beaad3c3e474a4f7ca03059524d",
+    "strip": true,
+    "version": "5.4"
+  },
+  "mips64-5.5-debug.luac": {
+    "bits": 64,
+    "endian": "big",
+    "sha256": "71c2457f457d5fba129df21c4c8e4e243d01830ea14cd9e800d7b5f74d3e90bd",
+    "signature": "9f7eb0b0b4fd30d3f44304cacd253bd3c396a508423a0a40cea242c6db6e663e",
+    "strip": false,
+    "version": "5.5"
+  },
+  "mips64-5.5-strip.luac": {
+    "bits": 64,
+    "endian": "big",
+    "sha256": "d41ac1e9b88d25c802990bc9a3506fbd69bd148034b7bec8c1b448bfe14acb50",
+    "signature": "451cb288c420d404aae78ec6796309ce91cb34c4fbaecb4550d149d290c908f4",
+    "strip": true,
+    "version": "5.5"
+  },
+  "ppc64-5.1-debug.luac": {
+    "bits": 64,
+    "endian": "big",
+    "sha256": "88952ed45d6ca9e42a1fc102420ff6b0b8cb9e37b83cccc5fe6480d581b5dd7d",
+    "signature": "70019bb7a10c41d6c264fd7b4d083507aea0443d9ef7d340bee2625354723667",
+    "strip": false,
+    "version": "5.1"
+  },
+  "ppc64-5.1-strip.luac": {
+    "bits": 64,
+    "endian": "big",
+    "sha256": "fc30e8a4e281a32dc0e2f2bcde9f92e467d02d1068d16b1f5bb4a732c28cbe77",
+    "signature": "d67a97c122bd55caa53a2c9ed36da7f86677a10471308ad632c9eb891fad1e98",
+    "strip": true,
+    "version": "5.1"
+  },
+  "ppc64-5.2-debug.luac": {
+    "bits": 64,
+    "endian": "big",
+    "sha256": "7325f8a59b696e8fd6bf3398d2fa724ba6bcc07dd401920dda289ded9a96a98f",
+    "signature": "48c2771b235c36101fb8606b51377cb97f09416ae255a0c47e4afe78081a75d0",
+    "strip": false,
+    "version": "5.2"
+  },
+  "ppc64-5.2-strip.luac": {
+    "bits": 64,
+    "endian": "big",
+    "sha256": "d6f9ab7bf26237747781e80492de55af18ee79139adb69348bb3935d52560562",
+    "signature": "c0ff4b8c16bc381dc2f4431c7fc46a0dd4bd4b1a696983887b3c322c8744a226",
+    "strip": true,
+    "version": "5.2"
+  },
+  "ppc64-5.3-debug.luac": {
+    "bits": 64,
+    "endian": "big",
+    "sha256": "4067e43946f666b77d101fd5d59eda0d6737793725ec219efc498e042a743f39",
+    "signature": "2ae9d671c8dc496f793270969014244305f9c67220f9aeb56bc3f163b66f9c0c",
+    "strip": false,
+    "version": "5.3"
+  },
+  "ppc64-5.3-strip.luac": {
+    "bits": 64,
+    "endian": "big",
+    "sha256": "59f483d3aef708173cde10591500dcbba42d8bee212ae98e7fd8b793323ddbb6",
+    "signature": "a87aca0317d5d209e214df7bf175e4fb958fb203ba7a74446bc99a4888e23fdb",
+    "strip": true,
+    "version": "5.3"
+  },
+  "ppc64-5.4-debug.luac": {
+    "bits": 64,
+    "endian": "big",
+    "sha256": "d30b08c1f169380e7acbdf87070116da02932b9ae03ba02c8795b8616df60cfe",
+    "signature": "5ae5be8d03d351bfe11237e63384da355d380182dae61172765f9e845db8b7e0",
+    "strip": false,
+    "version": "5.4"
+  },
+  "ppc64-5.4-strip.luac": {
+    "bits": 64,
+    "endian": "big",
+    "sha256": "a0c7c46e33b7c4dca924cc67fe49e167ae9709fffbf42d360e40b55a44f00c94",
+    "signature": "3899984cd17cf340faef9fac3b3301e5706b3beaad3c3e474a4f7ca03059524d",
+    "strip": true,
+    "version": "5.4"
+  },
+  "ppc64-5.5-debug.luac": {
+    "bits": 64,
+    "endian": "big",
+    "sha256": "71c2457f457d5fba129df21c4c8e4e243d01830ea14cd9e800d7b5f74d3e90bd",
+    "signature": "9f7eb0b0b4fd30d3f44304cacd253bd3c396a508423a0a40cea242c6db6e663e",
+    "strip": false,
+    "version": "5.5"
+  },
+  "ppc64-5.5-strip.luac": {
+    "bits": 64,
+    "endian": "big",
+    "sha256": "d41ac1e9b88d25c802990bc9a3506fbd69bd148034b7bec8c1b448bfe14acb50",
+    "signature": "451cb288c420d404aae78ec6796309ce91cb34c4fbaecb4550d149d290c908f4",
+    "strip": true,
+    "version": "5.5"
+  },
+  "riscv64-5.1-debug.luac": {
+    "bits": 64,
+    "endian": "little",
+    "sha256": "1b45989a08e7151528181a001fb5cff0a35344c040e0f79b576abcd857d3833d",
+    "signature": "70019bb7a10c41d6c264fd7b4d083507aea0443d9ef7d340bee2625354723667",
+    "strip": false,
+    "version": "5.1"
+  },
+  "riscv64-5.1-strip.luac": {
+    "bits": 64,
+    "endian": "little",
+    "sha256": "5c0ff798c9346cf2c8ebaa2f6ea6d815bbd619d49d280ba150d3a3824c4c1ff7",
+    "signature": "d67a97c122bd55caa53a2c9ed36da7f86677a10471308ad632c9eb891fad1e98",
+    "strip": true,
+    "version": "5.1"
+  },
+  "riscv64-5.2-debug.luac": {
+    "bits": 64,
+    "endian": "little",
+    "sha256": "ccfb9c1a33e05269b885a6d7cf782cfb26a45271626155610f1f17a9bdcf00df",
+    "signature": "48c2771b235c36101fb8606b51377cb97f09416ae255a0c47e4afe78081a75d0",
+    "strip": false,
+    "version": "5.2"
+  },
+  "riscv64-5.2-strip.luac": {
+    "bits": 64,
+    "endian": "little",
+    "sha256": "0bc0635eb71a7214a1ff978a7fe020e39f2a0e10d65bc8e88b1d81b9f0d44a9e",
+    "signature": "c0ff4b8c16bc381dc2f4431c7fc46a0dd4bd4b1a696983887b3c322c8744a226",
+    "strip": true,
+    "version": "5.2"
+  },
+  "riscv64-5.3-debug.luac": {
+    "bits": 64,
+    "endian": "little",
+    "sha256": "33a406f35a79055709d33d0e5103f3b5f9d7f25275ba87c598538790c5826363",
+    "signature": "2ae9d671c8dc496f793270969014244305f9c67220f9aeb56bc3f163b66f9c0c",
+    "strip": false,
+    "version": "5.3"
+  },
+  "riscv64-5.3-strip.luac": {
+    "bits": 64,
+    "endian": "little",
+    "sha256": "3a7a9ad550fcedbc99e0381feee2cb68989948635f5504e64eaf8bb6754f8f6a",
+    "signature": "a87aca0317d5d209e214df7bf175e4fb958fb203ba7a74446bc99a4888e23fdb",
+    "strip": true,
+    "version": "5.3"
+  },
+  "riscv64-5.4-debug.luac": {
+    "bits": 64,
+    "endian": "little",
+    "sha256": "b4e582dc99a59951d999b35d9ad136bef14e9fdccb8319d1e30ec976388b9fa7",
+    "signature": "5ae5be8d03d351bfe11237e63384da355d380182dae61172765f9e845db8b7e0",
+    "strip": false,
+    "version": "5.4"
+  },
+  "riscv64-5.4-strip.luac": {
+    "bits": 64,
+    "endian": "little",
+    "sha256": "96c0056c5f5df57a7a00a867131e85a251faec3c7fcfbe43a6361ae32a15a62b",
+    "signature": "3899984cd17cf340faef9fac3b3301e5706b3beaad3c3e474a4f7ca03059524d",
+    "strip": true,
+    "version": "5.4"
+  },
+  "riscv64-5.5-debug.luac": {
+    "bits": 64,
+    "endian": "little",
+    "sha256": "f618e0d4982d7bd22318acaa7402ec3ea1af9bba977b2c64e8af963264b09e91",
+    "signature": "9f7eb0b0b4fd30d3f44304cacd253bd3c396a508423a0a40cea242c6db6e663e",
+    "strip": false,
+    "version": "5.5"
+  },
+  "riscv64-5.5-strip.luac": {
+    "bits": 64,
+    "endian": "little",
+    "sha256": "236e3bdfdb4b8b968fec1631fd61d9695958c6731a92843f945d8dfcadfa1152",
+    "signature": "451cb288c420d404aae78ec6796309ce91cb34c4fbaecb4550d149d290c908f4",
+    "strip": true,
+    "version": "5.5"
+  },
+  "x86-5.1-debug.luac": {
+    "bits": 32,
+    "endian": "little",
+    "sha256": "d674074222548dd35816c25f77c79a858e7be21e53201fd478e5705f0a7d0ff4",
+    "signature": "70019bb7a10c41d6c264fd7b4d083507aea0443d9ef7d340bee2625354723667",
+    "strip": false,
+    "version": "5.1"
+  },
+  "x86-5.1-strip.luac": {
+    "bits": 32,
+    "endian": "little",
+    "sha256": "4dea4c2a8cb663edc4b3483f9200f5c1a6c35b75adf0ea1d8f37fbcb53529f6b",
+    "signature": "d67a97c122bd55caa53a2c9ed36da7f86677a10471308ad632c9eb891fad1e98",
+    "strip": true,
+    "version": "5.1"
+  },
+  "x86-5.2-debug.luac": {
+    "bits": 32,
+    "endian": "little",
+    "sha256": "5e88eef031940351f6670608396f39e4c6eab4d4d9734fb20767bcdf1573d863",
+    "signature": "48c2771b235c36101fb8606b51377cb97f09416ae255a0c47e4afe78081a75d0",
+    "strip": false,
+    "version": "5.2"
+  },
+  "x86-5.2-strip.luac": {
+    "bits": 32,
+    "endian": "little",
+    "sha256": "e3107ee7212cd66335e98190a1a062b9206c7c637914fa8964d088e9017e4f71",
+    "signature": "c0ff4b8c16bc381dc2f4431c7fc46a0dd4bd4b1a696983887b3c322c8744a226",
+    "strip": true,
+    "version": "5.2"
+  },
+  "x86-5.3-debug.luac": {
+    "bits": 32,
+    "endian": "little",
+    "sha256": "d2e492d965dbdfd590b06d52e0840ef93a6bcae6ad8cec92303f8f5e016365b4",
+    "signature": "2ae9d671c8dc496f793270969014244305f9c67220f9aeb56bc3f163b66f9c0c",
+    "strip": false,
+    "version": "5.3"
+  },
+  "x86-5.3-strip.luac": {
+    "bits": 32,
+    "endian": "little",
+    "sha256": "108d106d5945f69212bbf3a825f650b79d657b8631429409a26e73de6fb1e1c8",
+    "signature": "a87aca0317d5d209e214df7bf175e4fb958fb203ba7a74446bc99a4888e23fdb",
+    "strip": true,
+    "version": "5.3"
+  },
+  "x86-5.4-debug.luac": {
+    "bits": 32,
+    "endian": "little",
+    "sha256": "b4e582dc99a59951d999b35d9ad136bef14e9fdccb8319d1e30ec976388b9fa7",
+    "signature": "5ae5be8d03d351bfe11237e63384da355d380182dae61172765f9e845db8b7e0",
+    "strip": false,
+    "version": "5.4"
+  },
+  "x86-5.4-strip.luac": {
+    "bits": 32,
+    "endian": "little",
+    "sha256": "96c0056c5f5df57a7a00a867131e85a251faec3c7fcfbe43a6361ae32a15a62b",
+    "signature": "3899984cd17cf340faef9fac3b3301e5706b3beaad3c3e474a4f7ca03059524d",
+    "strip": true,
+    "version": "5.4"
+  },
+  "x86-5.5-debug.luac": {
+    "bits": 32,
+    "endian": "little",
+    "sha256": "f618e0d4982d7bd22318acaa7402ec3ea1af9bba977b2c64e8af963264b09e91",
+    "signature": "9f7eb0b0b4fd30d3f44304cacd253bd3c396a508423a0a40cea242c6db6e663e",
+    "strip": false,
+    "version": "5.5"
+  },
+  "x86-5.5-strip.luac": {
+    "bits": 32,
+    "endian": "little",
+    "sha256": "236e3bdfdb4b8b968fec1631fd61d9695958c6731a92843f945d8dfcadfa1152",
+    "signature": "451cb288c420d404aae78ec6796309ce91cb34c4fbaecb4550d149d290c908f4",
+    "strip": true,
+    "version": "5.5"
+  },
+  "x86_64-5.1-debug.luac": {
+    "bits": 64,
+    "endian": "little",
+    "sha256": "1b45989a08e7151528181a001fb5cff0a35344c040e0f79b576abcd857d3833d",
+    "signature": "70019bb7a10c41d6c264fd7b4d083507aea0443d9ef7d340bee2625354723667",
+    "strip": false,
+    "version": "5.1"
+  },
+  "x86_64-5.1-strip.luac": {
+    "bits": 64,
+    "endian": "little",
+    "sha256": "5c0ff798c9346cf2c8ebaa2f6ea6d815bbd619d49d280ba150d3a3824c4c1ff7",
+    "signature": "d67a97c122bd55caa53a2c9ed36da7f86677a10471308ad632c9eb891fad1e98",
+    "strip": true,
+    "version": "5.1"
+  },
+  "x86_64-5.2-debug.luac": {
+    "bits": 64,
+    "endian": "little",
+    "sha256": "ccfb9c1a33e05269b885a6d7cf782cfb26a45271626155610f1f17a9bdcf00df",
+    "signature": "48c2771b235c36101fb8606b51377cb97f09416ae255a0c47e4afe78081a75d0",
+    "strip": false,
+    "version": "5.2"
+  },
+  "x86_64-5.2-strip.luac": {
+    "bits": 64,
+    "endian": "little",
+    "sha256": "0bc0635eb71a7214a1ff978a7fe020e39f2a0e10d65bc8e88b1d81b9f0d44a9e",
+    "signature": "c0ff4b8c16bc381dc2f4431c7fc46a0dd4bd4b1a696983887b3c322c8744a226",
+    "strip": true,
+    "version": "5.2"
+  },
+  "x86_64-5.3-debug.luac": {
+    "bits": 64,
+    "endian": "little",
+    "sha256": "33a406f35a79055709d33d0e5103f3b5f9d7f25275ba87c598538790c5826363",
+    "signature": "2ae9d671c8dc496f793270969014244305f9c67220f9aeb56bc3f163b66f9c0c",
+    "strip": false,
+    "version": "5.3"
+  },
+  "x86_64-5.3-strip.luac": {
+    "bits": 64,
+    "endian": "little",
+    "sha256": "3a7a9ad550fcedbc99e0381feee2cb68989948635f5504e64eaf8bb6754f8f6a",
+    "signature": "a87aca0317d5d209e214df7bf175e4fb958fb203ba7a74446bc99a4888e23fdb",
+    "strip": true,
+    "version": "5.3"
+  },
+  "x86_64-5.4-debug.luac": {
+    "bits": 64,
+    "endian": "little",
+    "sha256": "b4e582dc99a59951d999b35d9ad136bef14e9fdccb8319d1e30ec976388b9fa7",
+    "signature": "5ae5be8d03d351bfe11237e63384da355d380182dae61172765f9e845db8b7e0",
+    "strip": false,
+    "version": "5.4"
+  },
+  "x86_64-5.4-strip.luac": {
+    "bits": 64,
+    "endian": "little",
+    "sha256": "96c0056c5f5df57a7a00a867131e85a251faec3c7fcfbe43a6361ae32a15a62b",
+    "signature": "3899984cd17cf340faef9fac3b3301e5706b3beaad3c3e474a4f7ca03059524d",
+    "strip": true,
+    "version": "5.4"
+  },
+  "x86_64-5.5-debug.luac": {
+    "bits": 64,
+    "endian": "little",
+    "sha256": "f618e0d4982d7bd22318acaa7402ec3ea1af9bba977b2c64e8af963264b09e91",
+    "signature": "9f7eb0b0b4fd30d3f44304cacd253bd3c396a508423a0a40cea242c6db6e663e",
+    "strip": false,
+    "version": "5.5"
+  },
+  "x86_64-5.5-strip.luac": {
+    "bits": 64,
+    "endian": "little",
+    "sha256": "236e3bdfdb4b8b968fec1631fd61d9695958c6731a92843f945d8dfcadfa1152",
+    "signature": "451cb288c420d404aae78ec6796309ce91cb34c4fbaecb4550d149d290c908f4",
+    "strip": true,
+    "version": "5.5"
+  }
+}

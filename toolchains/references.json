@@ -1,0 +1,57 @@
+{
+  "lua-5.1.5_Linux68_64_bin.tar.gz": {
+    "sha1": "215d27108db69778b01888b7ba16df0556aa7908",
+    "url": "https://downloads.sourceforge.net/project/luabinaries/5.1.5/Tools%20Executables/lua-5.1.5_Linux68_64_bin.tar.gz",
+    "sha256": "2c8c4c16dce54271b723cf5e5b41e3f933868cd2ba4e9be0415a78bc0fb201ae",
+    "version": "5.1"
+  },
+  "lua-5.2.4_Linux68_64_bin.tar.gz": {
+    "sha1": "f6b5eb2b90c3cd26582d7f3c33cb026a0a808b67",
+    "url": "https://downloads.sourceforge.net/project/luabinaries/5.2.4/Tools%20Executables/lua-5.2.4_Linux68_64_bin.tar.gz",
+    "sha256": "fdf434a6e534bc4e6a79986c5b13619040c32cf4700db96a835685303f7e2b4f",
+    "version": "5.2"
+  },
+  "lua-5.3.6_Linux68_64_bin.tar.gz": {
+    "sha1": "8cc3c22feff6c56032c710b9f76f93284ff6abc6",
+    "url": "https://downloads.sourceforge.net/project/luabinaries/5.3.6/Tools%20Executables/lua-5.3.6_Linux68_64_bin.tar.gz",
+    "sha256": "da70682a4126c5d973957258b3c69b7d5fdc8542340c8693eb17c73d0b7eab19",
+    "version": "5.3"
+  },
+  "lua-5.4.8_Linux68_64_bin.tar.gz": {
+    "sha1": "b43383c5af9eb19c6b32df60e7d34aa1e945c2e1",
+    "url": "https://downloads.sourceforge.net/project/luabinaries/5.4.8/Tools%20Executables/lua-5.4.8_Linux68_64_bin.tar.gz",
+    "sha256": "dab59567a0e92a5afa2da96ae4077f7e98cb1dfca8e93a4369fb86ab709d0923",
+    "version": "5.4"
+  },
+  "lua-5.5.0_Linux68_64_bin.tar.gz": {
+    "sha1": "962138d3648c22fa7a0e33a4d283fc5f50adf874",
+    "url": "https://downloads.sourceforge.net/project/luabinaries/5.5.0/Tools%20Executables/lua-5.5.0_Linux68_64_bin.tar.gz",
+    "sha256": "49c8719218dc60b41dcb4c0e84785df078975678f8894e57d96c1b47908ef253",
+    "version": "5.5"
+  },
+  "lua5.1_5.1.5-13_amd64.deb": {
+    "sha256": "8f22f5ff961d4574554440f6e9f0c8f4ac82ebc809271e1f96764ff606fff677",
+    "url": "https://deb.debian.org/debian/pool/main/l/lua5.1/lua5.1_5.1.5-13_amd64.deb",
+    "version": "5.1"
+  },
+  "lua5.2_5.2.4-4.1_amd64.deb": {
+    "sha256": "1caf2f3562741f4fc1f60cb173e8b112070afdcc01795a23898a12d6c155d0a1",
+    "url": "https://deb.debian.org/debian/pool/main/l/lua5.2/lua5.2_5.2.4-4.1_amd64.deb",
+    "version": "5.2"
+  },
+  "lua5.3_5.3.6-5_amd64.deb": {
+    "sha256": "3a0a3cda6bbfe1ec85d4e53ffd535f0f7e47d13b184af89ee5b871827b17c9cd",
+    "url": "https://deb.debian.org/debian/pool/main/l/lua5.3/lua5.3_5.3.6-5_amd64.deb",
+    "version": "5.3"
+  },
+  "lua5.4_5.4.9-2_amd64.deb": {
+    "sha256": "c44ee7b6c4edc2112acf72b31751b5f4fcf87595996375dde5fb23314b477d78",
+    "url": "https://deb.debian.org/debian/pool/main/l/lua5.4/lua5.4_5.4.9-2_amd64.deb",
+    "version": "5.4"
+  },
+  "lua5.5_5.5.1-2_amd64.deb": {
+    "sha256": "48e7a3ddf693c9cf71c0ce08831e5d8f13bd44c7bbb4059291515b791c92d8af",
+    "url": "https://deb.debian.org/debian/pool/main/l/lua5.5/lua5.5_5.5.1-2_amd64.deb",
+    "version": "5.5"
+  }
+}
