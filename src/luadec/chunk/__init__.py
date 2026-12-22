@@ -44,10 +44,15 @@ def parse(
         chunk = DumpReader(r, limits).read()
     else:
         header = read_header(r, version)
-        main = PARSERS[header.version](r, header, limits).function(None)
-        if header.main_upvalues is not None and header.main_upvalues != len(main.upvalues):
-            r.fail("main upvalue count mismatch")
-        chunk = Chunk(header, main, r.start, r.pos - r.start)
+        if header.variant.startswith("stack"):
+            from ..stack.reader import StackReader
+
+            chunk = StackReader(r, header, limits).read()
+        else:
+            main = PARSERS[header.version](r, header, limits).function(None)
+            if header.main_upvalues is not None and header.main_upvalues != len(main.upvalues):
+                r.fail("main upvalue count mismatch")
+            chunk = Chunk(header, main, r.start, r.pos - r.start)
     # Bind external metadata to this exact dump, excluding container bytes.
     with memoryview(data)[chunk.offset : chunk.offset + chunk.length] as raw:
         chunk.sha256 = hashlib.sha256(raw).hexdigest()

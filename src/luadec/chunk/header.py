@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 from ..binary.reader import ByteOrder, Reader
 from ..errors import ChunkError
+from ..stack.versions import STACK_VERSIONS
 
 MAGIC = b"\x1bLua"
 CHECK = b"\x19\x93\r\n\x1a\n"
@@ -29,7 +30,7 @@ class Header:
 
 
 def version_name(value: str | int) -> str:
-    for name in VERSIONS.values():
+    for name in (*VERSIONS.values(), *STACK_VERSIONS.values(), "2.5", "3.0"):
         if str(value) in (name, name.replace(".", "")):
             return name
     raise ChunkError(f"unsupported Lua version {value!r}")
@@ -54,9 +55,15 @@ def _detect(r: Reader, width: int, expected: int) -> ByteOrder:
 def read_header(r: Reader, override: str | int | None = None) -> Header:
     r.expect(MAGIC, "Lua signature")
     raw = r.byte()
-    version = VERSIONS.get(raw) if override is None else version_name(override)
+    version = (
+        VERSIONS.get(raw, STACK_VERSIONS.get(raw)) if override is None else version_name(override)
+    )
     if version is None:
         r.fail(f"unsupported Lua version byte {raw:#x}")
+    if version in STACK_VERSIONS.values() or version in ("2.5", "3.0"):
+        from ..stack.header import read_stack_header
+
+        return read_stack_header(r, version)
     if r.byte():
         r.fail("unsupported binary format")
     integral = False

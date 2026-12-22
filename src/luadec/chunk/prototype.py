@@ -88,6 +88,14 @@ class Chunk:
         return self.header.variant.startswith("luajit-")
 
     @property
+    def is_stack(self) -> bool:
+        return self.header.variant.startswith("stack")
+
+    @property
+    def inspection_only(self) -> bool:
+        return self.is_stack
+
+    @property
     def source(self) -> str | None:
         return self.main.source.decode("utf-8", "backslashreplace") if self.main.source else None
 

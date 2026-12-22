@@ -259,6 +259,8 @@ def reconstruct(
     source_map: bool = True,
 ) -> Reconstruction:
     """Reconstruct source and optional native PC mappings, without running a VM."""
+    if chunk.inspection_only:
+        raise ReconstructionError(f"source recovery unavailable for {chunk.version}, use --disasm")
     original = chunk
     issues: list[Diagnostic] = []
     frames: dict[str, list[Origin]] = {}

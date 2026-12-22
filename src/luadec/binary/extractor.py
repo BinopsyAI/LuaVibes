@@ -76,6 +76,10 @@ def identify(data: Buffer) -> tuple[str, list[tuple[int, int, str | None]]]:
 
 
 def validate_references(chunk: Chunk, table: OpcodeTable | None = None) -> None:
+    if chunk.is_stack:
+        if table is not None:
+            raise LuaError("register opcode tables cannot decode a stack VM")
+        return  # The stack reader resolves jumps, symbols and child references in one pass.
     if chunk.is_jit:
         from ..jit.opcodes import validate
 

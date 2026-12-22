@@ -15,6 +15,8 @@ def _value(v: Value) -> str:
 
 
 def dump_ssa(chunk: Chunk, table: OpcodeTable | None = None) -> str:
+    if chunk.inspection_only:
+        raise LuaError(f"SSA unavailable for {chunk.version}, use --disasm")
     if chunk.is_jit:
         from ..jit.lower import IR_TABLE, lower
 

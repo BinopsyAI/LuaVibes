@@ -77,6 +77,8 @@ class OpcodeTable:
 
     @classmethod
     def standard(cls, version: str) -> OpcodeTable:
+        if version not in NAMES:
+            raise LuaError(f"unsupported register opcode version {version}")
         entries = {i: (name, mode(version, name)) for i, name in enumerate(NAMES[version])}
         layout = (7, 8, 8, 8, True) if version >= "5.4" else (6, 8, 9, 9, False)
         return cls(version, entries, *layout)

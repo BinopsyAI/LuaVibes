@@ -313,6 +313,8 @@ def compare_chunks(
     table: OpcodeTable | None = None,
 ) -> Verification:
     """Check executable identity, then report weaker preservation of structure separately."""
+    if original.inspection_only or rebuilt.inspection_only:
+        return Verification("incompatible", "source verification is unavailable for this format")
     if not compatible(original, rebuilt):
         return Verification(
             "incompatible", f"expected {_profile(original)}, got {_profile(rebuilt)}"
@@ -435,6 +437,8 @@ def verify(
     protected: tuple[Path, ...] = (),
 ) -> Verification:
     """Compile only source text. A successful comparison never proves runtime behavior."""
+    if chunk.inspection_only:
+        return Verification("incompatible", "source verification is unavailable for this format")
     selected = None
     compiling = False
     if not 0 < timeout <= 600:

@@ -1,0 +1,92 @@
+{
+  "x86-2.4-debug.luac": {
+    "sha256": "c7db0066dec7316fe266e1f8f6ccaa9a762f13d9ccb92cb8632a78e42a742842",
+    "version": "2.4",
+    "instructions": 21,
+    "source": "sample",
+    "compiler": "2.4",
+    "producer": "x86",
+    "mode": "debug"
+  },
+  "armv7-2.5-plain.luac": {
+    "sha256": "b88fe9f966d0f90b71a4f583ee3b38696fdbec8152512f2a951ab49926178204",
+    "version": "2.5-3.0",
+    "instructions": 21,
+    "source": "record",
+    "compiler": "2.5",
+    "producer": "armv7",
+    "mode": "plain"
+  },
+  "ppc64-3.0-debug.luac": {
+    "sha256": "27f5fe7ecdd9f14e29fe84a9c7acfcbd56d960ca49cd6a487b6c6355831fe96d",
+    "version": "2.5-3.0",
+    "instructions": 17,
+    "source": "while",
+    "compiler": "3.0",
+    "producer": "ppc64",
+    "mode": "debug"
+  },
+  "x86-3.1-debug.luac": {
+    "sha256": "3f3b1d62a67ac44c99829850f9c7a32d708793d3e9c9175fb74249ecbb549424",
+    "version": "3.1",
+    "instructions": 38,
+    "source": "sample",
+    "compiler": "3.1",
+    "producer": "x86",
+    "mode": "debug"
+  },
+  "aarch64-3.1-plain.luac": {
+    "sha256": "c683a8a1f511a8aa2998932a63d0006fd0a685eda013eac34846d2e0c6053260",
+    "version": "3.1",
+    "instructions": 17,
+    "source": "literal",
+    "compiler": "3.1",
+    "producer": "aarch64",
+    "mode": "plain"
+  },
+  "riscv64-3.2.1-debug.luac": {
+    "sha256": "f4fe113c195483163c247923481def2e82b7e91c9baf6e8db3c3d8de67a28f38",
+    "version": "3.2",
+    "instructions": 23,
+    "source": "varargs",
+    "compiler": "3.2.1",
+    "producer": "riscv64",
+    "mode": "debug"
+  },
+  "mips64-3.2.2-native.luac": {
+    "sha256": "4a94b1fc4f4819329512a63089fc6e6db1a6dad04b636c25ac6dda8b78d482b0",
+    "version": "3.2",
+    "instructions": 38,
+    "source": "sample",
+    "compiler": "3.2.2",
+    "producer": "mips64",
+    "mode": "native"
+  },
+  "x86-4.0-strip.luac": {
+    "sha256": "a633b4870cbee739a8f4e4a90dfa7dc41d23343493a12aec5bf3c9b989528cfb",
+    "version": "4.0",
+    "instructions": 16,
+    "source": "generic",
+    "compiler": "4.0",
+    "producer": "x86",
+    "mode": "strip"
+  },
+  "ppc64-4.0.1-debug.luac": {
+    "sha256": "04e014352466e89819c1e295792409ae6a453d752ee288dae78ff2df0e541259",
+    "version": "4.0",
+    "instructions": 14,
+    "source": "literal",
+    "compiler": "4.0.1",
+    "producer": "ppc64",
+    "mode": "debug"
+  },
+  "x86_64-4.0.1-debug.luac": {
+    "sha256": "07b349d60c214e8379707da16c95584bd6d795353653a621f66869e5dd95fd34",
+    "version": "4.0",
+    "instructions": 19,
+    "source": "closure",
+    "compiler": "4.0.1",
+    "producer": "x86_64",
+    "mode": "debug"
+  }
+}

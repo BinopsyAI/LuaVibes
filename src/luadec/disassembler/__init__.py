@@ -80,6 +80,12 @@ def describe(
 
 
 def listing(chunk: Chunk, table: OpcodeTable | None = None) -> dict[str, Any]:
+    if chunk.is_stack:
+        from ..stack.disasm import listing as stack_listing
+
+        if table is not None:
+            raise LuaError("register opcode tables cannot decode a stack VM")
+        return stack_listing(chunk)
     if chunk.is_jit:
         from ..jit.disasm import listing as jit_listing
 
@@ -147,6 +153,12 @@ def listing(chunk: Chunk, table: OpcodeTable | None = None) -> dict[str, Any]:
 def disassemble(chunk: Chunk, *, table: OpcodeTable | None = None, as_json: bool = False) -> str:
     if as_json:
         return json.dumps(listing(chunk, table), indent=2, allow_nan=False)
+    if chunk.is_stack:
+        from ..stack.disasm import disassemble as stack_disassemble
+
+        if table is not None:
+            raise LuaError("register opcode tables cannot decode a stack VM")
+        return stack_disassemble(chunk)
     if chunk.is_jit:
         from ..jit.disasm import disassemble as jit_disassemble
 
