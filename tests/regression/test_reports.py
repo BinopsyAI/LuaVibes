@@ -24,6 +24,7 @@ def test_validation_report_pins_executable_inputs() -> None:
         "toolchains/wheels.sha256",
         "toolchains/dialects.json",
         "toolchains/official.json",
+        "toolchains/legacy.json",
         "toolchains/SHA512SUMS",
     ):
         assert path in names

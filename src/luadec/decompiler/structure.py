@@ -150,6 +150,107 @@ class Structurer:
                 todo.append(pos + 1)
         return end
 
+    def _guard50(self, lo: int, post: int, body: int) -> Expr | None:
+        """Reduce a branch-only short-circuit expression without duplicating calls."""
+        groups = []
+        for j in range(lo, post):
+            test = self.flat[j]
+            if test.kind != "branch" or test.body:
+                return None
+            groups.append((j, test.rhs[0], self.edges[j]))
+        while len(groups) > 1:
+            incoming = {target for _, _, target in groups}
+            for j in range(len(groups) - 1):
+                self.budget -= 1
+                if self.budget < 0:
+                    raise ReconstructionError("control-flow region limit exceeded")
+                start, left, to_left = groups[j]
+                right_start, right, to_right = groups[j + 1]
+                if right_start in incoming:
+                    continue
+                after = groups[j + 2][0] if j + 2 < len(groups) else post
+                if to_left == to_right:
+                    expr = Expr("bin", "or", (left, right))
+                elif to_left == after:
+                    expr = Expr("bin", "and", (invert(left), right))
+                else:
+                    continue
+                groups[j : j + 2] = [(start, expr, to_right)]
+                break
+            else:
+                return None
+        return groups[0][1] if groups and groups[0][2] == body else None
+
+    def _while50(self, entry: int, guard: int, hi: int) -> tuple[Statement, int] | None:
+        """5.0 places the condition after the body and jumps to it on entry."""
+        first = entry + 1
+        if not first < guard < hi or self.flat[entry].body:
+            return None
+        tail = next((j for j in reversed(self.back.get(first, [])) if guard <= j < hi), -1)
+        if (
+            tail < guard
+            and self.flat[first].pc in self.unreachable
+            and self._closed(first, guard, entry)
+        ):
+            if all(self.flat[j].pc in self.unreachable for j in range(first, guard)):
+                dead = self._body(first, guard, {guard}, guard)
+                return Statement(
+                    "while",
+                    self.flat[entry].pc,
+                    rhs=(Expr("literal", "false"),),
+                    body=dead,
+                    start=self.flat[entry].start,
+                ), guard
+        if tail < guard or not self._closed(first, tail + 1, entry):
+            return None
+        post = tail + 1
+        latch = self.flat[tail]
+        if latch.kind not in ("branch", "jump"):
+            return None
+        # Reorder only the high-level regions. The original SSA and native
+        # instruction locations stay intact, including calls in a condition.
+        condition = Expr("literal", "true")
+        prefix: list[Statement] = []
+        reduced = self._guard50(guard, post, first)
+        if reduced is not None:
+            condition = reduced
+        elif tail != guard or latch.body:
+            # In the guard alone, a true backedge reaches the body (the
+            # guard's continuation). The false edge reaches a synthetic break.
+            end = latch.last + 1
+            block = []
+            for j in range(guard, post):
+                part = self.flat[j]
+                if part.dest is not None:
+                    dest = self.edges[j]
+                    if dest == first:
+                        part = replace(part, dest=end + 1)
+                    elif dest == post:
+                        part = replace(part, dest=end)
+                    elif not j < dest < post:
+                        return None
+                block.append(part)
+            block.append(Statement("break", latch.pc, start=end, last=latch.last))
+            nested = Structurer(block, self.code, self.unreachable)
+            prefix = nested.run()
+            if nested.labels:
+                raise ReconstructionError(
+                    f"pc {latch.pc + 1}: cannot structure Lua 5.0 loop condition"
+                )
+        body = self._body(first, guard, {guard}, post)
+        if guard in self.labels:
+            body.append(Statement("nop", self.flat[guard].pc, start=self.flat[guard].start))
+        loop = Statement(
+            "while",
+            self.flat[guard].pc,
+            rhs=(condition,),
+            body=prefix + body,
+            start=self.flat[entry].start,
+            last=latch.last,
+            latch=latch,
+        )
+        return loop, post
+
     def _body(
         self, lo: int, hi: int, follow: set[int], exit_loop: int | None = None
     ) -> list[Statement]:
@@ -214,6 +315,12 @@ class Structurer:
                 result.append(loop)
                 i = post
                 continue
+            if s.kind == "jump" and self.code[pc].version == "5.0":
+                rotated = self._while50(i, dest, hi)
+                if rotated is not None:
+                    loop, i = rotated
+                    result.append(loop)
+                    continue
             if s.kind in ("for", "forin"):
                 if not i < dest < hi or self.flat[dest].kind != "latch":
                     raise ReconstructionError(f"pc {pc + 1}: loop crosses a lexical boundary")

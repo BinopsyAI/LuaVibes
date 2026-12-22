@@ -8,6 +8,10 @@ def operands(i: Instruction) -> str:
     n, a, b, c, k = i.name, i.a, i.b, i.c, i.k
     if not i.known or i.mode == "raw":
         return f"0x{i.word:08x}"
+    if i.version == "5.0":
+        if i.mode == "ABC":
+            return f"{a} {b} {c}"
+        return f"{a} {i.sbx if i.mode == 'AsBx' else i.bx}"
     if i.mode == "Ax":
         return str(i.ax if i.modern else -1 - i.ax)
     if i.mode == "sJ":

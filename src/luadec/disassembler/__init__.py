@@ -104,7 +104,7 @@ def listing(chunk: Chunk, table: OpcodeTable | None = None) -> dict[str, Any]:
             rows.append(
                 {
                     "pc": i.pc + 1,
-                    "offset": p.code_offset + 4 * i.pc,
+                    "offset": p.code_offset + chunk.header.instruction_size * i.pc,
                     "word": i.word,
                     "line": p.lines[i.pc] if p.lines else None,
                     "opcode": i.opcode,

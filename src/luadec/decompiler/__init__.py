@@ -106,6 +106,9 @@ def _loop_variables(items: list[Statement], lift: Lifter) -> None:
         init = []
         for var in bindings:
             reg = var.reg
+            if lift.v == "5.0":
+                variables.append(Expr("name", var.text))
+                continue
             original = (
                 lift.names.regs[reg] if reg in lift.cells or reg in lift.spilled else var.text
             )
@@ -205,7 +208,7 @@ def _declare_loops(items: list[Statement], jumps: bool) -> None:
 def _declarations(items: list[Statement], lift: Lifter, jumps: bool) -> list[str]:
     prelude = []
     declared = set(lift.names.params[: lift.p.params + int(lift.vararg_name)])
-    if lift.v == "5.1" and lift.p.flags & 4:
+    if (lift.v == "5.1" and lift.p.flags & 4) or (lift.v == "5.0" and lift.p.flags):
         var = lift.names.params[lift.p.params]
         if var != "arg":
             prelude.append(f"local {var} = arg")
@@ -223,7 +226,17 @@ def _declarations(items: list[Statement], lift: Lifter, jumps: bool) -> list[str
         for node in expr.walk()
     ):
         prelude.append(f"local {lift.names.spill} = {{}}")
-    if lift.helper:
+    if lift.helper and lift.v == "5.0":
+        prelude.extend(
+            [
+                f"local function {lift.helper}(t, offset, ...)",
+                "  for i = 1, arg.n do",
+                "    t[offset + i] = arg[i]",
+                "  end",
+                "end",
+            ]
+        )
+    elif lift.helper:
         select_name = lift.names.chunk.builtin("select")
         prelude.extend(
             [
@@ -288,7 +301,7 @@ def reconstruct(
         )
     version = chunk.version
     reserved: set[str] = set()
-    if version == "5.1":
+    if version <= "5.1":
         for _, proto in chunk.main.walk():
             for inst in instructions(proto, version, table):
                 if inst.name in ("GETGLOBAL", "SETGLOBAL") and inst.bx < len(proto.constants):
@@ -299,7 +312,7 @@ def reconstruct(
     initial = []
     ups = []
     for idx, _u in enumerate(chunk.main.upvalues):
-        if idx == 0 and version != "5.1":
+        if idx == 0 and version > "5.1":
             if _u.name not in (None, b"_ENV", b""):
                 issues.append(
                     Diagnostic(
@@ -366,7 +379,7 @@ def reconstruct(
                     mapping.rows.append(Origin(path, "annotation", i.pc))
                 line = str(p.lines[i.pc]) if p.lines else "-"
                 lines.append(f"-- {i.pc + 1:4} [{line}] {i.name} {operands(i)}".rstrip())
-        if version == "5.1" and struct.labels:
+        if version <= "5.1" and struct.labels:
             _redirect_continues(items, len(flat) + 1)
             for s in (stmt for item in items for stmt in item.walk()):
                 if (
@@ -375,7 +388,9 @@ def reconstruct(
                     and s.dest < len(flat)
                     and flat[s.dest].pc <= s.pc
                 ):
-                    raise ReconstructionError(f"pc {s.pc + 1}: unstructured Lua 5.1 backward edge")
+                    raise ReconstructionError(
+                        f"pc {s.pc + 1}: unstructured Lua {version} backward edge"
+                    )
             flag = names.allocate("skip_to")
             lines.append(f"local {flag}")
             items = _forward_skips(items, flag)

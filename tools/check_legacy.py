@@ -16,11 +16,23 @@ from pathlib import Path
 from typing import Any
 
 from build_legacy import DEST, builds, matches
+from examples50 import more
 from targets import ARTIFACTS, ROOT, Target
-from validate import save_report, source_hashes
+from validate import execute, save_report, source_hashes
 
 sys.path.insert(0, str(ROOT / "src"))
-from luadec import disassemble, listing, load, scan
+from luadec import (
+    apply_symbols,
+    compare_chunks,
+    disassemble,
+    listing,
+    load,
+    reconstruct,
+    scan,
+    symbol_map,
+    verify,
+)
+from luadec.opcodes import TABLES
 
 SAMPLE = b'a=1\nb="example"\nif a>0 then a=a+3 end\nprint(a,b)\n'
 CHILD = b"function f(x) local y={x,5.25}; return y[1] end\n"
@@ -47,6 +59,8 @@ def examples(version: str) -> Iterator[tuple[str, bytes]]:
     if version >= "4.0":
         yield "numeric", b"local a=0\nfor i=1,3 do a=a+i end\nprint(a)\n"
         yield "generic", b"local a=0\nfor k,v in {1,2,3} do a=a+v end\nprint(a)\n"
+    if version.startswith("5.0"):
+        yield from more()
     if version in ("3.1", "3.2", "3.2.1", "3.2.2", "4.0", "4.0.1"):
         yield "closure", b"function f(x) return function(y) return %x+y end end\nprint(f(1)(3))\n"
 
@@ -163,8 +177,10 @@ def compare_listing(
 def check(version: str, t: Target) -> dict[str, Any]:
     if not matches(version, t):
         raise ValueError(f"build Lua {version} for {t.name} with tools/build_legacy.py")
-    count = words = 0
+    count = words = runtime = exact = imports = 0
+    covered: set[str] = set()
     for name, source in examples(version):
+        donor = None
         for mode, flags in modes(version).items():
             try:
                 raw, reference = compile_source(version, t, source, flags)
@@ -177,10 +193,67 @@ def check(version: str, t: Target) -> dict[str, Any]:
                     json.dumps(doc)
                 ):
                     raise ValueError("inconsistent disassembly")
+                if version.startswith("5.0"):
+                    recovered = reconstruct(c)
+                    if mode == "debug":
+                        donor = c
+                    elif donor is not None:
+                        assisted = apply_symbols(c, symbol_map(c, donor))
+                        if reconstruct(assisted).source != reconstruct(donor).source:
+                            raise ValueError("donor and assisted reconstruction differ")
+                        imports += 1
+                    if not recovered.source_map:
+                        raise ValueError("missing map")
+                    mapping = dict(c.main.walk())
+                    for line in recovered.source_map["lines"]:
+                        if line["pc"] is not None:
+                            p = mapping[line["function"]]
+                            if (
+                                line["offset"]
+                                != p.code_offset + (line["pc"] - 1) * c.header.instruction_size
+                            ):
+                                raise ValueError("wrong instruction byte offset")
+                    rebuilt = load(compile_source(version, t, recovered.source.encode(), [])[0])
+                    outcome = compare_chunks(
+                        c,
+                        rebuilt,
+                        generated_functions=recovered.generated_functions,
+                        rebuilt_paths=recovered.rebuilt_paths,
+                    )
+                    if not outcome.passed:
+                        raise ValueError(outcome.message)
+                    if t.name == "x86_64":
+                        report = verify(c, recovered, compiler=DEST / t.name / version / "luac")
+                        if report.status != outcome.status:
+                            raise ValueError(
+                                f"5.0 compiler verification disagrees: {report.status}"
+                            )
+                    command = [*t.runner, str(DEST / t.name / version / "lua"), "-"]
+                    # Both chunks come exclusively from the fixed programs above.
+                    if execute(command, raw) != execute(command, recovered.source.encode()):
+                        raise ValueError("runtime result differs")
+                    runtime += 1
+                    exact += int(outcome.status == "exact")
+                    for f in doc["functions"]:
+                        covered.update(row["name"] for row in f["instructions"])
                 count += 1
             except Exception as exc:
                 raise ValueError(f"{version} {t.name} {name} {mode}: {exc}") from exc
-    return {"release": version, "target": t.name, "checks": count, "instructions": words}
+    if version.startswith("5.0"):
+        missing = {name for name, _ in TABLES["5.0"].entries.values()} - covered
+        if missing:
+            raise ValueError(f"Lua {version} missing opcodes {sorted(missing)}")
+    return {
+        "release": version,
+        "target": t.name,
+        "checks": count,
+        "instructions": words,
+        "runtime": runtime,
+        "exact": exact,
+        "structural": runtime - exact,
+        "covered": sorted(covered),
+        "imports": imports,
+    }
 
 
 def main() -> None:
@@ -189,7 +262,9 @@ def main() -> None:
     parser.add_argument("-j", "--jobs", type=int, default=5)
     args = parser.parse_args()
     rev = source_hashes()
-    selected = [(v, t) for v, t in builds(args.all) if v < "5.0" and v != "3.2"]
+    # The original 3.2 compiler stopped during a listing. Check the same
+    # wire version with both maintenance releases instead.
+    selected = [(v, t) for v, t in builds(args.all) if v != "3.2"]
     results = []
     failed = 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
@@ -205,6 +280,10 @@ def main() -> None:
     stats = {
         "checks": sum(r["checks"] for r in results),
         "instructions": sum(r["instructions"] for r in results),
+        "runtime": sum(r["runtime"] for r in results),
+        "imports": sum(r["imports"] for r in results),
+        "exact": sum(r["exact"] for r in results),
+        "structural": sum(r["structural"] for r in results),
     }
     print(stats, "builds", len(results))
     save_report(

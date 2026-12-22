@@ -10,7 +10,7 @@ from ..stack.versions import STACK_VERSIONS
 
 MAGIC = b"\x1bLua"
 CHECK = b"\x19\x93\r\n\x1a\n"
-VERSIONS = {0x50 + n: f"5.{n}" for n in range(1, 6)}
+VERSIONS = {0x50 + n: f"5.{n}" for n in range(6)}
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,6 +64,21 @@ def read_header(r: Reader, override: str | int | None = None) -> Header:
         from ..stack.header import read_stack_header
 
         return read_stack_header(r, version)
+    int_size: int | None
+    size_t: int | None
+    if version == "5.0":
+        from ..stack.header import marker as number_marker
+
+        r.order = "little" if r.flag() else "big"
+        int_size = _size(r, "int")
+        size_t = _size(r, "size_t")
+        inst = _size(r, "instruction")
+        r.expect(b"\x06\x08\x09\x09", "Lua 5.0 bit layout")
+        num = _size(r, "number")
+        _, integral = number_marker(r, num, 3.14159265358979323846e7)
+        return Header(
+            version, r.order, int_size, size_t, inst, None, num, integral, None, r.pos - r.start
+        )
     if r.byte():
         r.fail("unsupported binary format")
     integral = False

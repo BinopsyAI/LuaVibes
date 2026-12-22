@@ -109,7 +109,7 @@ class Lifter:
             if i.name == "JMP"
             and i.target is not None
             and i.target <= i.pc
-            and not (self.v == "5.1" and i.pc and self.code[i.pc - 1].name == "TFORLOOP")
+            and not (self.v <= "5.1" and i.pc and self.code[i.pc - 1].name == "TFORLOOP")
         ]
         for reg in sorted(self.captured):
             explicit = all(
@@ -132,7 +132,7 @@ class Lifter:
         # Capturing the original select or error can add upvalues to a
         # closure at its VM's limit. Group some stable parent bindings in
         # one table, never slots that can be closed and reused.
-        cap = 60 if version == "5.1" else 255
+        cap = 32 if version == "5.0" else 60 if version == "5.1" else 255
         if any(len(child.upvalues) >= cap - 1 for child in p.children):
             closed = min((_offset(i) for i in self.code if _offset(i) >= 0), default=p.stack)
             for ins in self.code:
@@ -170,11 +170,16 @@ class Lifter:
         if not 0 <= r < self.p.stack:
             self.fail(f"register R{r} outside frame")
         pc = self.pc
-        if write and self.code[pc].name == "TESTSET":
+        if write and self.code[pc].test_copy:
             pc += 1
         name = self.names.at(pc, r, write)
         if loop:
-            name = self.names.starts.get((pc + 1, r), self.names.regs[r])
+            name = self.names.starts.get(
+                (pc + (2 if self.v == "5.0" and self.code[pc].name == "SUB" else 1), r),
+                self.names.regs[r],
+            )
+        if self.v == "5.0" and (loop or self.names.loop_binding(pc, r)):
+            return Expr("reg", name, reg=r, pc=self.pc)
         if r in self.cells:
             name = f"{self.cells[r]}[{self.index_text(1)}]"
         elif r in self.spilled:
@@ -189,8 +194,9 @@ class Lifter:
         return Expr("literal", literal(self.p.constants[idx], self.v, self.variant))
 
     def rk(self, idx: int, constant: bool = False) -> Expr:
-        if self.v < "5.4" and idx >= 256:
-            return self.const(idx - 256)
+        base = 250 if self.v == "5.0" else 256
+        if self.v < "5.4" and idx >= base:
+            return self.const(idx - base)
         return self.const(idx) if constant else self.reg(idx)
 
     def field(self, base: Expr, key: Expr) -> Expr:
@@ -234,6 +240,9 @@ class Lifter:
                 self.fail("unbound upvalue")
             if not u.instack:
                 bound.append(self.up(u.index).text)
+            elif loop := self.names.loop_binding(i.pc, u.index):
+                bound.append(loop)
+                references.append(Expr("capture", loop, reg=u.index, pc=i.pc))
             elif u.index in self.cells:
                 cell = self.cells[u.index]
                 if cell not in parameters:
@@ -262,7 +271,7 @@ class Lifter:
         """The test for executing the paired JMP, not for skipping over it."""
         n = i.name
         if n in ("TEST", "TESTSET"):
-            test = self.reg(i.a if n == "TEST" else i.b)
+            test = self.reg(i.b if i.test_copy else i.a)
             take = i.k if i.modern else i.c
         else:
             take = i.k if i.modern else i.a
@@ -345,6 +354,12 @@ class Lifter:
         return Statement("assign", pc, self.regs(a, a + count - 1, True), (expr,))
 
     def setlist(self, i: Instruction) -> Statement:
+        if self.v == "5.0":
+            # Bx is the final zero-based index. The open form consumes top.
+            count = (i.bx & 31) + 1 if i.name == "SETLIST" else -1
+            return Statement(
+                "setlist", i.pc, (self.reg(i.a),), self.values(i.a + 1, count), i.bx & ~31
+            )
         base = i.c
         last = i.pc
         if i.modern:
@@ -377,14 +392,24 @@ class Lifter:
             var = a + (2 if self.v == "5.5" else 3)
             return Statement("for", i.pc, (self.reg(var, loop=True),), self.regs(a, a + 3), last)
         call = self.code[target]
-        expected = "TFORLOOP" if self.v == "5.1" else "TFORCALL"
+        expected = "TFORLOOP" if self.v <= "5.1" else "TFORCALL"
         if call.name != expected or target <= i.pc or target + 1 >= len(self.code):
             return None
         latch = self.code[target + 1]
-        if latch.target != i.pc + 1 or latch.name != ("JMP" if self.v == "5.1" else "TFORLOOP"):
+        if latch.target != i.pc + 1 or latch.name != ("JMP" if self.v <= "5.1" else "TFORLOOP"):
             return None
         self.skip.add(target + 1)
         a = call.a
+        if self.v == "5.0":
+            # The first visible result is also the next control variable.
+            # 5.0 adjusts the expressions to two hidden slots plus all results.
+            return Statement(
+                "forin",
+                i.pc,
+                self.regs(a + 2, a + 3 + call.c, loop=True),
+                self.regs(a, a + 3 + call.c),
+                target,
+            )
         first = a + (4 if self.v == "5.4" else 3)
         loop = Statement(
             "forin",
@@ -452,6 +477,23 @@ class Lifter:
         pc, n, a, b, c = i.pc, i.name, i.a, i.b, i.c
         if pc in self.skip or n == "VARARGPREP":
             return None
+        if self.v == "5.0" and n == "SUB" and b == a and c == a + 2 and pc + 1 < len(self.code):
+            # The 5.0 compiler emits index = start - step and a jump to
+            # FORLOOP. A native numeric for will perform this subtraction.
+            jump = self.code[pc + 1]
+            target = jump.target
+            if (
+                jump.name == "JMP"
+                and target is not None
+                and target > pc + 1
+                and self.code[target].name == "FORLOOP"
+                and self.code[target].a == a
+                and self.code[target].target == pc + 2
+            ):
+                self.skip.add(pc + 1)
+                return Statement(
+                    "for", pc, (self.reg(a, loop=True),), self.regs(a, a + 3), target, last=pc + 1
+                )
         if n in ("FORPREP", "TFORPREP", "JMP"):
             loop = self.for_loop(i)
             if loop:
@@ -460,7 +502,7 @@ class Lifter:
                 return Statement("jump", pc, dest=i.target, body=self.close(i))
             self.fail(f"unmatched {n}")
         if n in ("FORLOOP", "TFORCALL", "TFORLOOP"):
-            if n == "TFORLOOP" and self.v != "5.1":
+            if n == "TFORLOOP" and self.v > "5.1":
                 return None
             # Generic loops pair the iterator call with a separate back edge.
             return Statement("latch", pc, last=pc if n == "FORLOOP" else pc + 1)
@@ -470,7 +512,7 @@ class Lifter:
             branch = self.code[pc + 1]
             self.skip.add(pc + 1)
             edge = self.close(branch)
-            if n == "TESTSET":
+            if i.test_copy:
                 edge.insert(0, Statement("assign", pc, (self.reg(a, True),), (self.reg(b),)))
             return Statement(
                 "branch",
@@ -504,7 +546,7 @@ class Lifter:
                 ),
             )
             return Statement("if", pc, rhs=(test,), body=[Statement("call", pc, rhs=(call,))])
-        if n == "SETLIST":
+        if n in ("SETLIST", "SETLISTO"):
             return self.setlist(i)
         if n == "SETUPVAL":
             return Statement("store", pc, (self.up(b),), (self.reg(a),))
@@ -517,7 +559,7 @@ class Lifter:
             )
             return Statement("store", pc, (self.field(base, key),), (self.rk(c, bool(i.k)),))
         if n == "LOADNIL":
-            lhs = self.regs(a, b + 1 if self.v == "5.1" else a + b + 1, True)
+            lhs = self.regs(a, b + 1 if self.v <= "5.1" else a + b + 1, True)
             return Statement("assign", pc, lhs, (Expr("literal", "nil"),))
         last = pc
         if n == "MOVE":
@@ -590,7 +632,7 @@ class Lifter:
             value = Expr("table", args=tuple(fields))
         elif n == "CLOSURE":
             value = self.closure(i)
-            if self.v == "5.1":
+            if self.v <= "5.1":
                 last += len(self.p.children[i.bx].upvalues)
         elif n in UNARY:
             value = Expr("un", UNARY[n], (self.reg(b),))
@@ -610,6 +652,7 @@ class Lifter:
             self.pc = i.pc
             if self.open_values is not None and i.name not in (
                 "SETLIST",
+                "SETLISTO",
                 "CALL",
                 "TAILCALL",
                 "RETURN",

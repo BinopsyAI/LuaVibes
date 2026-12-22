@@ -75,6 +75,9 @@ def test_length_and_negation_follow_the_number_layout(fixtures: Path) -> None:
     from luadec import listing
 
     for version in TABLES:
+        if version == "5.0":
+            assert not any(name == "LEN" for name, _ in TABLES[version].entries.values())
+            continue
         source = load(fixtures / f"chunks/x86_64-{version}-debug.luac")
         rows = listing(source)["functions"][0]["instructions"]
         lengths = [r for r in rows if r["name"] == "LEN"]

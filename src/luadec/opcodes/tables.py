@@ -9,6 +9,9 @@ from ..chunk.header import version_name
 from ..errors import LuaError
 
 NAMES = {
+    "5.0": """MOVE LOADK LOADBOOL LOADNIL GETUPVAL GETGLOBAL GETTABLE SETGLOBAL SETUPVAL
+        SETTABLE NEWTABLE SELF ADD SUB MUL DIV POW UNM NOT CONCAT JMP EQ LT LE TEST
+        CALL TAILCALL RETURN FORLOOP TFORLOOP TFORPREP SETLIST SETLISTO CLOSE CLOSURE""".split(),
     "5.1": """MOVE LOADK LOADBOOL LOADNIL GETUPVAL GETGLOBAL GETTABLE SETGLOBAL SETUPVAL
         SETTABLE NEWTABLE SELF ADD SUB MUL DIV MOD POW UNM NOT LEN CONCAT JMP EQ LT LE
         TEST TESTSET CALL TAILCALL RETURN FORLOOP FORPREP TFORLOOP SETLIST CLOSE CLOSURE
@@ -52,7 +55,9 @@ FORMATS = ("ABC", "vABC", "ABx", "AsBx", "Ax", "sJ")
 def mode(version: str, name: str) -> str:
     if name == "JMP":
         return "sJ" if version >= "5.4" else "AsBx"
-    if name in LOOPS and not (name == "TFORLOOP" and version == "5.1"):
+    if version == "5.0" and name in ("SETLIST", "SETLISTO"):
+        return "ABx"
+    if name in LOOPS and not (name == "TFORLOOP" and version <= "5.1"):
         return "ABx" if version >= "5.4" else "AsBx"
     if name in ("LOADI", "LOADF"):
         return "AsBx"
@@ -123,6 +128,7 @@ class OpcodeTable:
             min(bits) < 1
             or max(bits) > 10
             or sum(bits) + has_k != 32
+            or (version == "5.0" and has_k)
             or not entries
             or max(entries) >= 1 << bits[0]
         ):

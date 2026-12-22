@@ -227,7 +227,6 @@ def source_hashes() -> dict[str, str]:
             "toolchains/wheels.sha256",
             "toolchains/official.json",
             "toolchains/legacy.json",
-            "docs/research/catalog.json",
             "toolchains/references.json",
             "toolchains/dialects.json",
             "toolchains/MUSL-COPYRIGHT",

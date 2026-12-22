@@ -167,7 +167,7 @@ def check_packages(wheel: Path, sdist: Path, revision: dict[str, str]) -> None:
             if hashlib.sha256(package.read(name)).hexdigest() != expected:
                 raise ValueError(f"outdated wheel: {name}")
     required = revision.copy()
-    for name in ("LICENSE", "NOTICE", "README.md"):
+    for name in ("LICENSE", "NOTICE", "README.md", "docs/research/catalog.json"):
         required[name] = digest(ROOT / name)
     for doc in (ROOT / "docs").rglob("*.md"):
         required[str(doc.relative_to(ROOT))] = digest(doc)
@@ -217,6 +217,7 @@ def main() -> None:
         ("large", ARTIFACTS / "validation/large.json"),
         ("stress", ARTIFACTS / "validation/stress.json"),
         ("recovery", ARTIFACTS / "validation/recovery.json"),
+        ("legacy", ARTIFACTS / "validation/legacy.json"),
     ):
         if report.exists():
             receipt = json.loads(report.read_text())

@@ -89,7 +89,7 @@ def _successors(i: Instruction) -> tuple[int, ...]:
     after, dest, n = i.pc + 1, i.target, i.name
     if n in RETURNS:
         return ()
-    if n in TESTS or (n == "TFORLOOP" and i.version == "5.1"):
+    if n in TESTS or (n == "TFORLOOP" and i.version <= "5.1"):
         return after, after + 1
     if dest is None:
         return (after,)
@@ -107,15 +107,15 @@ def graph(p: Prototype, version: str, table: OpcodeTable | None = None) -> Graph
     for i in code:
         e = effects(p, code, i)
         check(p, code, i, e)
-        if version == "5.1" and i.name == "CLOSURE":
+        if version <= "5.1" and i.name == "CLOSURE":
             bindings.update(range(i.pc + 1, i.pc + 1 + len(p.children[i.bx].upvalues)))
         # The fallback metamethod is part of the preceding arithmetic instruction.
         if i.pc in bindings or i.name in MM:
             e = Effects()
         # TESTSET assigns only on the edge executing the following jump.
-        if i.name == "TESTSET" and i.pc + 1 < size and code[i.pc + 1].name == "JMP":
+        if i.test_copy and i.pc + 1 < size and code[i.pc + 1].name == "JMP":
             e = Effects((i.b,))
-        if i.name == "JMP" and i.pc and code[i.pc - 1].name == "TESTSET":
+        if i.name == "JMP" and i.pc and code[i.pc - 1].test_copy:
             prev = code[i.pc - 1]
             e = Effects((prev.b,), (prev.a,))
         flow.append(e)

@@ -101,16 +101,22 @@ def _objects(rows: Any) -> list[dict[str, Any]]:
     return rows
 
 
-def _bounds(pair: Any) -> tuple[int, int]:
+def _bounds(pair: Any, *, first_only: bool) -> tuple[int, int]:
     if not isinstance(pair, list) or len(pair) != 2:
         raise LuaError("invalid function line range")
     first = _int(pair[0])
+    if first_only:
+        # Lua 5.0 records only the definition line. The zero end is a sentinel.
+        return first, _int(pair[1], 0, 0)
     return first, _int(pair[1], first)
 
 
-def _lines(path: str, p: Prototype, entry: dict[str, Any], jit: bool) -> list[int]:
+def _lines(path: str, p: Prototype, entry: dict[str, Any], chunk: Chunk) -> list[int]:
     bounds = (p.line_defined, p.last_line)
-    if "target_definition_range" in entry and _bounds(entry["target_definition_range"]) != bounds:
+    if (
+        "target_definition_range" in entry
+        and _bounds(entry["target_definition_range"], first_only=chunk.version == "5.0") != bounds
+    ):
         raise LuaError(f"wrong target line range at {path}")
     offered = entry.get("candidate_line_by_pc")
     if offered is None:
@@ -122,8 +128,8 @@ def _lines(path: str, p: Prototype, entry: dict[str, Any], jit: bool) -> list[in
         raise LuaError("invalid source range records")
     # Stripping LuaJIT removes even the function definition bounds. An
     # unambiguous donor can supply this check, without changing the target.
-    references = {_bounds(ref) for ref in ranges}
-    if jit and not p.lines and bounds == (0, 0) and len(references) == 1:
+    references = {_bounds(ref, first_only=chunk.version == "5.0") for ref in ranges}
+    if chunk.is_jit and not p.lines and bounds == (0, 0) and len(references) == 1:
         bounds = next(iter(references))
     if references - {bounds}:
         raise LuaError(f"symbol line ranges disagree at {path}")
@@ -240,17 +246,19 @@ def _validate_bindings(path: str, p: Prototype, version: str, table: OpcodeTable
             _check_close(path, code, op, level, captured)
             continue
         if op.name in ("FORLOOP", "FORL", "IFORL", "TFORCALL", "ITERC", "ITERN") or (
-            version == "5.1" and op.name == "TFORLOOP"
+            version in ("5.0", "5.1") and op.name == "TFORLOOP"
         ):
             if not slots:
                 continue
             if op.name in ("FORLOOP", "FORL", "IFORL"):
                 start = op.target
-                first, count = op.a + (2 if version == "5.5" else 3), 1
+                first, count = op.a + (0 if version == "5.0" else 2 if version == "5.5" else 3), 1
             else:
                 start = code[op.pc + 1].target if op.pc + 1 < len(code) else None
                 if isinstance(op, Op):
                     first, count = op.a, op.b - 1
+                elif version == "5.0":
+                    first, count = op.a + 2, op.c + 1
                 else:
                     first, count = op.a + (4 if version == "5.4" else 3), op.c
             if start is not None and start < op.pc:
@@ -267,7 +275,7 @@ def _validate_bindings(path: str, p: Prototype, version: str, table: OpcodeTable
             bindings = p.children[obj.index].upvalues
         elif isinstance(op, Instruction) and op.name == "CLOSURE":
             bindings = captures(p, puc, op)
-            if version == "5.1":
+            if version in ("5.0", "5.1"):
                 resume += len(bindings)
         else:
             continue
@@ -318,7 +326,7 @@ def _apply(
         entry = by_path[path]
         if _int(entry["instructions"]) != len(p.code):
             raise LuaError(f"wrong symbol instruction count at {path}")
-        lines = _lines(path, p, entry, target.is_jit)
+        lines = _lines(path, p, entry, target)
         if lines and not p.lines:
             added_lines.append(path)
         if not lines:

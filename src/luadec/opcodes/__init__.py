@@ -83,6 +83,17 @@ class Instruction:
         )
 
     @property
+    def rk_base(self) -> int:
+        """First RK constant operand in the pre-5.4 layouts."""
+        return 250 if self.version == "5.0" else 256
+
+    @property
+    def test_copy(self) -> bool:
+        return self.name == "TESTSET" or (
+            self.version == "5.0" and self.name == "TEST" and self.a != self.b
+        )
+
+    @property
     def count(self) -> int:
         """Encoded number of result slots plus one, with zero denoting open results."""
         return self.b if self.name == "VARARG" and not self.modern else self.c
@@ -94,8 +105,13 @@ def decode(word: int, pc: int, table: OpcodeTable, *, data: bool = False) -> Ins
     if data:
         name, mode = "DATA", "raw"
     ax = word >> table.opbits
-    a = ax & ((1 << table.abits) - 1)
-    bx = ax >> table.abits
+    if table.version == "5.0":
+        # C is next to the opcode. A occupies the most significant bits.
+        a = ax >> (table.bbits + table.cbits)
+        bx = ax & ((1 << (table.bbits + table.cbits)) - 1)
+    else:
+        a = ax & ((1 << table.abits) - 1)
+        bx = ax >> table.abits
     k = bx & 1 if table.has_k else 0
     if mode == "vABC":
         b, c = (bx >> 1) & 63, bx >> 7

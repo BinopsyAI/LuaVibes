@@ -129,7 +129,9 @@ def make_map(
                 function=row.path,
                 kind=row.role,
                 pc=at + 1 if at is not None else None,
-                offset=p.code_offset + 4 * at if at is not None else None,
+                offset=p.code_offset + chunk.header.instruction_size * at
+                if at is not None
+                else None,
                 source_line=original,
                 line_origin=source_kind,
                 start_pc=first + 1 if first is not None else None,

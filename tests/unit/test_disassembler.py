@@ -42,7 +42,7 @@ def test_abi_corpus(filename: str) -> None:
 
 
 def test_all_table_ordinals() -> None:
-    assert [len(t.entries) for t in TABLES.values()] == [38, 40, 47, 83, 85]
+    assert [len(t.entries) for t in TABLES.values()] == [35, 38, 40, 47, 83, 85]
     for table in TABLES.values():
         for opcode, (name, mode) in table.entries.items():
             i = decode(opcode, 0, table)

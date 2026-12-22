@@ -7,6 +7,7 @@ import hashlib
 from ..binary.reader import Buffer, Reader, Source, mapped
 from ..jit import MAGIC as JIT_MAGIC
 from .header import MAGIC, read_header
+from .lua50 import Lua50
 from .lua51 import Lua51
 from .lua52 import Lua52
 from .lua53 import Lua53
@@ -15,6 +16,7 @@ from .lua55 import Lua55
 from .prototype import DEFAULT_LIMITS, Chunk, Limits, Parser
 
 PARSERS: dict[str, type[Parser]] = {
+    "5.0": Lua50,
     "5.1": Lua51,
     "5.2": Lua52,
     "5.3": Lua53,

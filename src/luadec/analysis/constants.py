@@ -38,8 +38,8 @@ def evaluate(
     """None means unknown. No supported operation here can itself return nil."""
 
     def operand(index: int) -> Constant:
-        if not i.modern and index >= 256:
-            return pool[index - 256]
+        if not i.modern and index >= i.rk_base:
+            return pool[index - i.rk_base]
         return registers.get(index)
 
     left = operand(i.b)

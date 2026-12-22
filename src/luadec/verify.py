@@ -97,7 +97,11 @@ def _program(c: Chunk, explicit: str | Path | None) -> Path:
             directory = root / ".cache/dialects" / variant
             name, key = ("luajit" if c.is_jit else "luac"), "files"
         else:
-            directory = root / "artifacts" / arch / version
+            directory = (
+                root / ".cache/legacy" / arch / "5.0.3"
+                if version == "5.0"
+                else root / "artifacts" / arch / version
+            )
             name, key = "luac", "sha256"
         receipt = directory / "build.json"
         candidate = directory / name
@@ -183,6 +187,11 @@ def _compile(program: Path, source: bytes, jit: bool, timeout: float) -> Chunk:
             raise _Failure("compiler-error", detail or f"compiler exited {proc.returncode}")
         out.seek(0)
         binary = out.read(_LIMIT + 1)
+        # 5.0 treats the argument to -o literally, including a single "-".
+        legacy = Path(cwd) / "-"
+        if not binary and not jit and legacy.is_file() and not legacy.is_symlink():
+            with legacy.open("rb") as file:
+                binary = file.read(_LIMIT + 1)
         if len(binary) > _LIMIT:
             raise _Failure("compiler-error", "compiler output exceeds size limit")
     try:

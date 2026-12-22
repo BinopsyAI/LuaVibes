@@ -24,6 +24,14 @@ CASES = [
     ("4.0", "x86", "strip", "generic"),
     ("4.0.1", "ppc64", "debug", "literal"),
     ("4.0.1", "x86_64", "debug", "closure"),
+    ("5.0", "armv7", "debug", "while_6_0"),
+    ("5.0", "armv7", "strip", "while_6_0"),
+    ("5.0.1", "riscv64", "debug", "holes"),
+    ("5.0.2", "aarch64", "debug", "generic_capture"),
+    ("5.0.2", "x86", "strip", "generic_capture"),
+    ("5.0.3", "ppc64", "debug", "capture"),
+    ("5.0.3", "x86_64", "strip", "capture"),
+    ("5.0.3", "mips64", "strip", "open"),
 ]
 
 

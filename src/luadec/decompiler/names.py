@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
+
 from ..analysis import SSA
 from ..analysis.ssa import Value, local_slots
 from ..chunk.prototype import Prototype
@@ -16,7 +18,7 @@ class ChunkNames:
         self.bare_globals: set[str] = set()
         self.builtins: dict[str, str] = {}
         self.aliases = {"select": self.reserve("select_values")}
-        if version == "5.1":
+        if version <= "5.1":
             self.aliases["getfenv"] = self.reserve("current_environment")
         if version == "5.5":
             self.aliases["error"] = self.reserve("raise_global_error")
@@ -94,7 +96,43 @@ class Names:
         ]
         self.params = [self.values.get((r, 0), self.regs[r]) for r in range(p.stack)]
 
+        # Lua 5.0 reuses the loop variable itself as control storage, including
+        # the final nil written by TFORLOOP. Its closures share that binding.
+        # A loop variable has a known scope even in a stripped dump.
+        self.loop_slots: dict[int, list[tuple[int, int, str]]] = {}
+        if ssa.cfg.code and ssa.cfg.code[0].version == "5.0":
+            for ins in ssa.cfg.code:
+                if ins.name == "FORLOOP":
+                    start, first, count = ins.target, ins.a, 1
+                elif ins.name == "TFORLOOP" and ins.pc + 1 < len(ssa.cfg.code):
+                    start, first, count = ssa.cfg.code[ins.pc + 1].target, ins.a + 2, ins.c + 1
+                else:
+                    continue
+                if start is None or start > ins.pc:
+                    continue
+                for r in range(first, first + count):
+                    label = self.starts.get((start, r))
+                    if not label:
+                        label = self.allocate(
+                            "i" if ins.name == "FORLOOP" else f"item{r - first + 1}"
+                        )
+                        self.starts[start, r] = label
+                    self.scopes[label] = start, ins.pc + 1
+                    self.loop_slots.setdefault(r, []).append((start, ins.pc, label))
+            for regions in self.loop_slots.values():
+                regions.sort()
+
+    def loop_binding(self, pc: int, reg: int) -> str | None:
+        regions = self.loop_slots.get(reg)
+        if regions:
+            k = bisect_right(regions, pc, key=lambda e: e[0]) - 1
+            if k >= 0 and pc <= regions[k][1]:
+                return regions[k][2]
+        return None
+
     def at(self, pc: int, reg: int, write: bool = False) -> str:
+        if self.loop_slots and (loop := self.loop_binding(pc, reg)):
+            return loop
         values = self.ssa.writes[pc] if write else self.ssa.reads[pc]
         return self.values.get(values.get(reg, (reg, -1)), self.regs[reg])
 

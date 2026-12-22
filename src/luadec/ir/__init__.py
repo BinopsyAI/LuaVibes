@@ -22,11 +22,11 @@ def captures(p: Prototype, code: list[Instruction], i: Instruction) -> list[Upva
     if i.bx >= len(p.children):
         raise ChunkError(f"pc {i.pc + 1}: invalid child reference {i.bx}")
     upvalues = p.children[i.bx].upvalues
-    if i.version != "5.1":
+    if i.version > "5.1":
         return upvalues
     bindings = code[i.pc + 1 : i.pc + 1 + len(upvalues)]
     if len(bindings) != len(upvalues) or any(b.name not in ("MOVE", "GETUPVAL") for b in bindings):
-        raise ChunkError(f"pc {i.pc + 1}: missing Lua 5.1 capture bindings")
+        raise ChunkError(f"pc {i.pc + 1}: missing Lua {i.version} capture bindings")
     return [
         Upvalue(b.name == "MOVE", b.b, name=u.name) for b, u in zip(bindings, upvalues, strict=True)
     ]
@@ -40,8 +40,8 @@ def effects(p: Prototype, code: list[Instruction], i: Instruction) -> Effects:
     uv: list[int] = []
 
     def rk(index: int, is_constant: bool = False) -> None:
-        if not i.modern and index >= 256:
-            const.append(index - 256)
+        if not i.modern and index >= i.rk_base:
+            const.append(index - i.rk_base)
         elif is_constant:
             const.append(index)
         else:
@@ -54,7 +54,7 @@ def effects(p: Prototype, code: list[Instruction], i: Instruction) -> Effects:
         reads.append(b)
         writes.append(a)
     elif n == "LOADNIL":
-        writes.extend(range(a, b + 1 if i.version == "5.1" else a + b + 1))
+        writes.extend(range(a, b + 1 if i.version <= "5.1" else a + b + 1))
     elif n.startswith("LOAD") or n in ("LFALSESKIP", "NEWTABLE", "CLOSURE"):
         writes.append(a)
         if n == "LOADK":
@@ -110,13 +110,13 @@ def effects(p: Prototype, code: list[Instruction], i: Instruction) -> Effects:
         else:
             rk(b)
             rk(c)
+    elif i.test_copy:
+        reads.append(b)
+        writes.append(a)
     elif n in ("TEST", "TBC", "ERRNNIL"):
         reads.append(a)
         if n == "ERRNNIL" and i.bx:
             const.append(i.bx - 1)
-    elif n == "TESTSET":
-        reads.append(b)
-        writes.append(a)
     elif n in ("CALL", "TAILCALL"):
         reads.append(a)
         reads.extend(span(a + 1 + p.call_gap, b - 1))
@@ -130,6 +130,15 @@ def effects(p: Prototype, code: list[Instruction], i: Instruction) -> Effects:
         reads.extend(span(a, b - 1))
     elif n == "RETURN1":
         reads.append(a)
+    elif i.version == "5.0" and n == "FORLOOP":
+        reads.extend(span(a, 3))
+        writes.append(a)
+    elif i.version == "5.0" and n == "TFORPREP":
+        reads.extend((a, a + 1, a + 2))
+        writes.extend((a, a + 1))
+    elif i.version == "5.0" and n == "TFORLOOP":
+        reads.extend((a, a + 1, a + 2))
+        writes.extend(span(a + 2, c + 1))
     elif n in ("FORPREP", "FORLOOP"):
         reads.extend(span(a, 3))
         writes.append(a)
@@ -151,6 +160,9 @@ def effects(p: Prototype, code: list[Instruction], i: Instruction) -> Effects:
         reads.append(a + {"5.4": 4, "5.5": 3}.get(i.version, 1))
         if i.version != "5.5":
             writes.append(a + (2 if i.modern else 0))
+    elif i.version == "5.0" and n in ("SETLIST", "SETLISTO"):
+        reads.append(a)
+        reads.extend(span(a + 1, (i.bx & 31) + 1 if n == "SETLIST" else -1))
     elif n == "SETLIST":
         reads.append(a)
         reads.extend(span(a + 1, b or -1))
@@ -174,7 +186,7 @@ def check(p: Prototype, code: list[Instruction], i: Instruction, e: Effects) -> 
     if (
         i.name == "LOADKX"
         or (i.name == "NEWTABLE" and i.modern)
-        or (i.name == "SETLIST" and (i.k if i.modern else i.c == 0))
+        or (i.name == "SETLIST" and i.version != "5.0" and (i.k if i.modern else i.c == 0))
     ):
         expected = "DATA" if i.version == "5.1" else "EXTRAARG"
         if i.pc + 1 >= len(code) or code[i.pc + 1].name != expected:

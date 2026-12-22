@@ -88,5 +88,77 @@
     "compiler": "4.0.1",
     "producer": "x86_64",
     "mode": "debug"
+  },
+  "armv7-5.0-debug.luac": {
+    "sha256": "7b8688e8f97ae36ea6be1d9363fc2d8f6bfabfb910288725c66dce02cbb58f8d",
+    "version": "5.0",
+    "instructions": 27,
+    "source": "while_6_0",
+    "compiler": "5.0",
+    "producer": "armv7",
+    "mode": "debug"
+  },
+  "armv7-5.0-strip.luac": {
+    "sha256": "bea7408c2268274bfd770d7ea23e741fc6051d9e0be19324d453cd03b1fcd322",
+    "version": "5.0",
+    "instructions": 27,
+    "source": "while_6_0",
+    "compiler": "5.0",
+    "producer": "armv7",
+    "mode": "strip"
+  },
+  "riscv64-5.0.1-debug.luac": {
+    "sha256": "350ee21c054524c3d8518e78cd384c8d69d4a8b7ee8386b77e6e87d682ab0f7b",
+    "version": "5.0",
+    "instructions": 20,
+    "source": "holes",
+    "compiler": "5.0.1",
+    "producer": "riscv64",
+    "mode": "debug"
+  },
+  "aarch64-5.0.2-debug.luac": {
+    "sha256": "e9bccaeeebc1af95cadc1f804a4eaacaa477716d64c7a8cd6151d92323ad72f1",
+    "version": "5.0",
+    "instructions": 27,
+    "source": "generic_capture",
+    "compiler": "5.0.2",
+    "producer": "aarch64",
+    "mode": "debug"
+  },
+  "x86-5.0.2-strip.luac": {
+    "sha256": "2543132285275e20669c74cb692b0ddd186c26fb2d47399928c36a4768eb240e",
+    "version": "5.0",
+    "instructions": 27,
+    "source": "generic_capture",
+    "compiler": "5.0.2",
+    "producer": "x86",
+    "mode": "strip"
+  },
+  "ppc64-5.0.3-debug.luac": {
+    "sha256": "5a6e38592462df40485e802e2a71cd2d2ce06b4ab80eb7bfb0698c7e132a0f2a",
+    "version": "5.0",
+    "instructions": 23,
+    "source": "capture",
+    "compiler": "5.0.3",
+    "producer": "ppc64",
+    "mode": "debug"
+  },
+  "x86_64-5.0.3-strip.luac": {
+    "sha256": "5ad20ce6eaa9ad3435b6df25894e9e8835978799edb9c0c6a5b5e8141a49d099",
+    "version": "5.0",
+    "instructions": 23,
+    "source": "capture",
+    "compiler": "5.0.3",
+    "producer": "x86_64",
+    "mode": "strip"
+  },
+  "mips64-5.0.3-strip.luac": {
+    "sha256": "2cde6732beac9b8a95c411a1e939155df96cdb9d852ff23a2ed95f715337a7bf",
+    "version": "5.0",
+    "instructions": 19,
+    "source": "open",
+    "compiler": "5.0.3",
+    "producer": "mips64",
+    "mode": "strip"
   }
 }
