@@ -91,10 +91,14 @@ class OpcodeTable:
     @classmethod
     def read(cls, path: str | Path) -> OpcodeTable:
         """Read Pascal-style directives followed by ordinal, mnemonic, format."""
+        return cls.from_text(Path(path).read_text(encoding="utf-8-sig"), str(path))
+
+    @classmethod
+    def from_text(cls, text: str, path: str = "<opcode table>") -> OpcodeTable:
         config: dict[str, str] = {}
         entries: dict[int, tuple[str, str]] = {}
         formats = {f.upper(): f for f in FORMATS}
-        for line_no, line in enumerate(Path(path).read_text(encoding="utf-8-sig").splitlines(), 1):
+        for line_no, line in enumerate(text.splitlines(), 1):
             words = line.partition("#")[0].upper().split()
             if not words:
                 continue

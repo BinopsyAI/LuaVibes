@@ -38,6 +38,16 @@ def parse(
         lf = data.find(b"\n", offset, min(r.end, offset + 4096))
         if lf >= 0 and data[lf + 1 : lf + 5].startswith((MAGIC, JIT_MAGIC)):
             r = Reader(data, lf + 1, r.end)
+    chunk = _read(r, version, limits)
+    # Bind external metadata to this exact dump, excluding container bytes.
+    with memoryview(data)[chunk.offset : chunk.offset + chunk.length] as raw:
+        chunk.sha256 = hashlib.sha256(raw).hexdigest()
+    return chunk
+
+
+def _read(r: Reader, version: str | int | None, limits: Limits) -> Chunk:
+    """Parse using an ordinary reader or a reader that tracks wire fields."""
+    data = r.data
     if version == "luau":
         from ..luau.reader import LuauReader
 
@@ -59,9 +69,6 @@ def parse(
             if header.main_upvalues is not None and header.main_upvalues != len(main.upvalues):
                 r.fail("main upvalue count mismatch")
             chunk = Chunk(header, main, r.start, r.pos - r.start)
-    # Bind external metadata to this exact dump, excluding container bytes.
-    with memoryview(data)[chunk.offset : chunk.offset + chunk.length] as raw:
-        chunk.sha256 = hashlib.sha256(raw).hexdigest()
     return chunk
 
 

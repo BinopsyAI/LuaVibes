@@ -29,13 +29,7 @@ class LuauReader:
         self.depths: list[int] = []
 
     def _var(self, bits: int = 32) -> int:
-        value = 0
-        for shift in range(0, bits, 7):
-            byte = self.r.byte()
-            value |= (byte & 127) << shift
-            if byte < 128 and value < 1 << bits:
-                return value
-        self.r.fail("invalid Luau variable-length integer")
+        return self.r.uleb(bits, kind="Luau variable-length integer")
 
     def _count(self, kind: str, width: int = 1, maximum: int | None = None) -> int:
         n = self._var()
@@ -248,12 +242,12 @@ class LuauReader:
             if revision >= 12:
                 size = self._var()
                 r.require(size)
-                self.r = Reader(r.data, r.pos, r.pos + size)
+                outer = r.end
+                r.end = r.pos + size
                 p = self._proto()
-                if self.r.pos != self.r.end:
-                    self.r.fail("Luau prototype size mismatch")
-                r.pos = self.r.pos
-                self.r = r
+                if r.pos != r.end:
+                    r.fail("Luau prototype size mismatch")
+                r.end = outer
             else:
                 p = self._proto()
             self.protos.append(p)

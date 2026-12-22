@@ -13,6 +13,8 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__, apply_symbols, disassemble, reconstruct, scan, verify
+from .assembly import assemble
+from .assembly import render as render_assembly
 from .binary.extractor import Embedded, identify
 from .binary.reader import Buffer, mapped
 from .chunk import load, parse
@@ -71,6 +73,20 @@ def parser() -> argparse.ArgumentParser:
         help="list function paths, offsets and frame sizes",
     )
     commands.arguments(mode)
+    mode.add_argument(
+        "--assembly",
+        dest="mode",
+        action="store_const",
+        const="assembly",
+        help="write a reversible LuaDec assembly listing",
+    )
+    mode.add_argument(
+        "--assemble",
+        dest="mode",
+        action="store_const",
+        const="assemble",
+        help="assemble a LuaDec listing to -o FILE, or use -o - for a pipe",
+    )
     mode.add_argument(
         "--compare",
         "--diff",
@@ -342,7 +358,11 @@ class _Batch:
             return names
 
         full = Path(str(output) + suffix)
-        candidate = output.with_suffix(suffix) if output.suffix == ".luac" else full
+        candidate = (
+            output.with_suffix(suffix)
+            if output.suffix == ".luac" or (suffix == ".luac" and output.suffix == ".lasm")
+            else full
+        )
         serial = 1
         while True:
             names = destinations(candidate)
@@ -529,6 +549,17 @@ def _process(
     with mapped(
         sys.stdin.buffer.read() if path == Path("-") and not args.recursive else path
     ) as data:
+        if args.mode == "assemble":
+            dest = output
+            if batch and output:
+                if path.suffix.lower() != ".lasm" and data[:10] != b".luadec 1 ":
+                    return 0
+                dest = batch.destination(output, ".luac")
+            elif output is not None and output.is_dir():
+                dest = output / (path.stem + ".luac")
+            run.check(path, dest, None, batch, None)
+            _output(dest, assemble(bytes(data)), path)
+            return 1
         items = _chunks(data, args, table)
         if args.debug:
             print(f"{path}: {len(data)} bytes, {len(items)} chunks", file=sys.stderr)
@@ -570,6 +601,7 @@ def _process(
             raise LuaError("--export-symbols requires one target, use --offset")
         suffixes = {
             "dis": ".dis.txt",
+            "assembly": ".lasm",
             **commands.SUFFIXES,
             "dec": ".lua",
             "extract": ".luac",
@@ -627,6 +659,8 @@ def _process(
                 doc = None
                 if mode == "extract":
                     result = bytes(data[item.offset : item.offset + item.length])
+                elif mode == "assembly":
+                    result = render_assembly(data, chunk, table)
                 elif mode == "dis":
                     result = disassemble(
                         chunk,
@@ -695,6 +729,20 @@ def main(argv: list[str] | None = None) -> int:
         args.input, args.source_map = args.source_map, True
     if args.input is None:
         cli.error("an input is required")
+    if args.mode in ("assemble", "assembly"):
+        if args.function is not None or args.symbols:
+            cli.error("assembly requires a complete chunk without imported symbols")
+        if args.mode == "assemble":
+            if not args.output or (args.output == Path("-") and sys.stdout.isatty()):
+                cli.error("assembling requires -o FILE or an explicit -o - pipe")
+            if (
+                args.extract
+                or args.offset is not None
+                or args.lua_version
+                or args.luau
+                or args.opcode_table
+            ):
+                cli.error("--assemble takes the format and opcode layout from the listing")
     if args.output == Path("-"):
         args.output = None
     if args.input == Path("-") and args.source_map is True and not args.output:

@@ -1,5 +1,6 @@
 """Static PUC Lua and LuaJIT bytecode analysis and source reconstruction."""
 
+from .assembly import assemble, assembly
 from .binary.extractor import Embedded, scan
 from .chunk import Chunk, Limits, load, load_luau
 from .decompiler import decompile, reconstruct
@@ -27,6 +28,8 @@ __all__ = [
     "ReconstructionError",
     "Verification",
     "apply_symbols",
+    "assemble",
+    "assembly",
     "calls",
     "compare_chunks",
     "constants",

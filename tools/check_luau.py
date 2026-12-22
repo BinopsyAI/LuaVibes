@@ -17,7 +17,7 @@ from build_luau import DEST, PINS, PROFILES, matches
 from targets import ARTIFACTS, ROOT
 from validate import save_report, source_hashes
 
-from luadec import disassemble, listing, load_luau
+from luadec import assemble, assembly, disassemble, listing, load_luau
 from luadec.luau import LuauChunk
 
 EXAMPLES = {
@@ -181,6 +181,8 @@ def check(revision: int) -> dict[str, Any]:
             for feedback in [False, True] if revision == 12 else [False]:
                 try:
                     raw, expected = compile_program(revision, source, options, feedback=feedback)
+                    if assemble(assembly(raw, version="luau")) != raw:
+                        raise ValueError("Luau byte round trip differs")
                     chunk = load_luau(raw)
                     if (
                         not isinstance(chunk, LuauChunk)

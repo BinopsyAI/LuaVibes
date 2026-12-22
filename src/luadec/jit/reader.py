@@ -72,13 +72,7 @@ class DumpReader:
         self.source: bytes | None = None
 
     def uleb(self, bits: int = 32) -> int:
-        n = 0
-        for shift in range(0, bits, 7):
-            byte = self.r.byte()
-            n |= (byte & 127) << shift
-            if byte < 128 and n < (1 << bits):
-                return n
-        self.r.fail("oversized LuaJIT ULEB128")
+        return self.r.uleb(bits, kind="LuaJIT ULEB128")
 
     def count(self, n: int) -> int:
         self.items -= n

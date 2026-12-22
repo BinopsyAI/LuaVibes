@@ -23,6 +23,8 @@ from validate import execute, save_report, source_hashes
 sys.path.insert(0, str(ROOT / "src"))
 from luadec import (
     apply_symbols,
+    assemble,
+    assembly,
     compare_chunks,
     disassemble,
     listing,
@@ -184,6 +186,8 @@ def check(version: str, t: Target) -> dict[str, Any]:
         for mode, flags in modes(version).items():
             try:
                 raw, reference = compile_source(version, t, source, flags)
+                if assemble(assembly(raw)) != raw:
+                    raise ValueError("historical byte round trip differs")
                 c = load(raw)
                 if c.length != len(raw) or len(list(scan(b"start" + raw + b"end"))) != 1:
                     raise ValueError("wrong dump length")

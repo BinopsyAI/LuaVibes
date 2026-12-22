@@ -76,6 +76,15 @@ class Reader:
     def align(self, size: int) -> None:
         self.take((self.start - self.pos) % size)
 
+    def uleb(self, bits: int = 32, *, kind: str = "ULEB128") -> int:
+        value = 0
+        for shift in range(0, bits, 7):
+            b = self.byte()
+            value |= (b & 127) << shift
+            if b < 128 and value < 1 << bits:
+                return value
+        self.fail(f"oversized {kind}")
+
     def varint(self, *, stop_bit: bool, bits: int = 31) -> int:
         """5.4 sets the high bit on the last byte, 5.5 on preceding bytes."""
         value = 0
