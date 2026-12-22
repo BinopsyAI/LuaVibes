@@ -4,3 +4,4 @@ recursive-include tools *.py
 include toolchains/SHA512SUMS toolchains/wheels.sha256 toolchains/references.json toolchains/dialects.json toolchains/official.json toolchains/MUSL-COPYRIGHT
 recursive-include tests *.py
 recursive-include tests/fixtures *.luac *.lua *.list *.txt *.json *.exe *.dll *.macho *.dylib *.so *.o *.elf
+include docs/research/catalog.json
