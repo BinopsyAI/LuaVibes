@@ -16,12 +16,13 @@ from . import __version__, apply_symbols, disassemble, reconstruct, scan, verify
 from .analysis import dump_ssa
 from .binary.extractor import Embedded, identify
 from .binary.reader import Buffer, mapped
-from .chunk import parse
+from .chunk import load, parse
 from .chunk.header import MAGIC, version_name
 from .errors import LuaError
+from .inspection.selection import function_text, functions
 from .jit import MAGIC as JIT_MAGIC
 from .opcodes import OpcodeTable
-from .symbols import MissingSymbols, symbol_file
+from .symbols import MissingSymbols, symbol_file, symbol_map
 
 
 def parser() -> argparse.ArgumentParser:
@@ -57,6 +58,38 @@ def parser() -> argparse.ArgumentParser:
     )
     mode.add_argument(
         "--info", dest="mode", action="store_const", const="info", help="show chunk metadata"
+    )
+    mode.add_argument(
+        "--functions",
+        "--list-functions",
+        "-pn",
+        dest="mode",
+        action="store_const",
+        const="functions",
+        help="list function paths, offsets and frame sizes",
+    )
+    mode.add_argument(
+        "--export-symbols",
+        metavar="DEBUG",
+        type=Path,
+        help="write a matching debug dump's portable symbol map as JSON",
+    )
+    p.add_argument(
+        "-f",
+        "--function",
+        metavar="PATH",
+        help="select a prototype such as main.0 or 0_0 (Luau also accepts #id)",
+    )
+    p.add_argument(
+        "--no-children",
+        "-ns",
+        action="store_true",
+        help="omit nested functions from an inspection view",
+    )
+    p.add_argument(
+        "--raw",
+        action="store_true",
+        help="show absolute offsets and encoded instruction bytes with -d",
     )
     action = p.add_mutually_exclusive_group()
     action.add_argument("--scan", action="store_true", help="list chunks, including in raw files")
@@ -328,7 +361,15 @@ class _Run:
         self.claimed: set[Path] = set()
         self.report_blocked = False
         self.inputs = tuple(
-            p for p in (args.input, args.opcode_table, args.symbols, args.compiler) if p is not None
+            p
+            for p in (
+                args.input,
+                args.opcode_table,
+                args.symbols,
+                args.compiler,
+                args.export_symbols,
+            )
+            if p is not None
         )
         self.protected = self.inputs + ((args.verify_report,) if args.verify_report else ())
 
@@ -396,8 +437,15 @@ class _Run:
     ) -> tuple[str, dict[str, Any] | None]:
         a = self.args
         result = reconstruct(
-            item.chunk, table=table, annotate=a.annotate, source_map=bool(a.source_map or a.verify)
+            item.chunk,
+            table=table,
+            annotate=a.annotate,
+            source_map=bool(a.source_map or a.verify),
+            function=a.function,
         )
+        if result.function != "main":
+            receipt["selected_function"] = result.function
+            receipt["capture_parameters"] = list(result.captures)
         receipt["diagnostics"] = [asdict(d) for d in result.diagnostics]
         receipt["source_sha256"] = hashlib.sha256((result.source + "\n").encode()).hexdigest()
         if a.strict:
@@ -503,11 +551,17 @@ def _process(
             raise LuaError(
                 "multiple chunks, select --offset or specify an output directory with -o"
             )
-        suffix = (
-            ".json"
-            if args.json and mode == "dis"
-            else {"dis": ".dis.txt", "ssa": ".ssa.txt", "dec": ".lua", "extract": ".luac"}[mode]
-        )
+        if args.export_symbols and multiple:
+            raise LuaError("--export-symbols requires one target, use --offset")
+        suffixes = {
+            "dis": ".dis.txt",
+            "ssa": ".ssa.txt",
+            "dec": ".lua",
+            "extract": ".luac",
+            "functions": ".functions.txt",
+            "export": ".symbols.json",
+        }
+        suffix = ".json" if args.json and mode != "dec" else suffixes[mode]
         if batch is not None and output is not None and not directory:
             output = batch.destination(output, suffix)
         failures = []
@@ -515,7 +569,11 @@ def _process(
             dest = output
             if directory and output is not None:
                 tag = item.version.replace(".", "").lower().replace(" ", "_")
-                dest = output / f"chunk_{item.offset:08x}_{tag}{suffix}"
+                dest = output / (
+                    f"{item.chunk.sha256}.json"
+                    if args.export_symbols
+                    else f"chunk_{item.offset:08x}_{tag}{suffix}"
+                )
             receipt: dict[str, Any] = dict(
                 file=str(path),
                 offset=item.offset,
@@ -555,9 +613,30 @@ def _process(
                 if mode == "extract":
                     result = bytes(data[item.offset : item.offset + item.length])
                 elif mode == "dis":
-                    result = disassemble(chunk, table=table, as_json=args.json)
+                    result = disassemble(
+                        chunk,
+                        table=table,
+                        as_json=args.json,
+                        function=args.function,
+                        children=not args.no_children,
+                        raw=args.raw,
+                    )
+                elif mode == "functions":
+                    info = functions(chunk, function=args.function, children=not args.no_children)
+                    result = (
+                        json.dumps(info, indent=2, allow_nan=False)
+                        if args.json
+                        else function_text(info)
+                    )
+                elif mode == "export":
+                    donor = load(args.export_symbols)
+                    mapping = symbol_map(chunk, donor)
+                    apply_symbols(chunk, mapping, table=table)
+                    result = json.dumps(mapping, indent=2, allow_nan=False)
                 elif mode == "ssa":
-                    result = dump_ssa(chunk, table)
+                    result = dump_ssa(
+                        chunk, table, function=args.function, children=not args.no_children
+                    )
                 else:
                     result, doc = run.recover(
                         item,
@@ -597,6 +676,14 @@ def main(argv: list[str] | None = None) -> int:
         args.input, args.source_map = args.source_map, True
     if args.input is None:
         cli.error("an input is required")
+    if args.export_symbols:
+        if args.symbols or args.recursive or args.luau:
+            cli.error("--export-symbols expects a single PUC-Lua or LuaJIT target and a debug dump")
+        args.mode = "export"
+    if args.raw:
+        if args.mode not in (None, "dis") or args.extract or args.scan:
+            cli.error("--raw requires disassembly")
+        args.mode = "dis"
     if args.luau:
         if args.scan or args.opcode_table or args.symbols:
             cli.error("--luau has no signature scan, opcode override or symbol import")
@@ -605,6 +692,12 @@ def main(argv: list[str] | None = None) -> int:
     metadata = args.scan or args.mode == "info"
     args.verify = bool(args.verify or args.verify_report)
     dec = not metadata and (args.mode == "dec" or (args.mode is None and not args.extract))
+    if args.function is not None and (
+        metadata or (args.extract and args.mode is None) or args.export_symbols
+    ):
+        cli.error("--function requires a prototype inspection or source output")
+    if args.no_children and args.mode not in ("functions", "dis", "ssa"):
+        cli.error("--no-children requires a prototype inspection mode")
     if not dec and (args.source_map or args.strict or args.verify):
         cli.error("--source-map, --strict and --verify require source reconstruction")
     if args.symbols and (metadata or (args.extract and not args.mode)):
@@ -627,8 +720,8 @@ def main(argv: list[str] | None = None) -> int:
         metadata or args.mode not in (None, "dec") or (args.extract and not args.mode)
     ):
         cli.error("--annotate requires decompilation")
-    if args.json and not (metadata or args.mode == "dis" or args.verify):
-        cli.error("--json requires --disasm, --scan, --info or --verify")
+    if args.json and not (metadata or args.mode in ("dis", "functions", "export") or args.verify):
+        cli.error("--json requires an inspection view or --verify")
     if args.recursive and not args.input.is_dir():
         cli.error("--recursive requires an input directory")
     if (

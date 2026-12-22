@@ -9,6 +9,7 @@ from typing import Any
 
 from ..chunk.prototype import Chunk, Constant, Prototype
 from ..errors import ChunkError, LuaError
+from ..inspection.selection import raw_prefix, selected
 from ..ir import Effects, check, effects
 from ..literals import literal
 from ..opcodes import Instruction, OpcodeTable, instructions
@@ -79,30 +80,52 @@ def describe(
     return e, ", ".join(comments)
 
 
-def listing(chunk: Chunk, table: OpcodeTable | None = None) -> dict[str, Any]:
+def listing(
+    chunk: Chunk,
+    table: OpcodeTable | None = None,
+    *,
+    function: str | None = None,
+    children: bool = True,
+    raw: bool = False,
+) -> dict[str, Any]:
+    """Produce structured rows. Optional raw bytes are in physical file order."""
+    data = _listing(chunk, table, function, children)
+    if raw:
+        for f in data["functions"]:
+            for row in f["instructions"]:
+                if "raw" not in row:
+                    width = chunk.header.instruction_size
+                    row["raw"] = row["word"].to_bytes(width, chunk.header.endian).hex()
+                    row["size"] = width
+    return data
+
+
+def _listing(
+    chunk: Chunk, table: OpcodeTable | None, function: str | None, children: bool
+) -> dict[str, Any]:
     if chunk.is_luau:
         from ..luau.disasm import listing as luau_listing
 
         if table is not None:
             raise LuaError("PUC-Lua opcode tables cannot decode Luau")
-        return luau_listing(chunk)
+        return luau_listing(chunk, function=function, children=children)
     if chunk.is_stack:
         from ..stack.disasm import listing as stack_listing
 
         if table is not None:
             raise LuaError("register opcode tables cannot decode a stack VM")
-        return stack_listing(chunk)
+        return stack_listing(chunk, function=function, children=children)
     if chunk.is_jit:
         from ..jit.disasm import listing as jit_listing
 
         if table is not None:
             raise LuaError("PUC-Lua opcode tables cannot decode LuaJIT")
-        data = jit_listing(chunk)
+        data = jit_listing(chunk, function=function, children=children)
         if chunk.symbols:
             data["symbols"] = asdict(chunk.symbols)
         return data
     functions = []
-    for path, p in chunk.main.walk():
+    for path, p in selected(chunk, function, children):
         code = list(instructions(p, chunk.version, table))
         rows = []
         for i in code:
@@ -156,33 +179,45 @@ def listing(chunk: Chunk, table: OpcodeTable | None = None) -> dict[str, Any]:
     }
 
 
-def disassemble(chunk: Chunk, *, table: OpcodeTable | None = None, as_json: bool = False) -> str:
+def disassemble(
+    chunk: Chunk,
+    *,
+    table: OpcodeTable | None = None,
+    as_json: bool = False,
+    function: str | None = None,
+    children: bool = True,
+    raw: bool = False,
+) -> str:
     if as_json:
-        return json.dumps(listing(chunk, table), indent=2, allow_nan=False)
+        return json.dumps(
+            listing(chunk, table, function=function, children=children, raw=raw),
+            indent=2,
+            allow_nan=False,
+        )
     if chunk.is_luau:
         from ..luau.disasm import disassemble as luau_disassemble
 
         if table is not None:
             raise LuaError("PUC-Lua opcode tables cannot decode Luau")
-        return luau_disassemble(chunk)
+        return luau_disassemble(chunk, function=function, children=children, raw=raw)
     if chunk.is_stack:
         from ..stack.disasm import disassemble as stack_disassemble
 
         if table is not None:
             raise LuaError("register opcode tables cannot decode a stack VM")
-        return stack_disassemble(chunk)
+        return stack_disassemble(chunk, function=function, children=children, raw=raw)
     if chunk.is_jit:
         from ..jit.disasm import disassemble as jit_disassemble
 
         if table is not None:
             raise LuaError("PUC-Lua opcode tables cannot decode LuaJIT")
-        return jit_disassemble(chunk)
+        return jit_disassemble(chunk, function=function, children=children, raw=raw)
     layout = "" if chunk.header.variant == "standard" else " (" + chunk.header.variant + ")"
     lines = [
         f"Lua {chunk.version}{layout} | {chunk.header.endian}-endian | "
         f"{chunk.offset:#x} + {chunk.length} bytes"
     ]
-    for path, p in chunk.main.walk():
+    for path, p in selected(chunk, function, children):
         source = literal(p.source, chunk.version) if p.source is not None else "?"
         lines.extend(
             [
@@ -198,6 +233,8 @@ def disassemble(chunk: Chunk, *, table: OpcodeTable | None = None, as_json: bool
             _, comment = describe(p, code, i, chunk.header.variant)
             line = str(p.lines[i.pc]) if p.lines and p.lines[i.pc] > 0 else "-"
             row = f"{i.pc + 1:6}  [{line}]  {i.name:12} {operands(i):16}"
+            if raw:
+                row = raw_prefix(chunk, p, i.pc) + row
             lines.append((row + (f" ; {comment}" if comment else "")).rstrip())
         for j, value in enumerate(p.constants):
             lines.append(f"  K{j} = {literal(value, chunk.version, chunk.header.variant)}")

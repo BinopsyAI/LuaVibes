@@ -17,7 +17,7 @@ import subprocess
 import sys
 import tempfile
 from collections import Counter
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -477,6 +477,19 @@ def verify(
             candidate = reconstruct(chunk, table=table, source_map=False)
             if text.rstrip("\n") == candidate.source.rstrip("\n"):
                 tracked = candidate
+        if tracked and tracked.function != "main":
+            from .inspection.selection import resolve
+
+            _, target = resolve(chunk, tracked.function)
+            if len(built.main.children) != 1:
+                raise _Failure("mismatch", "expected one selected function in recompiled source")
+            body = built.main.children[0]
+            if tracked.captures:
+                if len(body.children) != 1 or body.params != len(tracked.captures):
+                    raise _Failure("mismatch", "the generated capture factory changed shape")
+                body = body.children[0]
+            chunk = replace(chunk, main=target)
+            built = replace(built, main=body)
         result = compare_chunks(
             chunk,
             built,
@@ -484,6 +497,11 @@ def verify(
             rebuilt_paths=tracked.rebuilt_paths if tracked else None,
             table=table,
         )
+        if tracked and tracked.function != "main":
+            result.details["selected_function"] = tracked.function
+            result.details["capture_parameters"] = list(tracked.captures)
+            for row in result.details.get("examples", []):
+                row["function"] = tracked.function + row["function"].removeprefix("main")
         return Verification(result.status, result.message, selected, result.details)
     except _Failure as exc:
         details = {}

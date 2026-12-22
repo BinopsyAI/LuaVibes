@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from ..analysis import analyze
 from ..chunk.prototype import Chunk, Prototype
 from ..disassembler.operands import operands
 from ..errors import ReconstructionError
-from ..literals import global_identifier
+from ..inspection.selection import resolve
+from ..literals import global_identifier, identifier
 from ..opcodes import OpcodeTable, instructions
 from .ast import Expr, Statement, render
 from .iterators import restore_initializers
@@ -255,11 +258,16 @@ def _declarations(items: list[Statement], lift: Lifter, jumps: bool) -> list[str
 
 
 def decompile(
-    chunk: Chunk, *, table: OpcodeTable | None = None, annotate: bool = False, strict: bool = False
+    chunk: Chunk,
+    *,
+    table: OpcodeTable | None = None,
+    annotate: bool = False,
+    strict: bool = False,
+    function: str | None = None,
 ) -> str:
     """Return recovered source. For line origins and caveats use reconstruct()."""
     return reconstruct(
-        chunk, table=table, annotate=annotate, strict=strict, source_map=False
+        chunk, table=table, annotate=annotate, strict=strict, source_map=False, function=function
     ).source
 
 
@@ -270,20 +278,31 @@ def reconstruct(
     annotate: bool = False,
     strict: bool = False,
     source_map: bool = True,
+    function: str | None = None,
 ) -> Reconstruction:
     """Reconstruct source and optional native PC mappings, without running a VM."""
     if chunk.inspection_only:
         raise ReconstructionError(f"source recovery unavailable for {chunk.version}, use --disasm")
+    whole = chunk
+    root, proto = resolve(chunk, function)
+    standalone = root != "main"
+    if standalone:
+        chunk = replace(chunk, main=proto)
     original = chunk
     issues: list[Diagnostic] = []
     frames: dict[str, list[Origin]] = {}
     helpers: set[str] = set()
     wrapped: set[str] = set()
-    if chunk.symbols and chunk.symbols.missing_lines:
+    missing = (
+        [k for k in chunk.symbols.missing_lines if k == root or k.startswith(root + ".")]
+        if chunk.symbols
+        else []
+    )
+    if missing:
         issues.append(
             Diagnostic(
                 "partial-symbols",
-                f"no trusted lines for {len(chunk.symbols.missing_lines)} functions",
+                f"no trusted lines for {len(missing)} functions",
             )
         )
     if chunk.is_jit:
@@ -311,7 +330,31 @@ def reconstruct(
     scope = ChunkNames(reserved, version)
     initial = []
     ups = []
+    parameters: list[str] = []
+    # A selected child has no enclosing function. Make its external bindings
+    # explicit, keeping a separate cell for each upvalue, in wire order.
+    # Very wide closure environments would exceed Lua's parameter limit.
+    capture_table = standalone and len(chunk.main.upvalues) > 180
+    if capture_table:
+        parameters.append(scope.reserve("capture_values"))
     for idx, _u in enumerate(chunk.main.upvalues):
+        if standalone:
+            if capture_table:
+                ups.append(f"{parameters[0]}[{idx + 1}]")
+            else:
+                label = identifier(_u.name)
+                if (
+                    not label
+                    or label in ("arg", "global")
+                    or len(label) > 100
+                    or (label == "_ENV"
+                    and version <= "5.1")
+                ):
+                    label = f"upvalue_{idx}"
+                name = scope.reserve(label)
+                parameters.append(name)
+                ups.append(name)
+            continue
         if idx == 0 and version > "5.1":
             if _u.name not in (None, b"_ENV", b""):
                 issues.append(
@@ -414,7 +457,30 @@ def reconstruct(
         return definition
 
     try:
-        result = emit(chunk.main, ups, reserved, 0)
+        result = emit(chunk.main, ups, reserved, int(standalone))
+        if standalone:
+            result = "return " + result
+            if source_map:
+                frames["main"] = [
+                    Origin("main", "wrapper"),
+                    *frames["main"],
+                    Origin("main", "delimiter"),
+                ]
+            if parameters:
+                nested = result.replace("\n", "\n  ")
+                result = f"return function({', '.join(parameters)})\n  {nested}\nend"
+                if source_map:
+                    frames["main"] = [
+                        Origin("main", "wrapper"),
+                        *frames["main"],
+                        Origin("main", "delimiter"),
+                    ]
+                note = (
+                    f"supply one table with slots 1 through {len(ups)}"
+                    if capture_table
+                    else f"supply {len(ups)} upvalue arguments in slot order"
+                )
+                issues.append(Diagnostic("capture-factory", note, severity="info"))
     except RecursionError as exc:
         raise ReconstructionError(
             "function or expression nesting exceeds the emission limit"
@@ -433,21 +499,30 @@ def reconstruct(
     if not result and source_map:
         rows.append(Origin("main", "empty"))
     text = text or "-- empty chunk"
+    if standalone:
+        rows = [replace(row, path=root + row.path[4:]) for row in rows]
+        issues = [replace(issue, function=root + issue.function[4:]) for issue in issues]
     if original.is_jit and annotate:
         from ..jit.disasm import disassemble
 
         positions: dict[int, tuple[str, int | None]] = {}
-        comments = disassemble(original, positions=positions if source_map else None).splitlines()
+        comments = disassemble(
+            whole, function=root, positions=positions if source_map else None
+        ).splitlines()
         text = "\n".join("-- " + line for line in comments) + "\n" + text
         if source_map:
             annotations = []
             for n in range(len(comments)):
-                function_path, at = positions.get(n, ("main", None))
+                function_path, at = positions.get(n, (root, None))
                 annotations.append(
                     Origin(function_path, "annotation" if at is not None else "listing", at)
                 )
             rows = annotations + rows
-    result_map = make_map(original, text, rows, issues) if source_map else None
+    result_map = make_map(original, text, rows, issues, root=root) if source_map else None
+    if standalone and result_map is not None:
+        result_map.update(
+            selected_function=root, capture_parameters=parameters, capture_table=capture_table
+        )
     rebuilt_paths: dict[str, str] = {}
     if helpers or wrapped:
         for path, _ in chunk.main.walk():
@@ -456,7 +531,14 @@ def reconstruct(
             dest = f"{rebuilt_paths[parent]}.{index}" if parent else "main"
             rebuilt_paths[path] = dest + ".0" if path in wrapped else dest
     outcome = Reconstruction(
-        text, tuple(issues), result_map, len(helpers) + len(wrapped), rebuilt_paths
+        text,
+        tuple(issues),
+        result_map,
+        len(helpers) + len(wrapped),
+        rebuilt_paths,
+        root,
+        tuple(parameters),
+        capture_table,
     )
     if strict:
         outcome.require_strict()

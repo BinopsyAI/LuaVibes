@@ -7,6 +7,7 @@ from typing import Any
 
 from ..chunk.prototype import Chunk, Constant
 from ..errors import ChunkError
+from ..inspection.selection import raw_prefix, selected
 from ..literals import literal
 from .opcodes import OBJECTS, PRIMITIVES, Op, check, decode
 from .reader import CData, Child, JitPrototype, Table
@@ -78,11 +79,11 @@ def _description(p: JitPrototype, i: Op) -> str:
     return ", ".join(details)
 
 
-def listing(chunk: Chunk) -> dict[str, Any]:
+def listing(chunk: Chunk, *, function: str | None = None, children: bool = True) -> dict[str, Any]:
     from ..disassembler import _constant, _text
 
     functions = []
-    for path, p in chunk.main.walk():
+    for path, p in selected(chunk, function, children):
         if not isinstance(p, JitPrototype):
             raise ChunkError("expected LuaJIT prototype")
         rows = []
@@ -131,11 +132,18 @@ def listing(chunk: Chunk) -> dict[str, Any]:
     }
 
 
-def disassemble(chunk: Chunk, *, positions: dict[int, tuple[str, int | None]] | None = None) -> str:
+def disassemble(
+    chunk: Chunk,
+    *,
+    function: str | None = None,
+    children: bool = True,
+    raw: bool = False,
+    positions: dict[int, tuple[str, int | None]] | None = None,
+) -> str:
     lines = [
         f"{chunk.version} | {chunk.header.endian}-endian | {chunk.offset:#x} + {chunk.length} bytes"
     ]
-    for path, p in chunk.main.walk():
+    for path, p in selected(chunk, function, children):
         if not isinstance(p, JitPrototype):
             raise ChunkError("expected LuaJIT prototype")
         first = len(lines)
@@ -155,7 +163,8 @@ def disassemble(chunk: Chunk, *, positions: dict[int, tuple[str, int | None]] | 
             comment = _description(p, i)
             lines.append(
                 (
-                    f"{i.pc + 1:6}  [{line}]  {i.name:12} {i.operands():16}"
+                    (raw_prefix(chunk, p, i.pc) if raw else "")
+                    + f"{i.pc + 1:6}  [{line}]  {i.name:12} {i.operands():16}"
                     + (" ; " + comment if comment else "")
                 ).rstrip()
             )

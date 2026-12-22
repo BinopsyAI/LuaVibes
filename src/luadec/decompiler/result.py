@@ -33,6 +33,9 @@ class Reconstruction:
     generated_functions: int = 0
     # Generated wrappers and helpers change child indices on recompilation.
     rebuilt_paths: dict[str, str] = field(default_factory=dict)
+    function: str = "main"
+    captures: tuple[str, ...] = ()
+    capture_table: bool = False
 
     def require_strict(self) -> None:
         warnings = [str(d) for d in self.diagnostics if d.severity == "warning"]
@@ -107,11 +110,11 @@ class LineMap:
 
 
 def make_map(
-    chunk: Chunk, text: str, rows: list[Origin], issues: list[Diagnostic]
+    chunk: Chunk, text: str, rows: list[Origin], issues: list[Diagnostic], *, root: str = "main"
 ) -> dict[str, Any]:
     if len(rows) != text.count("\n") + 1:
         raise ReconstructionError("source map does not cover all generated lines")
-    prototypes = dict(chunk.main.walk())
+    prototypes = dict(chunk.main.walk(root))
     imported = set(chunk.symbols.line_functions) if chunk.symbols else set()
     lines = []
     for i, row in enumerate(rows, 1):

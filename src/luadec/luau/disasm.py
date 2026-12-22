@@ -8,6 +8,7 @@ from typing import Any, cast
 from ..chunk.prototype import Chunk
 from ..disassembler import _constant, _registers, _text
 from ..errors import ChunkError
+from ..inspection.selection import raw_prefix, selected
 from ..literals import literal
 from . import LuauChunk, LuauPrototype
 from .opcodes import Op, decode
@@ -114,11 +115,11 @@ def instruction(p: LuauPrototype, i: Op) -> dict[str, Any]:
     )
 
 
-def listing(chunk: Chunk) -> dict[str, Any]:
+def listing(chunk: Chunk, *, function: str | None = None, children: bool = True) -> dict[str, Any]:
     if not isinstance(chunk, LuauChunk):
         raise ChunkError("expected a Luau chunk")
     functions = []
-    for path, p in chunk.main.walk():
+    for path, p in selected(chunk, function, children):
         if not isinstance(p, LuauPrototype):
             raise ChunkError("expected Luau prototype")
         rows = [instruction(p, i) for i in decode(p, chunk.revision)]
@@ -169,10 +170,12 @@ def listing(chunk: Chunk) -> dict[str, Any]:
     )
 
 
-def disassemble(chunk: Chunk) -> str:
+def disassemble(
+    chunk: Chunk, *, function: str | None = None, children: bool = True, raw: bool = False
+) -> str:
     if not isinstance(chunk, LuauChunk):
         raise ChunkError("expected Luau chunk")
-    doc = listing(chunk)
+    doc = listing(chunk, function=function, children=children)
     lines = [
         f"{chunk.version} | types {chunk.type_version} | {chunk.offset:#x} + {chunk.length} bytes"
     ]
@@ -190,6 +193,8 @@ def disassemble(chunk: Chunk) -> str:
         for row in f["instructions"]:
             note = row["comment"]
             text = f"{row['pc']:6}  [{row['line'] or '-'}]  {row['name']:16} {row['operands']:16}"
+            if raw:
+                text = raw_prefix(chunk, p, row["pc"] - 1) + text
             lines.append((text + (" ; " + note if note else "")).rstrip())
         for j in range(len(p.constants)):
             lines.append(f"  K{j} = {describe(p, j)}")

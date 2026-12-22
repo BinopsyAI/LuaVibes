@@ -6,6 +6,7 @@ from .decompiler import decompile, reconstruct
 from .decompiler.result import Diagnostic, Reconstruction
 from .disassembler import disassemble, listing
 from .errors import ChunkError, LuaError, ReconstructionError
+from .inspection.selection import functions
 from .opcodes import OpcodeTable
 from .symbols import apply_symbols, symbol_map
 from .verify import Verification, compare_chunks, verify
@@ -25,6 +26,7 @@ __all__ = [
     "compare_chunks",
     "decompile",
     "disassemble",
+    "functions",
     "listing",
     "load",
     "load_luau",

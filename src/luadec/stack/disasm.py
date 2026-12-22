@@ -8,6 +8,7 @@ from typing import Any
 from ..chunk.prototype import Chunk
 from ..disassembler import _constant, _text
 from ..errors import ChunkError
+from ..inspection.selection import raw_prefix, selected
 from ..literals import literal
 from .model import Row, StackPrototype
 
@@ -34,9 +35,9 @@ def _comment(p: StackPrototype, row: Row) -> str:
     return ", ".join(notes)
 
 
-def listing(chunk: Chunk) -> dict[str, Any]:
+def listing(chunk: Chunk, *, function: str | None = None, children: bool = True) -> dict[str, Any]:
     functions = []
-    for path, p in chunk.main.walk():
+    for path, p in selected(chunk, function, children):
         if not isinstance(p, StackPrototype):
             raise ChunkError("expected a stack prototype")
         constants = []
@@ -96,12 +97,14 @@ def listing(chunk: Chunk) -> dict[str, Any]:
     )
 
 
-def disassemble(chunk: Chunk) -> str:
+def disassemble(
+    chunk: Chunk, *, function: str | None = None, children: bool = True, raw: bool = False
+) -> str:
     lines = [
         f"Lua {chunk.version} | {chunk.header.variant} | {chunk.header.endian}-endian"
         f" | {chunk.offset:#x} + {chunk.length} bytes"
     ]
-    for path, p in chunk.main.walk():
+    for path, p in selected(chunk, function, children):
         if not isinstance(p, StackPrototype):
             raise ChunkError("expected a stack prototype")
         src = literal(p.source, chunk.version) if p.source is not None else "?"
@@ -118,6 +121,8 @@ def disassemble(chunk: Chunk) -> str:
             body = (
                 f"{pc + 1:6} {row.offset - p.code_offset:7}  [{label}] {row.name:15} {row.operands}"
             )
+            if raw:
+                body = raw_prefix(chunk, p, pc) + body
             lines.append(body.rstrip() + (f" ; {comment}" if comment else ""))
         for k in range(len(p.constants)):
             lines.append(f"  K{k} = {_value(p, k)}")

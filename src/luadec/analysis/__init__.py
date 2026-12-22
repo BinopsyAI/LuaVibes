@@ -2,6 +2,7 @@
 
 from ..chunk.prototype import Chunk
 from ..errors import LuaError
+from ..inspection.selection import selected
 from ..literals import literal
 from ..opcodes import OpcodeTable
 from .cfg import Block, Graph, graph
@@ -14,7 +15,13 @@ def _value(v: Value) -> str:
     return f"R{v[0]}.{v[1]}"
 
 
-def dump_ssa(chunk: Chunk, table: OpcodeTable | None = None) -> str:
+def dump_ssa(
+    chunk: Chunk,
+    table: OpcodeTable | None = None,
+    *,
+    function: str | None = None,
+    children: bool = True,
+) -> str:
     if chunk.inspection_only:
         raise LuaError(f"SSA unavailable for {chunk.version}, use --disasm")
     if chunk.is_jit:
@@ -24,10 +31,10 @@ def dump_ssa(chunk: Chunk, table: OpcodeTable | None = None) -> str:
             raise LuaError("PUC-Lua opcode tables cannot decode LuaJIT")
 
         return "Normalized LuaJIT IR (PCs refer to lifted instructions)\n" + dump_ssa(
-            lower(chunk), IR_TABLE
+            lower(chunk), IR_TABLE, function=function, children=children
         )
     lines = []
-    for path, p in chunk.main.walk():
+    for path, p in selected(chunk, function, children):
         info = analyze(p, chunk.version, table, header=chunk.header)
         g = info.cfg
         lines.append(f"function {path} ({p.stack} registers)")
