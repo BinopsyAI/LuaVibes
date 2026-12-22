@@ -25,6 +25,8 @@ def test_validation_report_pins_executable_inputs() -> None:
         "toolchains/dialects.json",
         "toolchains/official.json",
         "toolchains/legacy.json",
+        "toolchains/luau.json",
+        "tools/luau_fixture.cpp",
         "toolchains/SHA512SUMS",
     ):
         assert path in names

@@ -5,3 +5,4 @@ include toolchains/SHA512SUMS toolchains/wheels.sha256 toolchains/references.jso
 recursive-include tests *.py
 recursive-include tests/fixtures *.luac *.lua *.list *.txt *.json *.exe *.dll *.macho *.dylib *.so *.o *.elf
 include docs/research/catalog.json
+include toolchains/luau.json tools/luau_fixture.cpp
