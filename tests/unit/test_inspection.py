@@ -1,0 +1,135 @@
+"""Independent expectations on cross-references and native CFG edges."""
+
+from __future__ import annotations
+
+import json
+from copy import deepcopy
+from pathlib import Path
+
+import pytest
+
+from luadec import (
+    calls,
+    constants,
+    control_flow,
+    difference,
+    graphviz,
+    lifetimes,
+    listing,
+    load,
+    load_luau,
+    references,
+)
+
+CASES = (
+    "chunks/armv7-5.1-debug",
+    "chunks/ppc64-5.2-strip",
+    "chunks/aarch64-5.3-debug",
+    "chunks/mips64-5.4-debug",
+    "chunks/x86-5.5-debug",
+    "dialects/luajit-v2.0-debug",
+    "dialects/jit-mips64-strip",
+    "dialects/lnum64-debug",
+    "legacy/x86-2.4-debug",
+    "legacy/mips64-3.2.2-native",
+    "legacy/x86_64-4.0.1-debug",
+    "legacy/armv7-5.0-debug",
+    "luau/v02-table",
+    "luau/v07-table",
+    "luau/v14-shared",
+    "luau/v100-class",
+)
+
+
+@pytest.mark.parametrize("name", CASES)
+def test_view_consistency(fixtures: Path, name: str) -> None:
+    c = (load_luau if name.startswith("luau") else load)(fixtures / (name + ".luac"))
+    flow = control_flow(c)
+    assert graphviz(flow).startswith("digraph LuaDec {")
+    listing_data = listing(c)
+    refs = references(c)
+    pool = constants(c)
+    lives = lifetimes(c, ssa=not c.inspection_only)
+    sites = calls(c)
+    for view in (flow, listing_data, refs, pool, lives, sites):
+        json.dumps(view, allow_nan=False)
+        assert [f["path"] for f in view["functions"]] == [k for k, _ in c.main.walk()]
+    for index, f in enumerate(flow["functions"]):
+        rows = listing_data["functions"][index]["instructions"]
+        blocks = {b["start_pc"]: b for b in f["blocks"]}
+        assert [i for b in blocks.values() for i in range(b["start_pc"], b["end_pc"] + 1)] == list(
+            range(1, len(rows) + 1)
+        )
+        reached = set()
+        todo = [1]
+        while todo:
+            at = todo.pop()
+            if at in reached:
+                continue
+            reached.add(at)
+            todo.extend(blocks[at]["successors"])
+        assert reached == {i for i, b in blocks.items() if b["reachable"]}
+        for e in f["edges"]:
+            assert e["source"] in blocks[e["target"]]["predecessors"]
+            assert e["target"] in blocks[e["source"]]["successors"]
+            assert rows[e["target"] - 1]["name"] not in ("AUX", "DATA", "EXTRAARG")
+            if e["back"]:
+                assert e["source"] in reached
+        for b in blocks.values():
+            assert b["offset"] == rows[b["start_pc"] - 1]["offset"]
+            assert b["operations"][0]["owner"] is None
+        expected = {}
+        for site in refs["functions"][index]["references"]:
+            if site["role"] == "use":
+                expected.setdefault(site["target"], []).append(site["pc"])
+            assert rows[site["pc"] - 1]["offset"] == site["offset"]
+        actual = {r["id"]: r["uses"] for r in pool["functions"][index]["entries"] if r["uses"]}
+        assert actual == expected
+        for item in lives["functions"][index]["values"]:
+            assert 1 <= item["start_pc"] <= item["end_pc"] <= len(rows)
+            assert all(item["start_pc"] <= pc <= item["end_pc"] for pc in item["uses"])
+        for site in sites["functions"][index]["sites"]:
+            if site["target"] is not None:
+                assert site["definition"] < site["pc"]
+                assert site["target"] in dict(c.main.walk())
+
+
+def test_known_edges_and_sites(fixtures: Path) -> None:
+    c = load(fixtures / "chunks/armv7-5.4-debug.luac")
+    f = control_flow(c)["functions"][0]
+    assert {(e["pc"], e["target"]) for e in f["edges"] if e["back"]} == {(25, 17)}
+    refs = references(c, target="R1")["functions"][0]["references"]
+    assert [(r["pc"], r["child"], r["slot"]) for r in refs if r["role"] == "capture"] == [
+        (27, "main.0", 0)
+    ]
+    call = calls(c)["functions"][0]["sites"]
+    assert [r["target"] for r in call] == [None, None, "main.0", None, None]
+    binary = b"abc\0z\xff"
+    hits = constants(c, search=binary)
+    assert all(len(f["entries"]) == 1 for f in hits["functions"])
+    assert all(bytes.fromhex(f["entries"][0]["hex"]).startswith(binary) for f in hits["functions"])
+    old = load(fixtures / "chunks/x86_64-5.1-debug.luac")
+    r = references(old, target="R1")["functions"][0]["references"]
+    assert [x["binding_pc"] for x in r if x["role"] == "capture"] == [25]
+    ops = control_flow(old)["functions"][0]["blocks"]
+    assert next(i["owner"] for b in ops for i in b["operations"] if i["pc"] == 25) == 24
+    u = load_luau(fixtures / "luau/v07-table.luac")
+    assert constants(u)["functions"][0]["entries"][0]["via"] == [8]
+
+
+def test_diff_distinguishes_code_debug_and_representation(fixtures: Path) -> None:
+    a = load(fixtures / "chunks/armv7-5.4-debug.luac")
+    b = load(fixtures / "chunks/ppc64-5.4-strip.luac")
+    diff = difference(a, b)
+    assert diff["decoded_equal"] and not diff["same_input_bytes"]
+    assert all(f["debug_changed"] for f in diff["functions"])
+    copy = deepcopy(b)
+    copy.main.children[0].constants[0] = b"replaced"
+    assert difference(a, copy, children=False)["decoded_equal"]
+    f = difference(a, copy)["functions"][1]
+    assert f["status"] == "changed" and f["differences"][0]["index"] == 0
+    for v, w in ((True, 1), (1, 1.0), (-0.0, 0.0)):
+        c, d = deepcopy(a), deepcopy(a)
+        c.main.constants[0] = v
+        d.main.constants[0] = w
+        assert not difference(c, d)["decoded_equal"]

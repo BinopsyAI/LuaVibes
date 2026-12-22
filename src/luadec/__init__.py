@@ -6,6 +6,10 @@ from .decompiler import decompile, reconstruct
 from .decompiler.result import Diagnostic, Reconstruction
 from .disassembler import disassemble, listing
 from .errors import ChunkError, LuaError, ReconstructionError
+from .inspection.diff import difference
+from .inspection.flow import control_flow, graphviz
+from .inspection.locals import lifetimes
+from .inspection.references import calls, constants, references
 from .inspection.selection import functions
 from .opcodes import OpcodeTable
 from .symbols import apply_symbols, symbol_map
@@ -23,14 +27,21 @@ __all__ = [
     "ReconstructionError",
     "Verification",
     "apply_symbols",
+    "calls",
     "compare_chunks",
+    "constants",
+    "control_flow",
     "decompile",
+    "difference",
     "disassemble",
     "functions",
+    "graphviz",
+    "lifetimes",
     "listing",
     "load",
     "load_luau",
     "reconstruct",
+    "references",
     "scan",
     "symbol_map",
     "verify",

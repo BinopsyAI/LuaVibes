@@ -347,8 +347,7 @@ def reconstruct(
                     not label
                     or label in ("arg", "global")
                     or len(label) > 100
-                    or (label == "_ENV"
-                    and version <= "5.1")
+                    or (label == "_ENV" and version <= "5.1")
                 ):
                     label = f"upvalue_{idx}"
                 name = scope.reserve(label)

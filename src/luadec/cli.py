@@ -13,13 +13,13 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__, apply_symbols, disassemble, reconstruct, scan, verify
-from .analysis import dump_ssa
 from .binary.extractor import Embedded, identify
 from .binary.reader import Buffer, mapped
 from .chunk import load, parse
 from .chunk.header import MAGIC, version_name
 from .errors import LuaError
-from .inspection.selection import function_text, functions
+from .inspection import commands
+from .inspection.diff import difference, difference_text
 from .jit import MAGIC as JIT_MAGIC
 from .opcodes import OpcodeTable
 from .symbols import MissingSymbols, symbol_file, symbol_map
@@ -31,7 +31,9 @@ def parser() -> argparse.ArgumentParser:
         allow_abbrev=False,
         description="Recover Lua 5.0 through 5.5 and LuaJIT 2.x source and inspect early Lua and Luau bytecode.",
     )
-    p.add_argument("input", type=Path, nargs="?", help="chunk, binary container or directory")
+    p.add_argument(
+        "input", type=Path, nargs="?", help="chunk, container, directory or - for standard input"
+    )
     mode = p.add_mutually_exclusive_group()
     mode.add_argument(
         "--dec",
@@ -68,6 +70,14 @@ def parser() -> argparse.ArgumentParser:
         const="functions",
         help="list function paths, offsets and frame sizes",
     )
+    commands.arguments(mode)
+    mode.add_argument(
+        "--compare",
+        "--diff",
+        type=Path,
+        metavar="OTHER",
+        help="compare two existing chunks by prototype, without a compiler",
+    )
     mode.add_argument(
         "--export-symbols",
         metavar="DEBUG",
@@ -99,7 +109,9 @@ def parser() -> argparse.ArgumentParser:
         help="write embedded .luac files to -o DIR (combine with --dec for source)",
     )
     p.add_argument("--offset", type=lambda x: int(x, 0), help="chunk start, decimal or hexadecimal")
-    p.add_argument("-o", "--output", type=Path, help="output file or directory")
+    p.add_argument(
+        "-o", "--output", type=Path, help="output file, directory, or - for standard output"
+    )
     p.add_argument(
         "--recursive", action="store_true", help="process chunks and containers in a tree"
     )
@@ -160,7 +172,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--json",
         action="store_true",
-        help="machine-readable disassembly, metadata or verification report",
+        help="machine-readable inspection or verification result",
     )
     p.add_argument("--debug", action="store_true", help="write analysis diagnostics to stderr")
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -368,6 +380,7 @@ class _Run:
                 args.symbols,
                 args.compiler,
                 args.export_symbols,
+                args.compare,
             )
             if p is not None
         )
@@ -513,7 +526,9 @@ def _process(
     batch: _Batch | None = None,
 ) -> int:
     args = run.args
-    with mapped(path) as data:
+    with mapped(
+        sys.stdin.buffer.read() if path == Path("-") and not args.recursive else path
+    ) as data:
         items = _chunks(data, args, table)
         if args.debug:
             print(f"{path}: {len(data)} bytes, {len(items)} chunks", file=sys.stderr)
@@ -555,11 +570,11 @@ def _process(
             raise LuaError("--export-symbols requires one target, use --offset")
         suffixes = {
             "dis": ".dis.txt",
-            "ssa": ".ssa.txt",
+            **commands.SUFFIXES,
             "dec": ".lua",
             "extract": ".luac",
-            "functions": ".functions.txt",
             "export": ".symbols.json",
+            "compare": ".diff.txt",
         }
         suffix = ".json" if args.json and mode != "dec" else suffixes[mode]
         if batch is not None and output is not None and not directory:
@@ -621,22 +636,25 @@ def _process(
                         children=not args.no_children,
                         raw=args.raw,
                     )
-                elif mode == "functions":
-                    info = functions(chunk, function=args.function, children=not args.no_children)
+                elif mode in commands.SUFFIXES:
+                    result = commands.show(chunk, table, args)
+                elif mode == "compare":
+                    other = load(args.compare, version="luau" if args.luau else None)
+                    if other.offset + other.length != args.compare.stat().st_size:
+                        raise LuaError("--compare expects one complete reference chunk")
+                    diffs = difference(
+                        chunk, other, function=args.function, children=not args.no_children
+                    )
                     result = (
-                        json.dumps(info, indent=2, allow_nan=False)
+                        json.dumps(diffs, indent=2, allow_nan=False)
                         if args.json
-                        else function_text(info)
+                        else difference_text(diffs)
                     )
                 elif mode == "export":
                     donor = load(args.export_symbols)
                     mapping = symbol_map(chunk, donor)
                     apply_symbols(chunk, mapping, table=table)
                     result = json.dumps(mapping, indent=2, allow_nan=False)
-                elif mode == "ssa":
-                    result = dump_ssa(
-                        chunk, table, function=args.function, children=not args.no_children
-                    )
                 else:
                     result, doc = run.recover(
                         item,
@@ -672,10 +690,19 @@ def _process(
 def main(argv: list[str] | None = None) -> int:
     cli = parser()
     args = cli.parse_args(argv)
+    commands.configure(args, cli)
     if args.input is None and isinstance(args.source_map, Path):
         args.input, args.source_map = args.source_map, True
     if args.input is None:
         cli.error("an input is required")
+    if args.output == Path("-"):
+        args.output = None
+    if args.input == Path("-") and args.source_map is True and not args.output:
+        cli.error("standard input needs an explicit --source-map FILE or -o FILE")
+    if args.compare:
+        if args.opcode_table or args.symbols or args.compare == Path("-"):
+            cli.error("--compare expects a reference file and unmodified native field layouts")
+        args.mode = "compare"
     if args.export_symbols:
         if args.symbols or args.recursive or args.luau:
             cli.error("--export-symbols expects a single PUC-Lua or LuaJIT target and a debug dump")
@@ -696,7 +723,11 @@ def main(argv: list[str] | None = None) -> int:
         metadata or (args.extract and args.mode is None) or args.export_symbols
     ):
         cli.error("--function requires a prototype inspection or source output")
-    if args.no_children and args.mode not in ("functions", "dis", "ssa"):
+    if (
+        args.no_children
+        and args.mode not in ("dis", "compare")
+        and args.mode not in commands.SUFFIXES
+    ):
         cli.error("--no-children requires a prototype inspection mode")
     if not dec and (args.source_map or args.strict or args.verify):
         cli.error("--source-map, --strict and --verify require source reconstruction")
@@ -720,7 +751,12 @@ def main(argv: list[str] | None = None) -> int:
         metadata or args.mode not in (None, "dec") or (args.extract and not args.mode)
     ):
         cli.error("--annotate requires decompilation")
-    if args.json and not (metadata or args.mode in ("dis", "functions", "export") or args.verify):
+    if args.json and not (
+        metadata
+        or args.mode in ("dis", "export", "compare")
+        or args.mode in commands.SUFFIXES
+        or args.verify
+    ):
         cli.error("--json requires an inspection view or --verify")
     if args.recursive and not args.input.is_dir():
         cli.error("--recursive requires an input directory")
@@ -834,7 +870,7 @@ def main(argv: list[str] | None = None) -> int:
             if (
                 args.output is not None
                 and args.output.exists()
-                and any(args.output.samefile(row["file"]) for row in records)
+                and any(args.output.samefile(row["file"]) for row in records if row["file"] != "-")
             ):
                 raise LuaError("metadata output would overwrite an input")
             if args.json:
