@@ -19,6 +19,14 @@ local function generic(t, tag)
     for k in ipairs(t) do break end
     return tag
 end
+local function step(n, i)
+    print("step", i+1)
+    if i<n then return i+1 end
+end
+local function custom(n, tag)
+    for i in step,n,0 do break end
+    return tag
+end
 local function finish(active, n)
     if active then
         for i=1,n do break end
@@ -38,6 +46,12 @@ print(numeric(0,2),numeric(3,4),generic({},5),generic({1,2},6))
 finish(true,3)
 finish(false,3)
 print(visible(0,7,8),visible(2,9,10),visible(3,11,12))
+print(custom(0,13),custom(4,14))
+for i in step,4,0 do
+    if i==1 then print("skip");continue end
+    print("visit", i)
+    break
+end
 """
 
 
@@ -53,14 +67,18 @@ def test_terminal_break_loop_targets(revision: int) -> None:
     assert checked.passed, checked
 
 
+@pytest.mark.parametrize("revision", [1, 2, 14])
 @pytest.mark.parametrize("settings", [(0, 0, 0), (1, 2, 0), (2, 0, 0), (2, 2, 1)])
-def test_terminal_break_behavior(settings: tuple[int, int, int]) -> None:
-    if not matches("0.751") or not matches("0.751", runtime=True):
+def test_terminal_break_behavior(revision: int, settings: tuple[int, int, int]) -> None:
+    if not matches(PROFILES[revision][0]) or not matches("0.751", runtime=True):
         pytest.skip("optional Luau compiler and test runtime")
-    chunk = load_luau(compile_program(14, PROGRAM, settings)[0])
+    chunk = load_luau(compile_program(revision, PROGRAM, settings)[0])
     recovered = reconstruct(chunk)
-    command = [str(TEST_VM / "runtime")]
-    expected = b"2\t4\t5\t6\nother\nvisit\t1\nvisit\t2\nvisit\t1\n8\t9\t12\n"
+    command = [str(TEST_VM / "runtime"), *map(str, settings)]
+    expected = (
+        b"2\t4\t5\t6\nother\nvisit\t1\nvisit\t2\nvisit\t1\n8\t9\t12\n"
+        b"step\t1\nstep\t1\n13\t14\nstep\t1\nskip\nstep\t2\nvisit\t2\n"
+    )
     assert (
         execute(command, PROGRAM) == execute(command, recovered.source.encode()) == (expected, b"")
     )

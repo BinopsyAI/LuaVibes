@@ -77,6 +77,7 @@ class Lifter:
         self.helper: str | None = None
         self.shared: dict[int, Expr] = {}
         self.shared_definitions: list[Statement] = []
+        self.snapshot_locals = 0
         self.wrapped_children: set[int] = set()
         self.recursive_sites: set[int] = set()
         self.excess_iterators: dict[int, int] = {}
@@ -100,7 +101,18 @@ class Lifter:
         )
         # A numeric or generic loop reserves hidden control slots in
         # addition to its visible variables. Account for their frame too.
-        if self.compact and (p.stack >= 200 or p.params + int(implicit) >= 200):
+        if (
+            self.compact
+            and (p.stack >= 200 or p.params + int(implicit) >= 200)
+            and not (
+                variant == "luau-ir"
+                and p.params == p.stack
+                and not any(
+                    i.name in ("SETLIST", "CLOSURE", "CLOSE", "FORPREP", "TFORLOOP")
+                    for i in self.code
+                )
+            )
+        ):
             touched = {r for e in ssa.cfg.effects for r in (*e.reads, *e.writes)}
             self.spill_parameter = next(
                 (r for r in reversed(range(p.params)) if r not in touched), p.params - 1
@@ -172,6 +184,8 @@ class Lifter:
         # closure at its VM's limit. Group some stable parent bindings in
         # one table, never slots that can be closed and reused.
         cap = 32 if version == "5.0" else 60 if version == "5.1" else 255
+        if variant == "luau-ir":
+            cap = 200
         if any(len(child.upvalues) >= cap - 1 for child in p.children):
             closed = min((_offset(i) for i in self.code if _offset(i) >= 0), default=p.stack)
             for ins in self.code:
@@ -194,6 +208,12 @@ class Lifter:
             f"{names.spill}[{self.index_text(r)}]" for r in self.spilled & self.captured
         )
         retained = set(names.scopes)
+        if variant == "luau-ir" and p.params + width > 255:
+            # A contiguous return can read the formal slots in place.
+            # Folding an earlier parameter assignment into that list
+            # can force the compiler to allocate a second full frame.
+            retained.update(names.params[: p.params])
+            retained.update(names.regs[: p.params])
         if variant == "luau-ir" and not p.locals:
             # Luau folds immutable locals, including constant operands of
             # concatenation and conditions. Retain an actual reassignment
@@ -340,6 +360,54 @@ class Lifter:
             if reg >= level
         ]
 
+    def _shared_factory(self, i: Instruction, factory: Expr) -> None:
+        """Match Luau's first-use closure cache, including raw capture equality."""
+        cache = self.auxiliary("cached_closure")
+        values = self.names.allocate("captured_values")
+        result = self.names.allocate("instance")
+        same = self.names.chunk.builtin("rawequal")
+        child = self.p.children[i.bx]
+        bound = [f"{values}[{n + 1}]" for n in range(len(child.upvalues))]
+        function = self.child(child, bound, self.names.used)
+        self.wrapped_children.add(i.bx)
+
+        def line(text: str, kind: str = "raw") -> None:
+            value = Expr(kind, text, pc=i.pc)
+            self.shared_definitions.append(Statement("raw", i.pc, rhs=(value,)))
+
+        if not self.compact:
+            line(f"local {cache}")
+        local = "" if self.compact else "local "
+        line(f"{local}function {factory.text}({values})")
+        # rawequal keeps identity comparisons independent of __eq. A
+        # NaN is unequal even to itself. A mismatch must not replace the
+        # original cached instance.
+        tests = " and ".join(f"{same}({cache}[{j + 1}], {arg})" for j, arg in enumerate(bound))
+        line(f"  if {cache} and {tests} then return {cache}[0] end")
+        nested = function.replace("\n", "\n  ")
+        line(f"  local {result} = {nested}", "function")
+        line(f"  if not {cache} then")
+        line(f"    {values}[0] = {result}")
+        line(f"    {cache} = {values}")
+        line("  end")
+        line(f"  return {result}")
+        line("end")
+
+    def _shared_use(self, i: Instruction) -> Expr:
+        factory = self.shared[i.bx]
+        if not self.p.children[i.bx].upvalues:
+            return factory
+        fields = []
+        for n, uv in enumerate(captures(self.p, self.code, i)):
+            if uv.index is None:
+                self.fail("unbound constant capture")
+            if uv.instack:
+                ref = Expr("capture", self.reg(uv.index).text, reg=uv.index, pc=i.pc)
+            else:
+                ref = self.up(uv.index)
+            fields.append(Expr("pair", args=(Expr("literal", str(n + 1)), ref)))
+        return Expr("call", args=(factory, Expr("table", args=tuple(fields))))
+
     def closure(self, i: Instruction) -> Expr:
         bound = []
         references = []
@@ -375,6 +443,25 @@ class Lifter:
                     bound.append(value)
                     self.guidance.record(i.pc, "immutable-capture")
                     continue
+                # A parent DUPCLOSURE with nested closures can itself be a
+                # shareable top-level binding. A factory parameter would
+                # force its child to allocate a fresh function each time.
+                if (
+                    i.pc in self.p.duplicate_sites
+                    and self.p.children[i.bx].children
+                    and self.ssa.cfg.owner[i.pc] == 0
+                    and not self.ssa.cfg.blocks[0].predecessors
+                    and self.p.stack + self.snapshot_locals < 155
+                ):
+                    label = self.names.allocate("captured_value")
+                    snapshot = Expr("name", label)
+                    ref = Expr("capture", self.reg(u.index).text, reg=u.index, pc=i.pc)
+                    self.folder.output.append(
+                        Statement("assign", i.pc, (snapshot,), (ref,), local=True)
+                    )
+                    self.snapshot_locals += 1
+                    bound.append(label)
+                    continue
                 # VAL observes the current value even if the original register
                 # is later reused. The wrapper receives it exactly once.
                 value = self.reg(u.index).text
@@ -398,6 +485,22 @@ class Lifter:
                 )
                 bound.append(name)
                 references.append(Expr("capture", name, reg=u.index, pc=i.pc))
+        # A wide Luau closure can read 200 parameters without moving them.
+        # Passing those snapshots as individual arguments would need a
+        # second contiguous range at the top of a 255-register frame.
+        if (
+            self.variant == "luau-ir"
+            and len(parameters) > 1
+            and (len(parameters) + self.p.stack >= 250 or len(parameters) >= 180)
+        ):
+            name = self.names.allocate("captured_values")
+            saved = {alias: f"{name}[{idx}]" for idx, alias in enumerate(parameters.values(), 1)}
+            for idx, text in enumerate(bound):
+                root, _, suffix = text.partition("[")
+                if root in saved:
+                    bound[idx] = saved[root] + ("[" + suffix if suffix else "")
+            fields = ", ".join(f"[{j}] = {src}" for j, src in enumerate(parameters, 1))
+            parameters = {"{" + fields + "}": name}
         function = self.child(self.p.children[i.bx], bound, self.names.used)
         if not parameters and not recursive:
             return Expr("function", function, tuple(references), pc=i.pc)
@@ -846,7 +949,7 @@ class Lifter:
                         )
             value = Expr("table", args=tuple(fields))
         elif n == "CLOSURE":
-            value = self.shared.get(i.bx) or self.closure(i)
+            value = self._shared_use(i) if i.bx in self.shared else self.closure(i)
             if self.v <= "5.1":
                 last += len(self.p.children[i.bx].upvalues)
         elif n in UNARY:
@@ -922,6 +1025,9 @@ class Lifter:
             self.pc = pc
             name = Expr("name", self.auxiliary("shared_function"))
             self.shared[child] = name
+            if self.p.children[child].upvalues:
+                self._shared_factory(self.code[pc], name)
+                continue
             function = self.closure(self.code[pc])
             self.shared_definitions.append(
                 Statement("assign", pc, (name,), (function,), local=not self.compact)

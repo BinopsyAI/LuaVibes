@@ -456,6 +456,7 @@ def reconstruct(
                         reserved.add(name)
     scope = ChunkNames(reserved, version)
     if original.is_luau:
+        scope.aliases["rawequal"] = scope.reserve("same_value")
         scope.aliases["table.pack"] = scope.reserve("pack_results")
         scope.aliases["table.unpack"] = scope.reserve("unpack_results")
     initial = []

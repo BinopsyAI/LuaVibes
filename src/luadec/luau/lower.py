@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections import Counter
+from collections import defaultdict
 from dataclasses import dataclass, replace
 
 from ..chunk.header import Header
@@ -93,14 +93,30 @@ class Lowerer(RegisterBuilder[LuauPrototype]):
         # past one or more jumps. Check the physical latch *and* the two
         # destinations before substituting a structured-loop edge.
         starts: dict[tuple[int, bool], list[Op]] = {}
+        legacy_preps: dict[int, Op] = {}
         redirects = {}
         for op in self.ops:
             numeric = op.name.startswith("FORN")
             key = op.a, numeric
-            if op.name.startswith(("FORNPREP", "FORGPREP")):
+            if self.chunk.revision <= 2 and op.name == "JUMP":
+                # Before FORGPREP, ordinary iterators used a forward JUMP
+                # to the latch. Later jumps there can be continue statements.
+                target = op.target
+                if (
+                    target is not None
+                    and op.pc < target < len(self.ops)
+                    and self.ops[target].name == "FORGLOOP"
+                ):
+                    legacy_preps.setdefault(target, op)
+            elif op.name.startswith(("FORNPREP", "FORGPREP")):
                 starts.setdefault(key, []).append(op)
-            elif op.name.startswith(("FORNLOOP", "FORGLOOP")) and starts.get(key):
-                prep = starts[key].pop()
+            elif op.name.startswith(("FORNLOOP", "FORGLOOP")):
+                if starts.get(key):
+                    prep = starts[key].pop()
+                elif op.pc in legacy_preps:
+                    prep = legacy_preps[op.pc]
+                else:
+                    continue
                 first = prep.pc + 1
                 if not self._same_loop_target(first, op.target):
                     continue
@@ -166,28 +182,39 @@ class Lowerer(RegisterBuilder[LuauPrototype]):
         # DUPCLOSURE refers to a pre-existing closure constant. Inlining
         # can put multiple references to the *same* constant in a parent.
         # Give each such constant a single lexical function in the prelude.
-        # NEWCLOSURE and any captures still require site-specific handling.
-        counts = Counter(i.d for i in self.ops if i.name == "DUPCLOSURE")
-        for key, n in counts.items():
+        # The capture values themselves are read at each creation site.
+        sites: dict[int, list[Op]] = defaultdict(list)
+        for op in self.ops:
+            if op.name == "DUPCLOSURE":
+                sites[op.d].append(op)
+        for key, uses in sites.items():
             obj = self.original.special.get(key, {})
-            if n < 2 or obj.get("type") != "closure":
+            if len(uses) < 2 or obj.get("type") != "closure":
                 continue
             index = self.by_id.get(obj["value"])
             if index is None:
                 continue
             child = self.original.children[index]
-            if isinstance(child, LuauPrototype) and not child.upvalues:
-                self.shared[key] = len(self.p.children)
-                self._append_child(child)
+            if not isinstance(child, LuauPrototype):
+                continue
+            # A self-capture denotes the result itself. Never try to
+            # snapshot it as a value passed to a generated factory.
+            if any(
+                owner.pc + 1 + n >= len(self.ops)
+                or (capture := self.ops[owner.pc + 1 + n]).name != "CAPTURE"
+                or capture.a not in (0, 2)
+                or (capture.a == 0 and capture.b == owner.a)
+                for owner in uses
+                for n in range(len(child.upvalues))
+            ):
+                continue
+            self.shared[key] = len(self.p.children)
+            self._append_child(child)
 
     def closure(self, i: Op) -> None:
         index = i.d
         if i.name == "DUPCLOSURE":
-            if index in self.shared:
-                shared = self.shared[index]
-                self.p.shared_closures.setdefault(shared, len(self.p.code))
-                self.emit("CLOSURE", i.a, bx=shared)
-                return
+            self.p.duplicate_sites.add(len(self.p.code))
             obj = self.original.special.get(index, {})
             if obj.get("type") != "closure" or obj["value"] not in self.by_id:
                 self.fail("closure is not a lexical child")
@@ -201,8 +228,13 @@ class Lowerer(RegisterBuilder[LuauPrototype]):
         # in the same parent. Give each emitted body its own lexical index,
         # independent of the shared native id. Local SSA needs descriptors only.
         site = len(self.p.code)
-        self.emit("CLOSURE", i.a, bx=len(self.p.children))
-        self._append_child(child)
+        if i.name == "DUPCLOSURE" and i.d in self.shared:
+            shared = self.shared[i.d]
+            self.p.shared_closures.setdefault(shared, site)
+            self.emit("CLOSURE", i.a, bx=shared)
+        else:
+            self.emit("CLOSURE", i.a, bx=len(self.p.children))
+            self._append_child(child)
         count = len(child.upvalues)
         for slot in range(count):
             pc = i.pc + slot + 1

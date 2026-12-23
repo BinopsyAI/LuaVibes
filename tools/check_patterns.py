@@ -30,7 +30,7 @@ def runtime(c: Compiler) -> list[str]:
     if c.family == "luau":
         if not build_luau.matches("0.751", runtime=True):
             raise ValueError("build the separate Luau 0.751 test interpreter")
-        return [str(build_luau.TEST_VM / "runtime")]
+        return [str(build_luau.TEST_VM / "runtime"), *map(str, c.options)]
     if c.family == "legacy":
         return [*target.runner, str(build_legacy.DEST / c.arch / c.release / "lua"), "-"]
     if c.family == "luajit":

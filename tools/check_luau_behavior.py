@@ -189,7 +189,10 @@ def run(
     c = load_luau(dump)
     result = reconstruct(c)
     compile_program(version, result.source.encode(), opts)
-    if execute([str(TEST_VM / "runtime")], result.source.encode(), seconds=3) != expected:
+    if (
+        execute([str(TEST_VM / "runtime"), *map(str, opts)], result.source.encode(), seconds=3)
+        != expected
+    ):
         raise ValueError("generated trace changed")
     return "pass"
 
@@ -205,13 +208,19 @@ def main() -> None:
         raise SystemExit("run tools/build_luau.py --test-vm first")
     revision = source_hashes()
     programs = dict(sources(args.seeds))
-    baseline = {k: execute([str(TEST_VM / "runtime")], s, seconds=3) for k, s in programs.items()}
+    # Optimizer levels can change closure sharing. Compare the original
+    # and recovered text with identical compiler options in the test VM.
+    baseline = {
+        (k, mode): execute([str(TEST_VM / "runtime"), *map(str, mode)], s, seconds=3)
+        for k, s in programs.items()
+        for mode in MODES
+    }
     versions = [v for v in PROFILES if v != 100]
     count: Counter[int] = Counter()
     errors = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
         jobs = {
-            (v, n, m): pool.submit(run, v, programs[n], m, baseline[n])
+            (v, n, m): pool.submit(run, v, programs[n], m, baseline[n, m])
             for v, n, m in itertools.product(versions, programs, MODES)
         }
         for key, job in jobs.items():
@@ -234,6 +243,7 @@ def main() -> None:
             errors=errors,
             status="failed" if errors else "passed",
             runtime="0.751",
+            runtime_options=MODES,
         ),
         revision,
     )
