@@ -18,7 +18,7 @@ from .lift import Lifter
 from .names import ChunkNames, Names
 from .result import Diagnostic, LineMap, Origin, Reconstruction, make_map, native
 from .simplify import simplify
-from .structure import Structurer, forward_skips
+from .structure import Structurer, forward_skips, unreachable_guards50
 
 
 def _redirect_continues(items: list[Statement], next_label: int) -> None:
@@ -462,6 +462,18 @@ def reconstruct(
                 )
             )
         dead = frozenset(pc for pc, block in enumerate(ssa.cfg.owner) if block not in ssa.cfg.idom)
+        if version == "5.0" and dead:
+            flat, omitted = unreachable_guards50(flat, dead)
+            for start, last in omitted:
+                issues.append(
+                    Diagnostic(
+                        "unreachable-condition",
+                        f"unreachable loop test at PCs {start + 1} through {last + 1} omitted from source",
+                        path,
+                        start + 1,
+                        "info",
+                    )
+                )
         struct = Structurer(flat, lift.code, dead, allocate=names.allocate)
         items = struct.run()
         struct.labels = simplify(items, lift.volatile, set(names.scopes))

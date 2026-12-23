@@ -47,7 +47,7 @@ luadec tests/fixtures/legacy/x86_64-5.0.3-strip.luac \
 
 The [5.0 writer](https://www.lua.org/source/5.0/ldump.c.html) serializes the debug records, constants and child functions before the code. Both four-byte and eight-byte storage for 32-bit instructions are supported. The high bits of an eight-byte instruction must be zero. The [instruction layout](https://www.lua.org/source/5.0/lopcodes.h.html) places the destination register in the high bits, and mixed register/constant operands begin the constant range at 250.
 
-The source emitter accounts for the explicit subtraction and jump before a numeric loop, the initial jump to a `while` condition stored after the body, the implicit `arg` table in variadic functions, and 32-element table flushes. A 5.0 loop can share a captured variable across iterations. Run recovered source with a matching language version if using trusted examples. Later Lua versions can parse the same text with different behavior.
+The source emitter accounts for the explicit subtraction and jump before a numeric loop, the initial jump to a `while` condition stored after the body, the implicit `arg` table in variadic functions, and 32-element table flushes. A 5.0 loop can share a captured variable across iterations. An unreachable test after a constant short circuit can contain a dead back edge. When the emitter omits that test, an `unreachable-condition` diagnostic records its PCs. The full instructions remain in `--annotate` and `--disasm`. Run recovered source with a matching language version if using trusted examples. Later Lua versions can parse the same text with different behavior.
 
 ## Luau
 

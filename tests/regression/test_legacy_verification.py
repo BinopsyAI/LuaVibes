@@ -138,3 +138,35 @@ def test_lua50_condition_with_intermediate_values(
     cmd = [str(folder / "lua"), "-"]
     assert execute(cmd, source, seconds=3) == execute(cmd, r.source.encode(), seconds=3)
     assert verify(c, r, compiler=folder / "luac").passed
+
+
+@pytest.mark.parametrize("stripped", [False, True])
+@pytest.mark.parametrize(
+    "loop",
+    [
+        "while false and i<3 do i=i+1 end",
+        "while true or i+2>0 do i=i+1; if i==2 then break end end",
+        "repeat i=i+1; if i==2 then break end until false and i+1>3",
+    ],
+)
+def test_dead_loop_test_does_not_create_a_live_latch(loop: str, stripped: bool) -> None:
+    from build_legacy import DEST, matches
+    from check_legacy import compile_source
+    from targets import TARGETS
+
+    version = "5.0.3"
+    target = TARGETS["x86_64"]
+    if not matches(version, target):
+        pytest.skip("optional historical compiler")
+    s = f"local i=0; {loop}; print(i)".encode()
+    c = load(compile_source(version, target, s, ["-s"] if stripped else [])[0])
+    r = reconstruct(c, annotate=True, strict=True)
+    assert any(d.code == "unreachable-condition" for d in r.diagnostics)
+    assert r.source_map
+    assert len([row for row in r.source_map["lines"] if row["kind"] == "annotation"]) == len(
+        c.main.code
+    )
+    folder = DEST / target.name / version
+    cmd = [str(folder / "lua"), "-"]
+    assert execute(cmd, s, seconds=3) == execute(cmd, r.source.encode(), seconds=3)
+    assert verify(c, r, compiler=folder / "luac").passed

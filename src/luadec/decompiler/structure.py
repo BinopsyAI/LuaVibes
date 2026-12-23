@@ -6,12 +6,53 @@ from bisect import bisect_left
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import replace
+from itertools import groupby
 
 from ..errors import ReconstructionError
 from ..opcodes import Instruction
 from .ast import Expr, Statement, invert, truth
 
 _TRANSFERS = {"branch", "jump", "assignjump"}
+
+
+def unreachable_guards50(
+    flat: list[Statement], dead: frozenset[int]
+) -> tuple[list[Statement], list[tuple[int, int]]]:
+    """Exclude unreachable short-circuit tails from loop discovery.
+
+    Lua 5.0 emits the second operand of a constant short circuit after an
+    unconditional jump. Its dead back edge must not become the loop latch.
+    Only discard a contiguous, entirely unreachable test with no closures
+    or scopes. Its native words remain visible in annotations and listings.
+    """
+    output: list[Statement] = []
+    omitted: list[tuple[int, int]] = []
+    for unreachable, group in groupby(flat, key=lambda s: s.pc in dead):
+        region = list(group)
+        first, last = region[0], region[-1]
+        if (
+            unreachable
+            and output
+            and output[-1].kind == "jump"
+            and last.kind in ("branch", "jump")
+            and last.dest is not None
+            and last.dest < first.start
+            and all(pc in dead for pc in range(first.start, last.last + 1))
+            and all(
+                s.kind in ("branch", "jump", "assign", "call")
+                and not s.body
+                and not any(
+                    part.kind in ("function", "wrapped")
+                    for expr in (*s.lhs, *s.rhs)
+                    for part in expr.walk()
+                )
+                for s in region
+            )
+        ):
+            omitted.append((first.start, last.last))
+        else:
+            output.extend(region)
+    return output, omitted
 
 
 def forward_skips(items: list[Statement], flag: str) -> list[Statement]:
