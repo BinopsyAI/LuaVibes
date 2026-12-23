@@ -170,3 +170,17 @@ def test_dead_loop_test_does_not_create_a_live_latch(loop: str, stripped: bool) 
     cmd = [str(folder / "lua"), "-"]
     assert execute(cmd, s, seconds=3) == execute(cmd, r.source.encode(), seconds=3)
     assert verify(c, r, compiler=folder / "luac").passed
+
+
+@pytest.mark.parametrize("kind", NATIVE_JIT)
+def test_repeatable_jit_compiler_driver(kind: str) -> None:
+    from luadec.verify import _compile
+
+    compiler = OUT / kind / "luajit"
+    if not compiler.is_file():
+        pytest.skip("optional LuaJIT compiler")
+    fields = ",".join(f"key{i}={i}" for i in range(64))
+    text = f"local t={{{fields}}}; return t".encode()
+    chunks = [_compile(compiler, text, True, 10) for _ in range(4)]
+    assert len({c.sha256 for c in chunks}) == 1
+    assert all(c.main.lines and c.main.locals for c in chunks)

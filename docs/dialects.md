@@ -66,3 +66,7 @@ python tools/make_dialect_corpus.py
 The 32-bit builds use a static i686 build helper. The Linux x86-64 build host must be able to run it. `--offline` on the build command reuses verified archives. `make_dialect_corpus.py` rebuilds the small synthetic fixtures used by pytest. It needs the optional cross builds as well as the standard x86-64 Lua 5.4 build.
 
 The LNUM variants use the published Lua 5.1.5 source plus [OpenWrt's 24.10.0 Lua patches](https://github.com/openwrt/openwrt/tree/v24.10.0/package/utils/lua/patches). The compact 5.4 test uses a deliberately shortened header on a stock compiler output. No claim is made about the identity of its original vendor compiler. The [LuaJIT 2.0](https://github.com/LuaJIT/LuaJIT/tree/d7b8df8edd962bd5acb800c86be5ad88d407bd37/src) and [LuaJIT 2.1](https://github.com/LuaJIT/LuaJIT/tree/b82d612fe6d4d9901e63cb9fb9d7ddd201b03180/src) builds use pinned commits. `toolchains/dialects.json` records every download and SHA-256 digest. `check_dialects.py` compares native opcode names, fields and compiler listings before comparing behavior on trusted and generated cases.
+
+## Repeated compiler comparisons
+
+The pinned LuaJIT 2.1 reference compiler uses the [deterministic `string.dump` mode](https://luajit.org/extensions.html) when verifying recovered text. It retains debug records and gives stable hash-table template order for repeat compilations. The 2.0 driver uses its original boolean argument. `--compare` still reports the serialized order in the two files supplied by the caller.

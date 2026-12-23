@@ -41,7 +41,10 @@ _JIT_DRIVER = (
     'local s=io.read("*a"); assert(s:byte(1)~=27);'
     'local f,e=loadstring(s,"=recovered");'
     "if not f then io.stderr:write(e); os.exit(1) end;"
-    "io.write(string.dump(f,false))"
+    # LuaJIT 2.1 randomizes hash iteration by default. Deterministic
+    # emission retains debug records and stabilizes template pair order.
+    # 2.0 treats a nonempty string as a request to strip debug data.
+    'io.write(string.dump(f,jit and jit.version_num>=20100 and "d" or false))'
 )
 
 
