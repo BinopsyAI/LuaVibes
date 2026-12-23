@@ -22,6 +22,7 @@ class Row:
     implicit: int | None = None
     upvalue: int | None = None
     captures: int | None = None
+    args: tuple[int | float, ...] = ()
 
     @property
     def flow(self) -> str:
@@ -46,7 +47,7 @@ class StackPrototype(Prototype):
         self, r: Reader, start: int, name: str, opcode: int | None, *args: int | float
     ) -> Row:
         raw = bytes(r.data[start : r.pos])
-        row = Row(start, raw, name, opcode, " ".join(map(str, args)))
+        row = Row(start, raw, name, opcode, " ".join(map(str, args)), args=args)
         self.rows.append(row)
         self.code.append(int.from_bytes(raw, r.order))
         return row

@@ -108,3 +108,20 @@ def test_stack_number_and_line_formats() -> None:
         64,
         49,
     ]
+
+
+@pytest.mark.parametrize("filename", [k for k, v in SAMPLES.items() if v["version"] < "5.0"])
+def test_each_stack_edge(filename: str) -> None:
+    c = load(ROOT / filename)
+    for f in listing(c)["functions"]:
+        assert f["stack_analysis_error"] is None
+        rows = f["instructions"]
+        assert rows[0]["stack_before"] == dict(top=f["params"] + int(bool(f["flags"])), open=False)
+        for i, r in enumerate(rows):
+            if r["stack_before"] is None:
+                continue
+            assert r["stack_before"]["top"] >= 0
+            if r["stack_after"] is not None:
+                assert rows[i + 1]["stack_before"] == r["stack_after"]
+            if r["target"] is not None:
+                assert rows[r["target"] - 1]["stack_before"] == r["stack_taken"]
