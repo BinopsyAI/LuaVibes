@@ -6,6 +6,7 @@ from collections import Counter
 from dataclasses import replace
 
 from .ast import Expr, Statement, invert
+from .fold import Folder
 
 
 def _assignment(s: Statement) -> bool:
@@ -26,7 +27,9 @@ def _as_test(expr: Expr) -> tuple[Expr, bool]:
     return expr, True
 
 
-def _guard(stmt: Statement, dst: Expr, label: int | None) -> tuple[Expr, bool] | None:
+def _guard(
+    stmt: Statement, dst: Expr, label: int | None, folder: Folder
+) -> tuple[Expr, bool] | None:
     """Recognize a conditional arm whose successful value skips the default."""
     if stmt.kind != "if" or stmt.other:
         return None
@@ -42,13 +45,34 @@ def _guard(stmt: Statement, dst: Expr, label: int | None) -> tuple[Expr, bool] |
         and _assignment(body[0])
         and body[1].kind == "if"
         and not body[1].other
-        and len(body[1].body) == 1
+        and len(body[1].body) in (1, 2)
     ):
         assign, gate = body
-        jump = gate.body[0]
+        jump = gate.body[-1]
         test, positive = _as_test(gate.rhs[0])
-        if not _same(test, dst):
-            return None
+        if len(gate.body) == 1:
+            if not _same(test, dst):
+                return None
+        else:
+            # TESTSET may copy a literal through a separate scratch slot.
+            # Its only reads must be the test and its paired edge copy.
+            copy = gate.body[0]
+            tmp = assign.lhs[0]
+            ssa = folder.ssa
+            definition = ssa.writes[assign.pc].get(tmp.reg)
+            if (
+                not _assignment(copy)
+                or not _same(test, tmp)
+                or not _same(copy.rhs[0], tmp)
+                or assign.rhs[0].kind != "literal"
+                or tmp.text in folder.local_names
+                or folder.observed(tmp, gate.pc)
+                or not ssa.cfg.code[gate.pc].test_copy
+                or definition is None
+                or ssa.uses.get(definition) != [gate.pc, gate.pc + 1]
+            ):
+                return None
+            assign = replace(copy, rhs=assign.rhs)
     else:
         return None
     if jump.kind != "goto" or jump.dest != label or not _same(assign.lhs[0], dst):
@@ -59,8 +83,10 @@ def _guard(stmt: Statement, dst: Expr, label: int | None) -> tuple[Expr, bool] |
     return Expr("bin", "or", (invert(stmt.rhs[0]), value)), False
 
 
-def _diamonds(items: list[Statement], counts: Counter[int], volatile: set[str]) -> None:
-    """An arm can be folded only when it accounts for every use of the join label."""
+def _diamonds(
+    items: list[Statement], counts: Counter[int], folder: Folder, follow: Statement | None
+) -> None:
+    """Internal labels require all uses. A shared outer join can survive one arm."""
     at = 1
     while at < len(items):
         label = items[at]
@@ -70,17 +96,21 @@ def _diamonds(items: list[Statement], counts: Counter[int], volatile: set[str]) 
             continue
         dst = fallback.lhs[0]
         value = fallback.rhs[0].single()
-        if dst.text in volatile or _reads(value, dst):
+        if folder.observed(dst, fallback.pc) or _reads(value, dst):
             at += 1
             continue
         start = at - 1
-        while start and (arm := _guard(items[start - 1], dst, label.dest)):
+        while start and (arm := _guard(items[start - 1], dst, label.dest, folder)):
             guard, positive = arm
-            if _reads(guard, dst):
-                break
             value = Expr("bin", "or" if positive else "and", (guard, value))
             start -= 1
-        if at - 1 - start == counts[label.dest] and start != at - 1:
+            # The earliest guard can read the previous value. An earlier
+            # assignment must then stay outside the combined expression.
+            if _reads(guard, dst):
+                break
+        removed = at - 1 - start
+        if removed and (label is follow or removed == counts[label.dest]):
+            counts[label.dest] -= removed
             items[start : at + 1] = [replace(fallback, rhs=(value,), start=items[start].start)]
             at = start + 1
         else:
@@ -193,7 +223,7 @@ def _disabled(items: list[Statement], counts: Counter[int], dead: frozenset[int]
 
 def simplify(
     items: list[Statement],
-    volatile: set[str],
+    folder: Folder,
     named: set[str],
     *,
     retained: set[tuple[int, int]],
@@ -204,16 +234,35 @@ def simplify(
         s.dest for item in items for s in item.walk() if s.kind == "goto" and s.dest is not None
     )
 
-    def visit(body: list[Statement]) -> None:
-        for stmt in body:
+    consumed: set[int] = set()
+
+    def visit(body: list[Statement], follow: Statement | None = None) -> None:
+        # The join after an if is also the natural successor of both its
+        # arms. It is not the successor of a loop body or a closing scope.
+        for i, stmt in enumerate(body):
+            after = body[i + 1] if i + 1 < len(body) else follow
+            join = after if stmt.kind == "if" and after and after.kind == "label" else None
             if stmt.body:
-                visit(stmt.body)
+                visit(stmt.body, join)
             if stmt.other:
-                visit(stmt.other)
+                visit(stmt.other, join)
+        if follow and follow.dest is not None and counts[follow.dest]:
+            body.append(follow)
+        else:
+            follow = None
         if jit_dead:
             _disabled(body, counts, jit_dead)
-        _diamonds(body, counts, volatile)
-        _group(body, volatile, named, historical, retained)
+            if follow and follow.dest is not None and body[-1] is not follow:
+                counts[follow.dest] = 0
+        _diamonds(body, counts, folder, follow)
+        if follow and follow.dest is not None:
+            if body and body[-1] is follow:
+                body.pop()
+            elif not counts[follow.dest]:
+                consumed.add(follow.dest)
+        if consumed:
+            body[:] = [s for s in body if s.kind != "label" or s.dest not in consumed]
+        _group(body, folder.captured, named, historical, retained)
 
     visit(items)
     return {

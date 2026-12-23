@@ -72,19 +72,34 @@ class Names:
         # The original debug scopes may have thousands of *successive* names.
         # Only a subset can coexist after hoisting to a function with labels.
         # Keep parameter names and reserve space for temporary slots and loops.
-        limit = max(p.params, 145 - min(155, p.stack))
+        spare = max(0, 145 - p.stack)
+        end = len(p.code)
+        # Lua 5.1 often ends every local before the implicit empty return.
+        if end and ssa.cfg.code[-1].name == "RETURN" and ssa.cfg.code[-1].b == 1:
+            end -= 1
         for reg, var in local_slots(p):
-            if len(self.scopes) >= limit:
-                break
             original = identifier(var.name)
             if not original or len(original) > 100 or var.start == var.end:
                 continue
+            entry = ssa.entries.get((var.start, reg))
+            # A suffix covering the slot's first definition through the
+            # end of the function replaces a scratch name. Charging for
+            # both loses later names in large tables of local functions.
+            covered = (
+                p.stack <= 145
+                and var.end >= end
+                and entry == (reg, 1)
+                and not ssa.uses.get((reg, 0))
+            )
+            if not covered and not (reg < p.params and var.start == 0):
+                if not spare:
+                    continue
+                spare -= 1
             name = self.allocate(original)
             self.starts[var.start, reg] = name
             self.scopes[name] = var.start, var.end
             # The reaching value is usually defined *before* a variable's first
             # visible PC. Its initializer can also end at a phi or a multi-result call.
-            entry = ssa.entries.get((var.start, reg))
             if entry is not None:
                 by_root.setdefault(root(entry), name)
             for pc in range(var.start, var.end):

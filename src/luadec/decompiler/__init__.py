@@ -668,7 +668,7 @@ def _reconstruct(
         items = struct.run()
         struct.labels = simplify(
             items,
-            lift.volatile,
+            lift.folder,
             set(names.scopes),
             retained=set(lift.guidance.retain),
             historical=bool(p.stack_version),

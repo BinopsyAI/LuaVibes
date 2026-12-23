@@ -203,7 +203,10 @@ class Structurer:
                 redundant.add(last)
                 continue
             for at in edges[:-1]:
-                if at != head and self.flat[at].kind == "jump":
+                early = self.flat[at]
+                if at != head and (
+                    early.kind == "jump" or (early.kind == "branch" and not early.body)
+                ):
                     redirects[at] = last
         if not redirects and not redundant:
             return
@@ -416,6 +419,34 @@ class Structurer:
         )
         return loop, post
 
+    def _mixed_tests(
+        self, first: int, cond: Expr, dest: int, hi: int
+    ) -> tuple[int, Expr, int] | None:
+        """Fold a run of tests that jump to two outcomes, e.g. a or (b and c)."""
+        other = self.edges[first + 1]
+        stop, taken = sorted((dest, other))
+        # The final test must either fall into the near arm or skip to
+        # the far one. Bound nesting for the target language parser.
+        if not first + 1 < stop < hi or stop - first > 64 or self.edges.get(stop - 1) != taken:
+            return None
+        for pos in range(first + 1, stop):
+            test = self.flat[pos]
+            if (
+                test.kind != "branch"
+                or test.body
+                or self.incoming.get(pos)
+                or self.edges[pos] not in (stop, taken)
+            ):
+                return None
+        value = self.flat[stop - 1].rhs[0]
+        for pos in range(stop - 2, first - 1, -1):
+            left, edge = (cond, dest) if pos == first else (self.flat[pos].rhs[0], self.edges[pos])
+            if edge == taken:
+                value = Expr("bin", "or", (left, value))
+            else:
+                value = Expr("bin", "and", (invert(left), value))
+        return stop - 1, value, taken
+
     def _body(
         self, lo: int, hi: int, follow: set[int], exit_loop: int | None = None
     ) -> list[Statement]:
@@ -537,7 +568,11 @@ class Structurer:
                         cond = Expr("bin", "and", (invert(cond), other))
                         dest = next_dest
                     else:
-                        break
+                        group = self._mixed_tests(i, cond, dest, hi)
+                        if group is None:
+                            break
+                        i, cond, dest = group
+                        continue
                     i += 1
                 # Save the final test before advancing i through the arms.
                 condition_end = self.flat[i].last
@@ -560,6 +595,7 @@ class Structurer:
                         and last.kind in ("jump", "assignjump")
                         and (
                             not self.incoming.get(end - 1)
+                            or (last.kind == "jump" and not last.body)
                             or (
                                 end == i + 2
                                 and all(at <= src <= i for src in self.incoming[end - 1])
@@ -570,6 +606,8 @@ class Structurer:
                         yes = self._body(i + 1, end - 1, {end - 1, out}, exit_loop)
                         if last.kind == "assignjump":
                             yes.append(replace(last, kind="assign", dest=None))
+                        elif end - 1 in self.labels:
+                            yes.append(Statement("nop", last.pc, start=last.start))
                         yes.extend(last.body)
                         no = [*s.body, *self._body(end, join, {out}, exit_loop)]
                         end = join

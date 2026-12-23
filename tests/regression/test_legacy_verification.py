@@ -331,14 +331,23 @@ def test_forward_label_does_not_change_float_arithmetic(
     base = OUT / kind
     if not (base / "luac").exists():
         pytest.skip("optional compiler")
-    n = 7 if debug else 6
-    source = f"local q=a and (b or c) or {condition}\nlocal n={n}.0\nprint(n^22+1==n^22)".encode()
-    c = load(execute(compiler(base / "luac", not debug), source)[0])
     engine = [str(base / "lua"), "-"]
-    expected = execute(engine, source)
-    assert expected == (b"true\n", b"")
-    for enabled in (False, True):
-        result = reconstruct(c, use_patterns=enabled)
-        if enabled:
-            assert f"skip_to = {n}.0" in result.source and f"skip_to == {n}.0" in result.source
-        assert execute(engine, result.source.encode()) == expected
+    # A dead result no longer always needs a jump flag. Keep the original
+    # examples and add a live result whose join occupies slot 8. At power
+    # 18, adding one is visible to a 64-bit integer but rounds away in a double.
+    for n, power, tail in ((7 if debug else 6, 22, ""), (8, 18, "\nreturn q")):
+        source = (
+            f"local q=a and (b or c) or {condition}\nlocal n={n}.0\n"
+            f"print(n^{power}+1==n^{power}){tail}"
+        ).encode()
+        c = load(execute(compiler(base / "luac", not debug), source)[0])
+        expected = execute(engine, source)
+        assert expected == (b"true\n", b"")
+        for enabled in (False, True):
+            result = reconstruct(c, use_patterns=enabled)
+            if enabled and tail:
+                assert "skip_to = 8.0" in result.source and "skip_to == 8.0" in result.source
+                if kind == "lnum64":
+                    changed = result.source.replace("skip_to = 8.0", "skip_to = 8")
+                    assert execute(engine, changed.encode()) == (b"false\n", b"")
+            assert execute(engine, result.source.encode()) == expected

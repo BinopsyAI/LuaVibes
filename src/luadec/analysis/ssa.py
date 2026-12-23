@@ -60,7 +60,7 @@ def _liveness(g: Graph) -> None:
                     queued.add(p)
 
 
-def _place(g: Graph) -> dict[int, dict[int, Phi]]:
+def _place(g: Graph, bindings: dict[int, set[int]]) -> dict[int, dict[int, Phi]]:
     fronts: dict[int, set[int]] = defaultdict(set)
     defs: dict[int, set[int]] = defaultdict(set)
     budget = 2_000_000
@@ -87,7 +87,12 @@ def _place(g: Graph) -> dict[int, dict[int, Phi]]:
         work = list(starts)
         while work:
             for v in fronts[work.pop()]:
-                if reg in g.blocks[v].live_in and reg not in phis[v]:
+                # A debug binding observes its initializer even if no
+                # executable instruction ever reads the local afterwards.
+                # Do not invent a VM read or change runtime live-in sets.
+                if (reg in g.blocks[v].live_in or reg in bindings.get(v, ())) and reg not in phis[
+                    v
+                ]:
                     phis[v][reg] = Phi(reg, (reg, -1))
                     if v not in starts:
                         work.append(v)
@@ -182,7 +187,13 @@ def analyze(
     """Supply the header for numeric-layout-specific constant propagation."""
     g = graph(p, version, table)
     _liveness(g)
-    phis = _place(g)
+    starts: dict[int, list[int]] = defaultdict(list)
+    bindings: dict[int, set[int]] = defaultdict(set)
+    for reg, local in local_slots(p):
+        starts[local.start].append(reg)
+        if local.start < local.end and not local.name.startswith(b"("):
+            bindings[local.start].add(reg)
+    phis = _place(g, bindings)
     children: dict[int, list[int]] = defaultdict(list)
     for v, parent in g.idom.items():
         if v != parent:
@@ -195,9 +206,6 @@ def analyze(
     active = [[(reg, 0)] for reg in range(p.stack)]
     captured: set[int] = set()
     entries: dict[tuple[int, int], Value] = {}
-    starts: dict[int, list[int]] = defaultdict(list)
-    for reg, local in local_slots(p):
-        starts[local.start].append(reg)
 
     def define(reg: int, pc: int) -> Value:
         serial[reg] += 1

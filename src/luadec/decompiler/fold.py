@@ -55,6 +55,7 @@ class Folder:
         jit: Prototype | None = None,
         delayed_method: bool = False,
         first_capture: dict[int, int] | None = None,
+        visible: list[int] | None = None,
     ):
         # Luau emits NAMECALL after argument setup. PUC-Lua and LuaJIT
         # look up the method before the arguments, potentially invoking Lua.
@@ -74,6 +75,7 @@ class Folder:
         self.ssa = ssa
         self.captured = captured
         self.first_capture = first_capture or {}
+        self.visible = visible or []
         self.local_names = local_names
         self.targets = targets
         self.output: list[Statement] = []
@@ -82,7 +84,7 @@ class Folder:
         self.delayed_tables: dict[int, tuple[int, ...]] = {}
         self.list_sizes: dict[int, int] = {}
 
-    def _observed(self, ref: Expr, pc: int) -> bool:
+    def observed(self, ref: Expr, pc: int) -> bool:
         """Could a closure already see writes to this named slot?"""
         return ref.text in self.captured and pc >= self.first_capture.get(ref.reg, 0)
 
@@ -90,13 +92,19 @@ class Folder:
         value = self.ssa.writes[prev.pc].get(reg)
         # A capture is a binding, not a replaceable expression in the child.
         # Its displayed name can differ from the slot name after spilling.
-        if (
-            target.kind != "reg"
-            or value is None
-            or self._observed(target, target.pc)
-            or target.pc < 0
-        ):
+        if target.kind != "reg" or value is None or target.pc < 0:
             return False
+        if self.observed(target, target.pc):
+            # A closed upvalue keeps the previous cell. Reusing the
+            # register for a single-use temporary is safe within one
+            # straight-line block if the write and read are both private.
+            if (
+                not self.visible
+                or self.ssa.cfg.owner[prev.pc] != self.ssa.cfg.owner[target.pc]
+                or (self.visible[prev.pc] | self.visible[target.pc]) & (1 << reg)
+                or target.pc <= prev.pc
+            ):
+                return False
         if self.ssa.reads[target.pc].get(reg) != value:
             return False
         # A predecessor's final instruction and a phi input on the outgoing
@@ -437,8 +445,6 @@ class Folder:
                 method, receiver = call.args[:2]
                 if (method.reg, receiver.reg) != (first.reg, second.reg):
                     continue
-                if self._observed(first, method.pc) or self._observed(second, receiver.pc):
-                    return False
                 if not self._single_use(prev, method.reg, method) or not self._single_use(
                     saved or prev, receiver.reg, receiver
                 ):
@@ -503,7 +509,7 @@ class Folder:
         if s.kind not in ("store", "setlist", "setmap"):
             return False
         reg = prev.lhs[0].reg
-        if self._observed(prev.lhs[0], s.pc):
+        if self.observed(prev.lhs[0], s.pc):
             return False
         base = s.lhs[0]
         table = prev.rhs[0]
@@ -599,7 +605,7 @@ class Folder:
         """
         base = flush.lhs[0]
         reg = base.reg
-        if self.jit or self.stack_version or reg < 0 or self._observed(base, flush.pc):
+        if self.jit or self.stack_version or reg < 0 or self.observed(base, flush.pc):
             return False
         owner = self.ssa.reads[flush.pc].get(reg)
         if owner is None:
@@ -699,7 +705,7 @@ class Folder:
             base = stmt.lhs[0]
             reg = base.reg
             init = fresh.pop(reg, None)
-            if init is None or init.lhs[0].text != base.text or self._observed(base, stmt.pc):
+            if init is None or init.lhs[0].text != base.text or self.observed(base, stmt.pc):
                 continue
             value = self.ssa.reads[stmt.pc].get(reg)
             if (
@@ -782,7 +788,7 @@ class Folder:
             or target.pc < 0
             or any(arg.pc != target.pc or arg.kind != "reg" for arg in args[:position])
             or target.text != dest.text
-            or self._observed(target, target.pc)
+            or self.observed(target, target.pc)
             or target.text in self.local_names
             or (guard.pc, target.pc) in self.guidance.retain
         ):

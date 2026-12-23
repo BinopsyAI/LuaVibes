@@ -269,3 +269,126 @@ def test_legacy_arg_copy_only_for_observed_slots() -> None:
     assert " = arg\n" not in code and compare_chunks(unused, c.compile(code)).passed
     used = c.compile("return function(x,...) return arg.n,x end")
     assert " = arg\n" in reconstruct(used).source
+
+
+def test_iterator_bindings_and_reused_control_slots(compiler: Compiler) -> None:
+    straightforward = (
+        "local fs={} for k,v in pairs(items) do fs[k]=function()return v end end return fs"
+    )
+    original = compiler.compile(straightforward)
+    recovered = reconstruct(original)
+    assert not recovered.generated_functions
+    assert compare_chunks(original, compiler.compile(recovered.source)).status == "exact"
+    # A later iterator reads at its latch but the generated for header
+    # displays the expressions evaluated at the preceding forward jump.
+    source = """
+local old
+do
+  local a,b=10,11
+  old=function() a=a+1 return a,b end
+end
+local values={}
+for k,v in ipairs({21,22,23}) do
+  values[k]=function() return v,k end
+end
+print(old())
+for k,f in ipairs(values) do print(k,f()) end
+print(old())
+"""
+    vm = runtime(compiler)
+    expected = execute(vm, source.encode(), seconds=2)
+    assert expected[0] == b"11\t11\n1\t21\t1\n2\t22\t2\n3\t23\t3\n12\t11\n"
+    output = reconstruct(compiler.compile(source))
+    assert execute(vm, output.source.encode(), seconds=2) == expected
+
+
+def test_closed_slot_with_a_second_independent_capture(compiler: Compiler) -> None:
+    source = """
+local old
+do
+  local first=Initialize()
+  old=function() first=first+1 return first end
+end
+local second=Next()
+return old,function() second=second-1 return second end
+"""
+    original = compiler.compile(source)
+    recovered = reconstruct(original)
+    if compiler.version == "5.1" or compiler.family == "luajit" or compiler.version >= "5.4":
+        assert not recovered.generated_functions
+    assert compare_chunks(
+        original,
+        compiler.compile(recovered.source),
+        generated_functions=recovered.generated_functions,
+        rebuilt_paths=recovered.rebuilt_paths,
+    ).passed
+    program = (
+        """
+function Initialize() return 10 end
+function Next() return 20 end
+local function make()
+"""
+        + source
+        + """
+end
+local inc,dec=make()
+print(inc(),dec(),dec(),inc())
+"""
+    )
+    vm = runtime(compiler)
+    expected = execute(vm, program.encode())
+    assert expected == (b"11\t19\t18\t12\n", b"")
+    result = reconstruct(compiler.compile(program))
+    assert execute(vm, result.source.encode()) == expected
+
+
+def test_compound_conditions_preserve_effect_order(compiler: Compiler) -> None:
+    source = """
+local function check(c) print("call",c) return c end
+local function choose(a,b)
+  return a==1 or a==2 or a==3 and b==check(9)
+end
+for i=1,4 do print(i,choose(i,9),choose(i,nil)) end
+"""
+    vm = runtime(compiler)
+    original = compiler.compile(source)
+    result = reconstruct(original)
+    assert execute(vm, result.source.encode()) == execute(vm, source.encode())
+    simple = compiler.compile("return function(a,b) return a==1 or a==2 or a==3 and b==check() end")
+    candidate = reconstruct(simple)
+    assert "skip_to" not in candidate.source and "goto " not in candidate.source
+    assert compare_chunks(simple, compiler.compile(candidate.source)).status == "exact"
+
+
+def test_disjoint_literal_results_before_capture(compiler: Compiler) -> None:
+    source = """
+local function make(first,second)
+  local flag
+  if first then flag=second and 'a' or 'b'
+  else flag=second and 'c' or 'd' end
+  return function() return flag end
+end
+print(make(true,true)(),make(true,false)(),make(false,true)(),make(false,false)())
+"""
+    vm = runtime(compiler)
+    result = reconstruct(compiler.compile(source))
+    assert execute(vm, result.source.encode()) == (b"a\tb\tc\td\n", b"")
+    if compiler.family != "luajit":
+        assert "skip_to" not in result.source and "goto " not in result.source
+
+
+def test_debug_identity_of_unused_conditional_initializer(compiler: Compiler) -> None:
+    c = Compiler(compiler.family, compiler.release, "debug")
+    source = 'return function(x) local choice=x and "yes" or "no" return 1 end'
+    result = reconstruct(c.compile(source))
+    assert "local choice" in result.source
+    assert "choice = x" not in result.source
+
+
+def test_debug_suffixes_do_not_consume_two_local_slots(compiler: Compiler) -> None:
+    c = Compiler(compiler.family, compiler.release, "debug")
+    lines = [f"local function f{k}() return {k} end" for k in range(96)]
+    original = c.compile("\n".join([*lines, "return f95"]))
+    result = reconstruct(original)
+    assert "local function f95(" in result.source
+    assert compare_chunks(original, c.compile(result.source)).passed

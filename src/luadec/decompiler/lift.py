@@ -14,17 +14,12 @@ from ..literals import global_identifier, identifier, literal
 from ..opcodes import Instruction
 from ..opcodes.tables import BINARY, COMPARE, MM, RETURNS, STACK_COMPARE, TESTS, UNARY
 from ..patterns.policy import Guidance, matches
+from . import bindings
 from .ast import Expr, Statement, invert
 from .fold import Folder
 from .names import Names
 
 ChildEmitter = Callable[[Prototype, list[str], set[str]], str]
-
-
-def _offset(i: Instruction) -> int:
-    if i.version in ("5.2", "5.3") and i.name == "JMP":
-        return i.a - 1
-    return i.a if i.name == "CLOSE" else -1
 
 
 class Lifter:
@@ -179,14 +174,49 @@ class Lifter:
             and i.target <= i.pc
             and not (self.v <= "5.1" and i.pc and self.code[i.pc - 1].name == "TFORLOOP")
         ]
-        for reg in sorted(self.captured):
+        self.reset_slots: dict[int, int] | None = None
+        visible: list[int] = []
+        if self.captured and not p.stack_version and variant != "luau-ir":
+            self.reset_slots, visible = bindings.open_bindings(ssa)
+        closed_mask = 0
+        if self.reset_slots is not None:
+            for mask in self.reset_slots.values():
+                closed_mask |= mask
+        iteration_vars = (
+            bindings.iterator_captures(ssa, self.reset_slots, visible)
+            if closed_mask and self.reset_slots is not None and version >= "5.1" and not p.locals
+            else set()
+        )
+        separate = (
+            bindings.separate_captures(ssa, names, self.reset_slots, visible, capture_names)
+            if closed_mask and self.reset_slots is not None and not p.locals and not self.compact
+            else set()
+        )
+        for reg in sorted(self.captured - iteration_vars - separate):
             explicit = all(
                 n in names.scopes and not any(a <= names.scopes[n][0] <= b for a, b in jumps_back)
                 for n in capture_names[reg]
             )
-            if not explicit and any(0 <= _offset(i) <= reg for i in self.code):
+            closes = (
+                bool(closed_mask & (1 << reg))
+                if self.reset_slots is not None
+                else any(0 <= bindings.close_level(i) <= reg for i in self.code)
+            )
+            if not explicit and closes:
                 self.cells[reg] = self.auxiliary(names.regs[reg] + "_cell")
-        self.volatile = {n for reg, bindings in capture_names.items() for n in bindings}
+        # Additional locals must fit in the source compiler's register
+        # frame. Wide functions continue to use the original shared slots.
+        self.detached = (
+            bindings.reused_values(ssa, visible, self.cells)
+            if p.stack + len(self.cells) <= 130
+            else set()
+        )
+        self.volatile = {
+            n
+            for reg, bindings in capture_names.items()
+            if not self.detached or reg not in self.cells
+            for n in bindings
+        }
         self.volatile.update(f"{c}[{self.index_text(1)}]" for c in self.cells.values())
         # Expressions with many results or arguments need a contiguous
         # temporary range at the top of the compiler's register frame.
@@ -206,7 +236,10 @@ class Lifter:
         if variant == "luau-ir":
             cap = 200
         if any(len(child.upvalues) >= cap - 1 for child in p.children):
-            closed = min((_offset(i) for i in self.code if _offset(i) >= 0), default=p.stack)
+            closed = min(
+                (bindings.close_level(i) for i in self.code if bindings.close_level(i) >= 0),
+                default=p.stack,
+            )
             for ins in self.code:
                 if ins.name != "CLOSURE" or len(p.children[ins.bx].upvalues) < cap - 1:
                     continue
@@ -290,6 +323,7 @@ class Lifter:
             jit=p if variant == "normalized" else None,
             delayed_method=variant == "luau-ir",
             first_capture=first_capture,
+            visible=visible,
             guidance=self.guidance,
         )
 
@@ -335,7 +369,9 @@ class Lifter:
         if self.v == "5.0" and (loop or self.names.loop_binding(pc, r)):
             return Expr("reg", name, reg=r, pc=self.pc)
         if r in self.cells:
-            name = f"{self.cells[r]}[{self.index_text(1)}]"
+            use = (self.ssa.writes if write else self.ssa.reads)[pc].get(r)
+            if loop or use is None or use not in self.detached:
+                name = f"{self.cells[r]}[{self.index_text(1)}]"
         elif r in self.spilled:
             name = f"{self.names.spill}[{self.index_text(r)}]"
         return Expr("reg", name, reg=r, pc=self.pc)
@@ -387,7 +423,7 @@ class Lifter:
         return Expr("name", self.ups[n])
 
     def close(self, i: Instruction) -> list[Statement]:
-        level = _offset(i)
+        level = bindings.close_level(i)
         if level < 0:
             return []
         return [
@@ -396,6 +432,7 @@ class Lifter:
             )
             for reg, name in self.cells.items()
             if reg >= level
+            and (self.reset_slots is None or self.reset_slots.get(i.pc, 0) & (1 << reg))
         ]
 
     def _shared_factory(self, i: Instruction, factory: Expr) -> None:
