@@ -265,3 +265,29 @@ def test_method_lookup_precedes_short_circuit_argument(kind: str) -> None:
         assert check_jit(kind, program.encode()) == 2
     else:
         compare(kind, program)
+
+
+@pytest.mark.parametrize("version", RELEASES)
+@pytest.mark.parametrize("mode", ["debug", "strip"])
+def test_puc_extended_method_key_and_conditional_argument(version: str, mode: str) -> None:
+    compiler = Compiler("target", RELEASES[version][0], mode)
+    prelude = "return function(x,p,q,log)\n" + "".join(f'log("item{i}")\n' for i in range(260))
+    for expression in ("x:step(p or q)", "Build():global(q)", "x:step(q)"):
+        original = compiler.compile(prelude + "return " + expression + "\nend")
+        instructions = listing(original)["functions"][1]["instructions"]
+        ops = [row["name"] for row in instructions]
+        load = max(i for i, name in enumerate(ops) if name == "LOADK")
+        if version == "5.5":
+            assert ops[load + 1 : load + 3] == ["MOVE", "GETTABLE"]
+        else:
+            assert ops[load + 1] == "SELF"
+        result = reconstruct(original)
+        assert (":step(" if "step" in expression else ":global(") in result.source
+        assert result.source_map
+        assert any(
+            line["kind"] == "return"
+            and line["function"] == "main.0"
+            and line["start_pc"] <= load + 1 <= line["end_pc"]
+            for line in result.source_map["lines"]
+        )
+        assert compare_chunks(original, compiler.compile(result.source)).status == "exact"

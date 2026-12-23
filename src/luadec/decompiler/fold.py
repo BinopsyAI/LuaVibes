@@ -343,52 +343,75 @@ class Folder:
                     return True
         return False
 
-    def _jit_method(self, saved: Statement, lookup: Statement, s: Statement) -> bool:
-        """Match LuaJIT's saved receiver and lookup without rewriting native PCs."""
+    def _saved_method(self, items: list[Statement], stop: int, s: Statement) -> int:
+        """Match receiver copies and report how many statements the call absorbed."""
+        if stop < 2:
+            return 0
+        saved, lookup = items[stop - 2], items[stop - 1]
+        cfg = self.ssa.cfg
         if (
-            self.jit is None
-            or saved.kind != "assign"
+            saved.kind != "assign"
             or lookup.kind != "assign"
             or saved.pc + 1 != lookup.start
             or lookup.start in self.targets
-            or self.ssa.cfg.owner[saved.pc] != self.ssa.cfg.owner[lookup.pc]
-            or self.ssa.cfg.code[saved.pc].name != "MOVE"
-            or self.ssa.cfg.code[lookup.pc].name != "GETTABLE"
+            or cfg.owner[saved.pc] != cfg.owner[lookup.pc]
+            or cfg.code[saved.pc].name != "MOVE"
+            or cfg.code[lookup.pc].name != "GETTABLE"
         ):
-            return False
+            return 0
         field = lookup.rhs[0]
-        if field.kind == "index" and not field.text and field.args[1].kind == "literal":
-            # Use LuaJIT's identifier grammar for both direct TGETS keys
-            # and the KSTR + TGETV form beyond the byte-sized pool index.
-            op = self.ssa.cfg.code[lookup.pc]
-            load = self.ssa.cfg.code[lookup.start]
-            if op.c >= op.rk_base:
-                index = op.c - op.rk_base
-            elif lookup.pc == lookup.start + 1 and load.name == "LOADK" and load.a == op.c:
-                index = load.bx
-            else:
-                return False
-            label = global_identifier(self.jit.constants[index], "normalized")
-            if not label:
-                return False
-            lookup = replace(lookup, rhs=(Expr("field", label, (field.args[0],)),))
-        elif field.kind != "field":
-            return False
+        op = cfg.code[lookup.pc]
+        count = 2
+        if self.jit:
+            if field.kind == "index" and not field.text and field.args[1].kind == "literal":
+                # The index can come from TGETS or from KSTR + TGETV.
+                load = cfg.code[lookup.start]
+                if op.c >= op.rk_base:
+                    index = op.c - op.rk_base
+                elif lookup.pc == lookup.start + 1 and load.name == "LOADK" and load.a == op.c:
+                    index = load.bx
+                else:
+                    return 0
+                label = global_identifier(self.jit.constants[index], "normalized")
+                if not label:
+                    return 0
+                lookup = replace(lookup, rhs=(Expr("field", label, (field.args[0],)),))
+            elif field.kind != "field":
+                return 0
+        elif op.version == "5.5" and stop >= 3 and field.kind == "index":
+            # Lua 5.5 SELF accepts only a short constant. Its long form
+            # loads the key *before* saving the receiver.
+            key_load = items[stop - 3]
+            key = field.args[1]
+            if (
+                key_load.kind != "assign"
+                or cfg.code[key_load.pc].name not in ("LOADK", "LOADKX")
+                or key_load.last + 1 != saved.start
+                or saved.start in self.targets
+                or key.reg != key_load.lhs[0].reg
+                or key.text in self.local_names
+                or not self._single_use(key_load, key.reg, key)
+            ):
+                return 0
+            lookup = replace(lookup, rhs=(replace(field, args=(field.args[0], key_load.rhs[0])),))
+            count = 3
+        else:
+            return 0
         receiver, base = saved.rhs[0], lookup.rhs[0].args[0]
         if (
             receiver.kind != "reg"
             or (receiver.reg, receiver.text) != (base.reg, base.text)
-            or saved.lhs[0].reg != lookup.lhs[0].reg + 1 + self.jit.call_gap
+            or saved.lhs[0].reg != lookup.lhs[0].reg + 1 + (self.jit.call_gap if self.jit else 0)
             or any(x.text in self.local_names for x in (*saved.lhs, *lookup.lhs))
             or self.ssa.reads[saved.pc].get(receiver.reg) != self.ssa.reads[lookup.pc].get(base.reg)
         ):
-            return False
+            return 0
         if not self._method(lookup, s, saved):
-            return False
+            return 0
         # The expression now reads the receiver once at the lookup. Drop
         # only the earlier read so that chained method calls can fold too.
         self.consumed.add((saved.pc, receiver.reg))
-        return True
+        return count
 
     def _method(self, prev: Statement, s: Statement, saved: Statement | None = None) -> bool:
         first, second = prev.lhs[0], (saved.lhs[0] if saved else prev.lhs[1])
@@ -410,10 +433,26 @@ class Folder:
                 ):
                     return False
                 field = prev.rhs[0]
-                if field.kind != "field":
+                if field.kind == "index" and not field.text and field.args[1].kind == "literal":
+                    key = field.args[1].text
+                    if self.stack_version or not key.startswith('"'):
+                        return False
+                    # Escaped string bytes and reserved words remain indexed.
+                    name = identifier(key[1:-1].encode())
+                    if (
+                        key == '"goto"'
+                        and self.ssa.cfg.code[prev.pc].version == "5.1"
+                        and not self.delayed_method
+                    ):
+                        name = "goto"
+                    if not name:
+                        return False
+                elif field.kind == "field":
+                    name = field.text
+                else:
                     return False
                 converted = Expr(
-                    "method", field.text, (field.args[0], *call.args[2:]), expand=call.expand
+                    "method", name, (field.args[0], *call.args[2:]), expand=call.expand
                 )
                 s.rhs = tuple(e.substitute(call, converted) for e in s.rhs)
                 return True
@@ -648,6 +687,7 @@ class Folder:
             or guard.rhs[0].text not in ("and", "or")
             or target.kind != "reg"
             or target.pc < 0
+            or any(arg.pc != target.pc or arg.kind != "reg" for arg in stmt.rhs[0].args[:2])
             or (target.reg, target.text) != (guard.lhs[0].reg, guard.lhs[0].text)
             or target.text in self.captured
             or target.text in self.local_names
@@ -668,11 +708,9 @@ class Folder:
             or not all(guard.start < cfg.blocks[pred].stop <= stmt.start for pred in phi.incoming)
         ):
             return
-        if self.jit:
-            if not self._jit_method(output[-3], lookup, stmt):
-                return
-            start = output[-3].start
-            del output[-3:]
+        if count := self._saved_method(output, len(output) - 1, stmt):
+            start = output[-count - 1].start
+            del output[-count - 1 :]
         else:
             if (
                 lookup.kind != "assign"
@@ -710,12 +748,10 @@ class Folder:
         limit = max(100, width + len(stmt.rhs) + 1)
         while self.output and stmt.start not in self.targets and depth < limit:
             prev = self.output[-1]
-            if (
-                self.jit is not None
-                and len(self.output) >= 2
-                and self._jit_method(self.output[-2], prev, stmt)
+            if (self.jit or self.ssa.cfg.code[prev.pc].version == "5.5") and (
+                count := self._saved_method(self.output, len(self.output), stmt)
             ):
-                self.output.pop()
+                del self.output[1 - count :]
                 prev = self.output[-1]
             elif stmt.kind == "setlist" and prev.kind == "store" and self._mixed_list(stmt):
                 depth += 1
