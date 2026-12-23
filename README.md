@@ -1,5 +1,7 @@
 # LuaDec
 
+Lua decompiler and disassembler for the Binopsy pipeline.
+
 LuaDec disassembles PUC-Lua bytecode from **Lua 2.4 through 5.5**, **LuaJIT 2.0 and 2.1** and explicitly selected **Luau** dumps. It recovers source for the early stack and later register machines, supported LuaJIT operations and ordinary Luau 1–14 programs. The experimental Luau 100 class layout supports inspection and lossless listing round trips. See the [version guide](docs/versions.md) for supported layouts and limits.
 
 The Python package uses only the standard library. It can locate and extract directly embedded chunks from ELF, Windows PE and Mach-O files. Analysis is static. The CLI never executes an input program. Optional verification sends generated text to a separate compiler.
