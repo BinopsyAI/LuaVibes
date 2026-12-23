@@ -152,3 +152,42 @@ def test_dialect_identifiers_and_numbers(kind: str) -> None:
     else:
         for name in ("contextual_goto", "utf8_global", "byte_global", "reassigned_select"):
             assert check_jit(kind, JIT_CASES[name]) == 2
+
+
+@pytest.mark.parametrize("version", [*RELEASES, "lnum32", "lnum64"])
+@pytest.mark.parametrize("case", ["arithmetic", "all", "table", "skip"])
+def test_full_parameter_frame_reuses_storage(version: str, case: str) -> None:
+    from build_dialects import OUT
+
+    base = OUT / version if version.startswith("lnum") else ARTIFACTS / "x86_64" / version
+    if not (base / "luac").is_file():
+        pytest.skip("optional compiler")
+    count = 199 if case in ("table", "skip") else 200
+    names = [f"p{i}" for i in range(count)]
+    arguments = ",".join(str(i + 1) for i in range(count))
+    prefix = "Unit=9 Weight=7 function F() return 4,5 end\n"
+    body = "return Unit + Weight, p199"
+    suffix = f"print(f({arguments}))"
+    if case == "all":
+        # No unused formal can hold the spill table. The last value must
+        # remain accessible even when several unmergeable slots survive.
+        prefix += "function observe(n) if n == 200 then print(n) end end\nT={11,12}\n"
+        body = "\n".join(f"observe({p})" for p in names) + "\nreturn T[1]+T[2],p199"
+    elif case == "table":
+        body = "return {1, x=2, F()}"
+        suffix = f"local t=f({arguments}) print(t[1],t[2],t[3],t.x)"
+    elif case == "skip":
+        prefix += "A=1 B=nil C=81 D=7 E=5\n"
+        body = "return (A or B) and (C or D) or E"
+    source = (prefix + f"local function f({','.join(names)})\n{body}\nend\n" + suffix).encode()
+    engine = [str(base / "lua"), "-"]
+    output = execute(engine, source)
+    if case == "all":
+        assert output[0] == b"200\n23\t200\n"
+    for strip in (False, True):
+        compiler = [str(base / "luac"), *(["-s"] if strip else []), "-o", "-", "-"]
+        c = load(execute(compiler, source)[0])
+        for active in (True, False):
+            result = decompile(c, use_patterns=active)
+            built = execute(compiler, result.encode())[0]
+            assert execute(engine, built) == output

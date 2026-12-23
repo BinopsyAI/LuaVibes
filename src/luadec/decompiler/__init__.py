@@ -192,7 +192,8 @@ def _declarations(
     items: list[Statement], lift: Lifter, jumps: bool, *, fixed: int = 0
 ) -> list[str]:
     prelude = []
-    if lift.pending_results:
+    local = "" if lift.compact else "local "
+    if lift.pending_results and not lift.compact:
         prelude.append(f"local {lift.pending_results}")
     declared = set(lift.names.params[: lift.p.params + int(lift.vararg_name)])
     if fixed:
@@ -200,26 +201,38 @@ def _declarations(
         declared.update(lift.names.regs[:fixed])
     if (lift.v == "5.1" and lift.p.flags & 4) or (lift.v == "5.0" and lift.p.flags):
         var = lift.names.params[lift.p.params]
-        if var != "arg":
+        if lift.compact and lift.p.params in lift.spilled:
+            lift.auxiliary_table = True
+            prelude.append(f"{lift.names.spill}[{lift.index_text(lift.p.params)}] = arg")
+        elif var != "arg":
             prelude.append(f"local {var} = arg")
         declared.add(var)
     for reg, cell in lift.cells.items():
         value = lift.names.params[reg] if lift.names.params[reg] in declared else ""
-        prelude.append(f"local {cell} = {{{value}}}")
+        prelude.append(f"{local}{cell} = {{{value}}}")
     # A wide frame can use all 200 locals for parameters. Folding may
     # have removed every spilled temporary, including in nested loops.
-    if lift.spilled and any(
-        node.reg in lift.spilled
-        for item in items
-        for stmt in item.walk()
-        for expr in (*stmt.lhs, *stmt.rhs)
-        for node in expr.walk()
+    if lift.auxiliary_table or (
+        lift.spilled
+        and any(
+            node.reg in lift.spilled
+            for item in items
+            for stmt in item.walk()
+            for expr in (*stmt.lhs, *stmt.rhs)
+            for node in expr.walk()
+        )
     ):
-        prelude.append(f"local {lift.names.spill} = {{}}")
+        name = lift.names.spill
+        anchor = lift.spill_parameter
+        if anchor is None:
+            prelude.insert(0, f"local {name} = {{}}")
+        else:
+            saved = f"[{lift.index_text(anchor)}] = {name}" if anchor in lift.spilled else ""
+            prelude.insert(0, f"{name} = {{{saved}}}")
     if lift.helper and lift.v == "5.0":
         prelude.extend(
             [
-                f"local function {lift.helper}(t, offset, ...)",
+                f"{local}function {lift.helper}(t, offset, ...)",
                 "  for i = 1, arg.n do",
                 "    t[offset + i] = arg[i]",
                 "  end",
@@ -230,7 +243,7 @@ def _declarations(
         select_name = lift.names.chunk.builtin("select")
         prelude.extend(
             [
-                f"local function {lift.helper}(t, offset, ...)",
+                f"{local}function {lift.helper}(t, offset, ...)",
                 f"  for i = 1, {select_name}('#', ...) do",
                 f"    t[offset + i] = {select_name}(i, ...)",
                 "  end",
@@ -631,7 +644,7 @@ def reconstruct(
                     raise ReconstructionError(
                         f"pc {s.pc + 1}: unstructured Lua {version} backward edge"
                     )
-            flag = names.allocate("skip_to")
+            flag = lift.auxiliary("skip_to")
             # A generated label can be the compiler's first use of a
             # numeric constant. Match the prototype's numeric type.
             items = forward_skips(items, flag, lift.index_text)
@@ -639,7 +652,7 @@ def reconstruct(
         if early_main:
             items = _early_sections(items, lift, flag, original.main)
         else:
-            if flag:
+            if flag and not lift.compact:
                 lines.append(f"local {flag}")
             lines.extend(_declarations(items, lift, bool(struct.labels)))
         if mapping:

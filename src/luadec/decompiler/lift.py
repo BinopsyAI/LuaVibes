@@ -86,6 +86,24 @@ class Lifter:
         )
         if self.vararg_name and p.params >= p.stack:
             self.fail("missing named vararg slot")
+        # Above the normal spill threshold every temporary already lives
+        # in a private table. Put helpers there too, leaving local slots
+        # for the parameters. At the 200-local limit reuse an unused
+        # formal, or save the last argument in the table before replacing it.
+        self.compact = p.params >= 155 and not p.stack_version
+        self.auxiliary_table = False
+        self.spill_parameter: int | None = None
+        implicit = (
+            self.vararg_name
+            or (version == "5.1" and bool(p.flags & 1))
+            or (version == "5.0" and bool(p.flags))
+        )
+        if self.compact and p.params + int(implicit) >= 200:
+            touched = {r for e in ssa.cfg.effects for r in (*e.reads, *e.writes)}
+            self.spill_parameter = next(
+                (r for r in reversed(range(p.params)) if r not in touched), p.params - 1
+            )
+            names.spill = names.params[self.spill_parameter]
         for i in self.code:
             # Lua can leave dead boolean materializers and CLOSE instructions
             # behind a jump. They do not belong to the preceding branch.
@@ -134,7 +152,7 @@ class Lifter:
                 for n in capture_names[reg]
             )
             if not explicit and any(0 <= _offset(i) <= reg for i in self.code):
-                self.cells[reg] = names.allocate(names.regs[reg] + "_cell")
+                self.cells[reg] = self.auxiliary(names.regs[reg] + "_cell")
         self.volatile = {n for reg, bindings in capture_names.items() for n in bindings}
         self.volatile.update(f"{c}[{self.index_text(1)}]" for c in self.cells.values())
         # Expressions with many results or arguments need a contiguous
@@ -146,6 +164,8 @@ class Lifter:
             for r in range(max(p.params + int(self.vararg_name), threshold), p.stack)
             if r not in self.cells
         }
+        if self.spill_parameter is not None and self.spill_parameter in touched:
+            self.spilled.add(self.spill_parameter)
         # Capturing the original select or error can add upvalues to a
         # closure at its VM's limit. Group some stable parent bindings in
         # one table, never slots that can be closed and reused.
@@ -194,7 +214,9 @@ class Lifter:
                 # Explicit lifetimes, old captured cells and wide-frame
                 # spill slots take precedence over allocation heuristics.
                 if any(
-                    r in self.captured or r in self.spilled or names.at(pc, r, True) in retained
+                    r in self.captured
+                    or (r in self.spilled and match.rule.bound > 0)
+                    or names.at(pc, r, True) in retained
                     for pc, r in zip(span.definitions, span.registers, strict=True)
                 ):
                     continue
@@ -207,6 +229,13 @@ class Lifter:
             stack_version=p.stack_version,
             guidance=self.guidance,
         )
+
+    def auxiliary(self, preferred: str) -> str:
+        label = self.names.allocate(preferred)
+        if self.compact:
+            self.auxiliary_table = True
+            return f"{self.names.spill}.{label}"
+        return label
 
     def index_text(self, n: int) -> str:
         if n == 0 and self.negative_zero:
@@ -852,7 +881,7 @@ class Lifter:
             return
         if value.kind != "vararg":
             if not self.pending_results:
-                self.pending_results = self.names.allocate("pending_results")
+                self.pending_results = self.auxiliary("pending_results")
             saved = Expr("name", self.pending_results)
             pack = Expr("name", self.names.chunk.builtin("table.pack"))
             expand = Expr("name", self.names.chunk.builtin("table.unpack"))
@@ -876,11 +905,11 @@ class Lifter:
         # load the same function value, even if an earlier slot was reused.
         for child, pc in self.p.shared_closures.items():
             self.pc = pc
-            name = Expr("name", self.names.allocate("shared_function"))
+            name = Expr("name", self.auxiliary("shared_function"))
             self.shared[child] = name
             function = self.closure(self.code[pc])
             self.shared_definitions.append(
-                Statement("assign", pc, (name,), (function,), local=True)
+                Statement("assign", pc, (name,), (function,), local=not self.compact)
             )
         for i in self.code:
             self.pc = i.pc
@@ -976,7 +1005,7 @@ class Lifter:
                     stmt.kind, stmt.dest = "assign", None
                     continue
                 if not self.helper:
-                    self.helper = self.names.allocate("append_values")
+                    self.helper = self.auxiliary("append_values")
                 call = Expr(
                     "call",
                     args=(
