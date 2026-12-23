@@ -13,6 +13,10 @@ def _before(expr: Expr, target: Expr, volatile: set[str]) -> bool:
     for part in expr.args:
         if any(node is target for node in part.walk()):
             return _before(part, target, volatile)
+        if part.kind == "pair" and all(
+            x.kind == "literal" or (x.kind == "reg" and x.text not in volatile) for x in part.args
+        ):
+            continue
         if part.kind != "literal" and not (part.kind == "reg" and part.text not in volatile):
             return False
     return True
@@ -106,6 +110,22 @@ class Folder:
             return False
         target = matches[0]
         if self.stack_version:
+            # Before 5.0 parentheses around a final call do not force a
+            # single return. Preserve the assignment that fixes its arity.
+            if value.kind in ("call", "method") and (
+                (s.kind == "return" and s.rhs[-1] is target)
+                or (
+                    self.stack_version == "4.0"
+                    and any(
+                        node.kind in ("call", "method")
+                        and len(node.args) > 1
+                        and node.args[-1] is target
+                        for expr in exprs
+                        for node in expr.walk()
+                    )
+                )
+            ):
+                return False
             # Historical Lua requires a name (or a suffix chain on a
             # name) to begin a call or an indexing expression.
             prefix = value.kind in ("reg", "name", "index", "field") or (
@@ -136,6 +156,15 @@ class Folder:
             for expr in exprs:
                 for part in expr.walk():
                     if part.kind == "un" and part.args[0] is target:
+                        return False
+                    if (
+                        self.stack_version == "4.0"
+                        and part.kind == "bin"
+                        and part.text == "-"
+                        and part.args[1] is target
+                    ):
+                        # Lua 4.0 rewrites x - literal to ADDI, which calls
+                        # the add tag method instead of the original sub tag.
                         return False
                     if (
                         part.kind == "bin"
@@ -176,7 +205,17 @@ class Folder:
             if any(node is target for e in s.lhs for node in e.walk()):
                 if value.kind == "table":
                     return False
-                if mutable:
+                direct_method = (
+                    self.stack_version is not None
+                    and self.stack_version < "3.1"
+                    and value.kind == "name"
+                    and len(s.rhs) == 1
+                    and s.rhs[0].kind == "function"
+                    and s.lhs[0].kind == "index"
+                    and s.lhs[0].args[0] is target
+                    and s.lhs[0].args[1].kind == "literal"
+                )
+                if mutable and not direct_method:
                     return False
             s.lhs = tuple(e.substitute(target, value) for e in s.lhs)
         s.rhs = tuple(e.substitute(target, value) for e in s.rhs)

@@ -87,7 +87,10 @@ class LineMap:
         elif role in ("goto", "break"):
             # A conditional transfer uses the JMP paired with its predicate.
             pc = start = last
-        if 0 <= pc < len(p.code):
+        if s.kind == "function-value" and s.rhs[0].kind == "inactive":
+            at = p.unreachable_children[s.rhs[0].pc]
+            self.rows.append(Origin(self.path, "unreachable-closure", at, at, at))
+        elif 0 <= pc < len(p.code):
             at = native(p, pc)
             first = native(p, start) if 0 <= start <= pc else at
             end = native(p, last) if pc <= last < len(p.code) else at
@@ -100,9 +103,10 @@ class LineMap:
         before = len(self.rows)
         for expr in (*s.lhs, *s.rhs):
             for part in expr.walk():
-                if part.kind not in ("function", "wrapped"):
+                if part.kind not in ("function", "wrapped", "inactive"):
                     continue
-                child = f"{self.path}.{self.lift.code[part.pc].bx}"
+                index = part.pc if part.kind == "inactive" else self.lift.code[part.pc].bx
+                child = f"{self.path}.{index}"
                 if part.kind == "wrapped":
                     self.rows.append(Origin(self.path, "wrapper"))
                 self.rows.extend(self.children[child])

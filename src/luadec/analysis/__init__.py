@@ -36,12 +36,13 @@ def dump_ssa(
         header, entries = for_analysis(chunk, function, children)
         table = luau_table
     elif chunk.is_stack:
+        from ..stack.lower import IR_TABLE as stack_table
         from ..stack.lower import lower as lower_stack
 
         if table is not None:
             raise LuaError("register opcode tables cannot decode stack bytecode")
         return "Normalized stack slots (PCs refer to lifted instructions)\n" + dump_ssa(
-            lower_stack(chunk), function=function, children=children
+            lower_stack(chunk), stack_table, function=function, children=children
         )
     elif chunk.is_jit:
         from ..jit.lower import IR_TABLE, lower

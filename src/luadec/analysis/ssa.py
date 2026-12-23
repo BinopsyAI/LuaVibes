@@ -121,7 +121,8 @@ def _propagate(p: Prototype, ssa: SSA, captured: set[int], header: Header | None
             elif n == "LOADNIL":
                 constants[value] = None
             elif i.semantic == "LOADBOOL":
-                constants[value] = bool(i.b) if n == "LOADBOOL" else n == "LOADTRUE"
+                truth = bool(i.b) if n == "LOADBOOL" else n == "LOADTRUE"
+                constants[value] = (1.0 if truth else None) if p.stack_version else truth
             elif n == "MOVE":
                 copies[ssa.reads[pc][i.b]].append(value)
             elif n == "JMP" and pc and ssa.cfg.code[pc - 1].test_copy:
@@ -144,7 +145,10 @@ def _propagate(p: Prototype, ssa: SSA, captured: set[int], header: Header | None
             registers = {r: constants[v] for r, v in inputs.items()}
             folded = evaluate(i, registers, p.constants, header)
             if folded is not None:
-                constants[result] = folded
+                if p.stack_version and isinstance(folded, bool):
+                    constants[result] = 1.0 if folded else None
+                else:
+                    constants[result] = folded
                 queue.append(result)
         for phi in merges.get(value, ()):
             if phi.value in constants:

@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 from ..chunk.prototype import Prototype
 from ..errors import LuaError
-from .tables import BINARY, COMPARE, LOOPS, NAMES, TABLES, UNARY, OpcodeTable
+from .tables import BINARY, COMPARE, LOOPS, NAMES, STACK_COMPARE, TABLES, UNARY, OpcodeTable
 
 __all__ = ["TABLES", "Instruction", "OpcodeTable", "decode", "instructions"]
 
@@ -78,6 +78,7 @@ class Instruction:
         return (
             self.name in NAMES[self.version]
             or self.name == "DATA"
+            or self.name in STACK_COMPARE
             or self.name in BINARY
             or self.name in UNARY
         )

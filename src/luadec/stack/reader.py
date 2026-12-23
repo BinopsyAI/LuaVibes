@@ -8,6 +8,7 @@ from ..binary.reader import Reader
 from ..chunk.prototype import Chunk, Constant, Local, Parser
 from . import opcodes as op
 from .model import StackPrototype
+from .numbers import decimal_value
 
 
 class StackReader(Parser):
@@ -206,7 +207,7 @@ class StackReader(Parser):
         if not n:
             raw = r.take(r.byte())
             try:
-                return float(raw)
+                return decimal_value(raw.decode("ascii"), "3.2")
             except ValueError:
                 r.fail("invalid decimal constant")
         raw = r.take(n)

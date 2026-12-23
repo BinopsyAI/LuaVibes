@@ -186,11 +186,16 @@ def _declare_loops(items: list[Statement], jumps: bool, order: dict[str, str]) -
         _declare_loops(s.other, jumps, order)
 
 
-def _declarations(items: list[Statement], lift: Lifter, jumps: bool) -> list[str]:
+def _declarations(
+    items: list[Statement], lift: Lifter, jumps: bool, *, fixed: int = 0
+) -> list[str]:
     prelude = []
     if lift.pending_results:
         prelude.append(f"local {lift.pending_results}")
     declared = set(lift.names.params[: lift.p.params + int(lift.vararg_name)])
+    if fixed:
+        prelude.append("local " + ", ".join(lift.names.regs[:fixed]))
+        declared.update(lift.names.regs[:fixed])
     if (lift.v == "5.1" and lift.p.flags & 4) or (lift.v == "5.0" and lift.p.flags):
         var = lift.names.params[lift.p.params]
         if var != "arg":
@@ -241,6 +246,66 @@ def _declarations(items: list[Statement], lift: Lifter, jumps: bool) -> list[str
     if top:
         prelude.append("local " + ", ".join(top))
     return prelude
+
+
+def _early_sections(
+    items: list[Statement], lift: Lifter, flag: str | None, raw: Prototype
+) -> list[Statement]:
+    """2.4 to 3.0 end the main chunk's lexical scope at each function.
+
+    A local declared before a named function is forgotten by the compiler
+    but still takes up a stack slot. Close synthetic temporaries in a
+    conditional block and start new declarations in the next section.
+    """
+    from ..stack.frames import frames
+    from ..stack.model import StackPrototype
+    from ..stack.source import prepare
+
+    version = lift.p.stack_version
+    assert version is not None and isinstance(raw, StackPrototype)
+    levels = frames(raw, version)
+    incoming = 0
+    result: list[Statement] = []
+    start = 0
+    for j in range(len(items) + 1):
+        definition = items[j] if j < len(items) else None
+        if definition and not (
+            definition.kind == "assign"
+            and len(definition.rhs) == 1
+            and definition.rhs[0].kind == "function"
+        ):
+            continue
+        section = items[start:j]
+        outgoing = 0
+        if definition:
+            site = levels[native(lift.p, definition.pc)]
+            if site and site.after:
+                outgoing = site.after.top
+        # The writer resets its symbol table without clearing live stack
+        # entries. A declaration without initializers emits ADJUST, which
+        # reuses that prefix and trims any extra synthetic temporaries.
+        fixed = max(incoming, outgoing)
+        if section or fixed:
+            prelude = _declarations(section, lift, bool(flag), fixed=fixed)
+            if flag:
+                prelude.insert(0, "local " + flag)
+            section[:0] = [Statement("raw", -1, rhs=(Expr("raw", line),)) for line in prelude]
+            prepare(section, version, lift.names.allocate)
+            if (
+                not outgoing
+                and definition
+                and (prelude or any(s.local for s in section))
+                and not _references(definition.lhs)
+            ):
+                result.append(Statement("if", -1, rhs=(Expr("literal", "1"),), body=section))
+            else:
+                result.extend(section)
+        if definition:
+            prepare([definition], version, lift.names.allocate)
+            result.append(definition)
+        incoming = outgoing
+        start = j + 1
+    return result
 
 
 def decompile(
@@ -301,11 +366,13 @@ def reconstruct(
             )
         )
     if chunk.is_stack:
+        from ..stack.lower import IR_TABLE as stack_table
         from ..stack.lower import lower as lower_stack
 
         if table is not None:
             raise ReconstructionError("register opcode tables cannot decode stack bytecode")
         chunk = lower_stack(chunk)
+        table = stack_table
     if chunk.is_jit:
         from ..jit.lower import IR_TABLE, lower
 
@@ -491,7 +558,13 @@ def reconstruct(
             rotated_while=version == "5.0" or p.stack_version in ("3.1", "3.2"),
         )
         items = struct.run()
-        struct.labels = simplify(items, lift.volatile, set(names.scopes))
+        struct.labels = simplify(
+            items, lift.volatile, set(names.scopes), historical=bool(p.stack_version)
+        )
+        if p.stack_version:
+            from ..stack.source import fold_guards
+
+            fold_guards(items, ssa)
         _loop_variables(items, lift)
         if proposals:
             used = _nested_names(items)
@@ -531,6 +604,7 @@ def reconstruct(
                     mapping.rows.append(Origin(path, "annotation", i.pc))
                 line = str(p.lines[i.pc]) if p.lines else "-"
                 lines.append(f"-- {i.pc + 1:4} [{line}] {i.name} {operands(i)}".rstrip())
+        flag = None
         if version <= "5.1" and struct.labels:
             _redirect_continues(items, len(flat) + 1)
             for s in (stmt for item in items for stmt in item.walk()):
@@ -544,17 +618,36 @@ def reconstruct(
                         f"pc {s.pc + 1}: unstructured Lua {version} backward edge"
                     )
             flag = names.allocate("skip_to")
-            lines.append(f"local {flag}")
             items = forward_skips(items, flag)
-        lines.extend(_declarations(items, lift, bool(struct.labels)))
+        early_main = not depth and p.stack_version is not None and p.stack_version < "3.1"
+        if early_main:
+            items = _early_sections(items, lift, flag, original.main)
+        else:
+            if flag:
+                lines.append(f"local {flag}")
+            lines.extend(_declarations(items, lift, bool(struct.labels)))
         if mapping:
             mapping.rows.extend(
                 Origin(path, "prelude") for _ in range(len(lines) - len(mapping.rows))
             )
-        if p.stack_version:
+        if p.stack_version and not early_main:
             from ..stack.source import prepare
 
             prepare(items, p.stack_version, names.allocate)
+            if p.unreachable_children:
+                from ..stack.source import retain_children
+
+                retain_children(items, lift)
+                for pc in p.unreachable_children.values():
+                    issues.append(
+                        Diagnostic(
+                            "unreachable-closure",
+                            "the body is retained in a disabled block with placeholder captures",
+                            path,
+                            pc + 1,
+                            "info",
+                        )
+                    )
         lines.extend(render(items, record=mapping.record if mapping else None))
         if mapping:
             frames[path] = mapping.rows

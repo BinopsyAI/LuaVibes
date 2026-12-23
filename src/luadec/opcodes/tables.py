@@ -47,6 +47,10 @@ BINARY = dict(
 BINARY.update(AND="and", OR="or")
 UNARY = {"NOT": "not ", "BNOT": "~", "UNM": "-", "LEN": "#"}
 COMPARE = {"EQ": "==", "LT": "<", "LE": "<=", "GT": ">", "GE": ">="}
+# Historical comparisons produce a value, including the actual result
+# of a 3.x tag method. These names exist only in normalized stack IR.
+STACK_COMPARE = {"VALUE" + name: op for name, op in COMPARE.items()}
+STACK_COMPARE["VALUENE"] = "~="
 TESTS = frozenset("EQ LT LE EQK EQI LTI LEI GTI GEI TEST TESTSET".split())
 RETURNS = frozenset(("RETURN0", "RETURN1", "RETURN", "TAILCALL"))
 MM = frozenset(("MMBIN", "MMBINI", "MMBINK"))

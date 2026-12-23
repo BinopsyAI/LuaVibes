@@ -432,6 +432,7 @@ def compare_chunks(
         )
     if original.is_stack and rebuilt.is_stack:
         from .inspection.diff import difference
+        from .stack.lower import IR_TABLE as stack_table
         from .stack.lower import lower as lower_stack
 
         if table is not None:
@@ -449,6 +450,7 @@ def compare_chunks(
         report = compare_chunks(
             lower_stack(original),
             lower_stack(rebuilt),
+            table=stack_table,
             generated_functions=generated_functions,
             rebuilt_paths=rebuilt_paths,
         )
@@ -508,7 +510,7 @@ def compare_chunks(
             "normalized Luau structure matched, native fields differ",
             details=check.details,
         )
-    rebuilt_table = table if rebuilt.header.variant == "luau-ir" else None
+    rebuilt_table = table if rebuilt.header.variant in ("luau-ir", "historic-ir") else None
     validate_references(original, table)
     validate_references(rebuilt, rebuilt_table)
     old = dict(original.main.walk())
@@ -523,7 +525,11 @@ def compare_chunks(
                 examples.append({"function": name, "differences": changed})
     if len(new.keys() - old.keys()):
         differences["added-function"] += len(new.keys() - old.keys())
-    if table is not None and table != TABLES.get(original.version):
+    if (
+        table is not None
+        and original.header.variant not in ("luau-ir", "historic-ir")
+        and table != TABLES.get(original.version)
+    ):
         differences["custom-opcodes"] += 1
     if generated_functions < 0:
         raise ValueError("generated function count must be nonnegative")
@@ -669,6 +675,31 @@ def _comparison(
     return result
 
 
+def _text_rounding_only(text: Chunk, precise: Chunk) -> bool:
+    """Confirm all differing fields are explained by Lua 3.2's %.16g writer."""
+    from .stack.numbers import decimal_value
+
+    if text.header.variant != "stack32-text":
+        return False
+    changed = False
+    old, new = dict(text.main.walk()), dict(precise.main.walk())
+    if old.keys() != new.keys():
+        return False
+    for name, p in old.items():
+        q = new[name]
+        if set(changes(p, q)) - {"constants"} or len(p.constants) != len(q.constants):
+            return False
+        for raw, value in zip(p.constants, q.constants, strict=True):
+            if scalar(raw) == scalar(value):
+                continue
+            if not isinstance(value, float) or not math.isfinite(value):
+                return False
+            if scalar(raw) != scalar(decimal_value(format(value, ".16g"), "3.2")):
+                return False
+            changed = True
+    return changed
+
+
 def verify(
     chunk: Chunk,
     recovered: Reconstruction | str,
@@ -707,6 +738,30 @@ def verify(
         source = (text + "\n").encode()
         built = _compile(program, source, chunk.is_jit, timeout, luau, stack=stack)
         result = _comparison(chunk, built, recovered, table)
+        if chunk.header.variant == "stack32-text":
+            # Re-serializing a 3.2 number with the original %.16g writer
+            # can round an already rounded value for a second time. Check
+            # the actual source compiler values before this conversion too.
+            native = replace(chunk, header=replace(chunk.header, number_size=8))
+            precise = _compile(program, source, False, timeout, stack=native)
+            if (
+                precise.version != "3.2"
+                or precise.header.number_size != 8
+                or precise.header.integral
+            ):
+                raise _Failure("incompatible", "expected a native double Lua 3.2 compiler")
+            checked = _comparison(native, precise, recovered, table)
+            wire_status = result.status
+            if not checked.passed:
+                result = checked
+            elif not result.passed and _text_rounding_only(built, precise):
+                result = Verification(
+                    "structural",
+                    "native 3.2 numbers matched, the second text dump rounded constants",
+                    details=checked.details,
+                )
+            result.details["text_redump_status"] = wire_status
+            result.details["native_number_status"] = checked.status
         if luau:
             # The wire version does not record optimizer settings. Only
             # accept a different level if the same comparison succeeds there.

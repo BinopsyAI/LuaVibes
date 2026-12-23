@@ -25,8 +25,10 @@ from luadec import (
     reconstruct,
     verify,
 )
+from luadec.comparison import changes
 from luadec.inspection.selection import selected
 from luadec.luau import LuauChunk
+from luadec.stack.lower import lower as lower_stack
 from luadec.verify import _compile, _program
 
 WORKER = ROOT / "tools/inspection_worker.py"
@@ -122,7 +124,22 @@ def export(path: Path) -> Counter[str]:
             for x in (baseline, hinted)
         ]
         if not difference(*chunks)["decoded_equal"]:
-            raise ValueError(f"label changed executable fields for {path.name}")
+            # Lua 3.2 interns some source identifiers in the executable
+            # pool. Renaming a local can move K indices, so verify the
+            # complete resolved operations and map/list operands as well.
+            if c.version != "3.2":
+                raise ValueError(f"label changed executable fields for {path.name}")
+            left, right = (lower_stack(k) for k in chunks)
+            for (x, p1), (y, p2) in zip(left.main.walk(), right.main.walk(), strict=True):
+                if (
+                    x != y
+                    or changes(p1, p2)
+                    or p1.map_keys != p2.map_keys
+                    or p1.list_offsets != p2.list_offsets
+                    or p1.unreachable_children != p2.unreachable_children
+                ):
+                    raise ValueError(f"label changed resolved Lua 3.2 fields for {path.name}")
+            counts["resolved_label_comparisons"] += 1
         counts["label_comparisons"] += 1
     return counts
 

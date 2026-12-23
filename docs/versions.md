@@ -42,6 +42,13 @@ Source recovery maps stack positions to temporary registers and computes SSA ove
 
 For 2.4 through 3.0 an exported function uses a named global declaration. The earliest lexers lack decimal byte escapes. Recovery declines null bytes and strings without a lossless UTF-8 source spelling in those formats. The normalized frame is limited to 255 slots and a historical compiler can impose a smaller local-variable limit. Macro settings that change field flush widths are absent from the wire format. The defaults follow the reference builds. Use lossless [assembly](assembly.md) when source cannot represent an input.
 
+Several historical behaviors affect recovered text.
+
+- The early compiler resets main-program local names after each named function. Generated temporaries end before the next declaration, and any remaining stack entries keep their order.
+- Lua 3 uses distinct tag methods for `>`, `>=`, `<` and `<=`. A comparison can return a tag method's actual result. Pre-5.0 `not` produces `1` or `nil`.
+- The 3.1 and 3.2 decimal readers round differently. LuaDec tests numeric spellings with the matching arithmetic. Lua 3.2's default text dump saves 16 significant digits, so precision lost before loading cannot be recovered. Verification also requests a native numeric dump with `-n`. The receipt reports `native_number_status` and `text_redump_status`. A second rounding can produce a structural result when the native values agree and the differences are entirely explained by that conversion.
+- Lua 4.0 can thread an empty-loop path directly to an enclosing loop or past an alternative branch. The source emitter checks that the physical loop words agree with the resolved destinations. Unreachable nested functions appear in disabled blocks, with placeholder captures labeled in the source and map.
+
 The compiler check compares native stack listings and pools first. For differing encodings it checks the normalized functions, constants, calls, returns and arithmetic. It selects 3.0 for the shared 2.5–3.0 marker, 3.2.2 for 3.2, and 4.0.1 for 4.0. Supply `--lua-version 2.5` or an explicit matching `--compiler` when the producer is known. Historical symbol import is independent of the stack analysis and remains unavailable for these early formats.
 
 ## Lua 5.0

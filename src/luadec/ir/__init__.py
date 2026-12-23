@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from ..chunk.prototype import Prototype, Upvalue
 from ..errors import ChunkError
 from ..opcodes import Instruction
-from ..opcodes.tables import BINARY, COMPARE, UNARY
+from ..opcodes.tables import BINARY, COMPARE, STACK_COMPARE, UNARY
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,7 +90,7 @@ def effects(p: Prototype, code: list[Instruction], i: Instruction) -> Effects:
         if n != "SETI":
             rk(b, i.modern and n in ("SETFIELD", "SETTABUP"))
         rk(c, bool(i.k))
-    elif i.semantic in BINARY:
+    elif i.semantic in BINARY or n in STACK_COMPARE:
         writes.append(a)
         rk(b)
         if n not in ("ADDI", "SHLI", "SHRI"):

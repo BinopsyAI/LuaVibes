@@ -11,7 +11,7 @@ from ..errors import ReconstructionError
 from ..ir import captures
 from ..literals import global_identifier, identifier, literal
 from ..opcodes import Instruction
-from ..opcodes.tables import BINARY, COMPARE, MM, TESTS, UNARY
+from ..opcodes.tables import BINARY, COMPARE, MM, STACK_COMPARE, TESTS, UNARY
 from .ast import Expr, Statement, invert
 from .fold import Folder
 from .names import Names
@@ -146,6 +146,9 @@ class Lifter:
                 ]
                 if len(candidates) > 1:
                     self.spilled.update(candidates[:3])
+        if p.stack_version:
+            # Historical %name captures require a real lexical slot.
+            self.spilled.difference_update(self.captured)
         self.volatile.update(
             f"{names.spill}[{self.index_text(r)}]" for r in self.spilled & self.captured
         )
@@ -218,6 +221,14 @@ class Lifter:
             from ..stack.source import early_string
 
             return Expr("literal", early_string(value))
+        if (
+            self.p.stack_version in ("3.1", "3.2")
+            and isinstance(value, float)
+            and not (value.is_integer() and abs(value) <= 65535)
+        ):
+            from ..stack.numbers import spelling
+
+            return Expr("literal", spelling(value, self.p.stack_version))
         return Expr("literal", literal(value, self.v, self.variant))
 
     def rk(self, idx: int, constant: bool = False) -> Expr:
@@ -407,7 +418,33 @@ class Lifter:
             return None
         if count == 1:
             return None if n == "VARARG" else Statement("call", pc, rhs=(expr,))
+        if self.p.stack_version and count > 2:
+            assigned = self._stack_results(i, expr, count - 1)
+            if assigned:
+                return assigned
         return Statement("assign", pc, self.regs(a, a + count - 1, True), (expr,))
+
+    def _stack_results(self, i: Instruction, expr: Expr, count: int) -> Statement | None:
+        """Avoid a second set of locals for consecutive reverse stores."""
+        moves = self.code[i.pc + 1 : i.pc + 1 + count]
+        if len(moves) != count or any(
+            op.name != "MOVE"
+            or op.a >= i.a
+            or op.b != i.a + count - 1 - j
+            or op.pc in self.targets
+            or op.pc in self.skip
+            for j, op in enumerate(moves)
+        ):
+            return None
+        if len({op.a for op in moves}) != count:
+            return None
+        variables = []
+        for op in reversed(moves):
+            self.pc = op.pc
+            variables.append(self.reg(op.a, True))
+            self.skip.add(op.pc)
+        self.pc = i.pc
+        return Statement("assign", i.pc, tuple(variables), (expr,), last=moves[-1].pc)
 
     def setlist(self, i: Instruction) -> Statement:
         if self.v == "5.0":
@@ -714,6 +751,8 @@ class Lifter:
         elif n == "CONCAT":
             values = self.regs(a, a + b) if i.modern else self.regs(b, c + 1)
             value = Expr("concat", args=values)
+        elif n in STACK_COMPARE:
+            value = Expr("bin", STACK_COMPARE[n], (self.rk(b), self.rk(c)))
         elif i.semantic in BINARY:
             value = self.arithmetic(i)
             if i.modern:

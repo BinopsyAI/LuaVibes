@@ -59,10 +59,12 @@ def lifetimes(
         by_path = dict(data.main.walk())
         table = IR_TABLE
     elif chunk.is_stack:
+        from ..stack.lower import IR_TABLE as stack_table
         from ..stack.lower import lower as lower_stack
 
         try:
             data = lower_stack(chunk)
+            table = stack_table
             header = data.header
             by_path = dict(data.main.walk())
         except LuaError:

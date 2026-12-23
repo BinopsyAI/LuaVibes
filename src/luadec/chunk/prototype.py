@@ -60,6 +60,7 @@ class Prototype:
     # Map flushes have embedded keys (2.4/2.5) or alternating key/value slots.
     stack_version: str | None = None
     map_keys: dict[int, tuple[int, ...]] = field(default_factory=dict)
+    unreachable_children: dict[int, int] = field(default_factory=dict)
 
     native_id: int | None = None
     # Original dump PC for each instruction produced by lowering.
