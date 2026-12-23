@@ -89,7 +89,17 @@ class Expr:
                 rest.append((first.text, first.args[1]))
                 first = first.args[0]
             left = first.lua()
-            suffix = "".join(f" {operator} {rhs.lua()}" for operator, rhs in reversed(rest))
+            # Logical chains select the same operand in the same order
+            # with either grouping. Avoid a right-nested parenthesis ladder.
+            suffix = "".join(
+                f" {operator} "
+                + (
+                    bare(rhs)
+                    if operator in ("and", "or") and rhs.kind == "bin" and rhs.text == operator
+                    else rhs.lua()
+                )
+                for operator, rhs in reversed(rest)
+            )
             return f"({left}{suffix})"
         if self.kind == "un":
             operand = _unary_operand(args[0])
@@ -239,20 +249,22 @@ Record = Callable[[Statement, str, str], None]
 
 def _fields(stmt: Statement, text: str) -> tuple[str, tuple[Expr, ...], str, str] | None:
     """Locate an entire constructor or sibling callbacks in a rendered statement."""
-    if "\n" not in text and ("{" not in text or len(text) <= 112):
+    if "\n" not in text and (len(text) <= 112 or ("{" not in text and "(" not in text)):
         return None
     for root in (*stmt.lhs, *stmt.rhs):
         for expr in root.walk():
             if expr.kind == "table" and expr.text != "stack":
                 args, left, right, kind = expr.args, "{", "}", "field"
-            elif expr.kind in ("call", "method") and text.count("function(") > 1:
+            elif expr.kind in ("call", "method") and (
+                text.count("function(") > 1 or len(text) > 140
+            ):
                 args, left, right, kind = expr.args[1:], "(", ")", "argument"
             else:
                 continue
             if len(args) < 2:
                 continue
             body = expr_list(args)
-            if "\n" not in body and (kind == "argument" or len(body) < 92):
+            if "\n" not in body and len(body) < (120 if kind == "argument" else 92):
                 continue
             needle = left + body + right
             before, found, after = text.partition(needle)
@@ -274,7 +286,6 @@ def _field_lines(
         line = (line + " " if line else "") + chunk
         if (
             not last
-            and role == "field"
             and len(line) < 75
             and len(group) < 10
             and item.kind in ("literal", "reg", "name")
@@ -300,18 +311,19 @@ def render(stmts: list[Statement], indent: int = 0, record: Record | None = None
         # A condition or loop header may itself contain a multiline closure.
         result.extend(padding + row for row in text.split("\n"))
 
-    def emit(text: str, stmt: Statement, role: str) -> None:
-        layout = _fields(stmt, text)
+    pad = "  " * indent
+
+    def emit(text: str, stmt: Statement, role: str, padding: str = pad) -> None:
+        layout = _fields(stmt, text) if len(padding) < 300 else None
         if layout is None:
-            write(text, stmt, role, pad)
+            write(text, stmt, role, padding)
             return
         opener, args, closer, kind = layout
-        write(opener, stmt, role, pad)
+        write(opener, stmt, role, padding)
         for line, field_stmt in _field_lines(args, stmt, kind):
-            write(line, field_stmt, kind, pad + "  ")
-        write(closer, stmt, "delimiter", pad)
+            emit(line, field_stmt, kind, padding + "  ")
+        write(closer, stmt, "delimiter", padding)
 
-    pad = "  " * indent
     if indent > 150:
         raise ReconstructionError("nested Lua statements exceed the emission limit")
     for index, s in enumerate(stmts):

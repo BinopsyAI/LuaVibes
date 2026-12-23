@@ -9,7 +9,7 @@ from ..chunk.prototype import Prototype
 from ..literals import global_identifier, identifier, literal
 from ..patterns.policy import Guidance
 from .ast import Expr, Statement
-from .jit_tables import place_constants, positional
+from .jit_tables import empty_arguments, place_constants, positional
 
 
 def _before(expr: Expr, target: Expr, volatile: set[str], delayed_method: bool) -> bool:
@@ -63,6 +63,7 @@ class Folder:
         self.guidance = guidance
         self.stack_version = stack_version
         self.jit = jit
+        self.empty_arguments = empty_arguments(jit, ssa) if jit else set()
         self.jit_starts = {v: pc for (pc, _), v in ssa.entries.items()} if jit else {}
         self.reserved_keys = (
             {
@@ -301,7 +302,21 @@ class Folder:
         ):
             # Assigning a field evaluates its base and key, without reading the field.
             if s.kind == "store" and s.lhs[0].kind in ("field", "index"):
-                exprs = (*s.lhs[0].args, *s.rhs)
+                address = s.lhs[0].args
+                # A closure literal binds the current locals but does not run
+                # its body. A direct register address and a simple key require
+                # no lookup before the store, even when the table is captured.
+                direct_closure = (
+                    value.kind == "function"
+                    and self.stack_version is None
+                    and s.rhs == (target,)
+                    and address[0].kind == "reg"
+                    and all(
+                        arg.kind == "literal" or (arg.kind == "reg" and "[" not in arg.text)
+                        for arg in address
+                    )
+                )
+                exprs = s.rhs if direct_closure else (*address, *s.rhs)
             elif self.stack_version and s.kind == "store" and s.lhs[0].kind == "name":
                 exprs = s.rhs
             if not _before(Expr("list", args=exprs), target, self.captured, self.delayed_method):
@@ -328,8 +343,13 @@ class Folder:
                 if mutable and not direct_method:
                     return False
             s.lhs = tuple(e.substitute(target, value) for e in s.lhs)
-        if s.kind == "setlist" and value.pc < 0:
-            # A wide list may later be printed across several lines.
+        if value.pc < 0 and (
+            s.kind == "setlist"
+            or any(
+                e.kind in ("call", "method") and any(arg is target for arg in e.args) for e in s.rhs
+            )
+        ):
+            # A wide list or argument sequence can span several lines.
             value = replace(value, pc=prev.pc)
         if self.jit and value.kind == "table":
             value = self.complete_table(prev.pc, value)
@@ -360,7 +380,8 @@ class Folder:
                         for ref, dest in zip(slots, prev.lhs, strict=True)
                     ):
                         continue
-                    args = call.args[:index] + prev.rhs * width + call.args[index + width :]
+                    nil = replace(prev.rhs[0], pc=prev.pc)
+                    args = call.args[:index] + (nil,) * width + call.args[index + width :]
                     new = replace(call, args=args)
                     s.rhs = tuple(e.substitute(call, new) for e in s.rhs)
                     return True
@@ -553,7 +574,9 @@ class Folder:
                 if owner is None or self.jit_starts.get(owner, s.pc + 1) <= s.pc:
                     return False
                 if key is not None and key.startswith('"'):
-                    if key not in self.reserved_keys.get(prev.pc, {}):
+                    if key not in self.reserved_keys.get(prev.pc, {}) and (
+                        prev.pc not in self.empty_arguments or s.rhs[0].kind == "literal"
+                    ):
                         return False
                 elif key is not None and s.rhs[0].kind == "literal":
                     return False
@@ -676,8 +699,8 @@ class Folder:
         del self.output[start:]
         return True
 
-    def open_constructors(self) -> None:
-        """Join an unobserved empty allocation and its first open list flush.
+    def delayed_constructors(self) -> None:
+        """Join an unobserved empty allocation and its first list flush.
 
         A short circuit while computing a field can prevent local folding.
         Leave the computations and any effects in place. Only the fresh,
@@ -685,11 +708,11 @@ class Folder:
         """
         if self.stack_version:
             return
-        if not any(s.kind == "setlist" and s.rhs and s.rhs[-1].expand for s in self.output):
+        if not any(s.kind == "setlist" and s.rhs for s in self.output):
             return
         cfg = self.ssa.cfg
-        fresh: dict[int, Statement] = {}
-        for stmt in self.output:
+        fresh: dict[int, int] = {}
+        for at, stmt in enumerate(self.output):
             if (
                 stmt.kind == "assign"
                 and len(stmt.lhs) == len(stmt.rhs) == 1
@@ -698,14 +721,17 @@ class Folder:
                 and cfg.code[stmt.pc].name == "NEWTABLE"
                 and (not self.jit or stmt.pc not in self.jit.templates)
             ):
-                fresh[stmt.lhs[0].reg] = stmt
+                fresh[stmt.lhs[0].reg] = at
                 continue
-            if stmt.kind != "setlist" or stmt.dest != 0 or not stmt.rhs or not stmt.rhs[-1].expand:
+            if stmt.kind != "setlist" or stmt.dest != 0 or not stmt.rhs:
                 continue
             base = stmt.lhs[0]
             reg = base.reg
-            init = fresh.pop(reg, None)
-            if init is None or init.lhs[0].text != base.text or self.observed(base, stmt.pc):
+            start = fresh.pop(reg, None)
+            if start is None:
+                continue
+            init = self.output[start]
+            if init.lhs[0].text != base.text or self.observed(base, stmt.pc):
                 continue
             value = self.ssa.reads[stmt.pc].get(reg)
             if (
@@ -719,10 +745,50 @@ class Folder:
             # escaping branch or independent entry may cross the region.
             if not self._private_fill(init.pc, stmt.pc, reg):
                 continue
+            if (
+                not self.jit
+                and not self.delayed_method
+                and self._ordered_fields(init, self.output[start + 1 : at], stmt)
+            ):
+                continue
             stmt.kind, stmt.dest = "assign", None
             stmt.lhs, stmt.rhs = init.lhs, (replace(init.rhs[0], args=stmt.rhs),)
             self.delayed_tables[init.pc] = tuple(range(init.pc, init.last + 1))
             init.kind, init.lhs, init.rhs = "nop", (), ()
+
+    def _ordered_fields(self, init: Statement, pending: list[Statement], flush: Statement) -> bool:
+        """Recover consecutive producers in the same order as their list slots."""
+        if not pending or len(pending) > len(flush.rhs) or flush.start in self.targets:
+            return False
+        entries = []
+        next_pc = init.last + 1
+        for index, item in enumerate(pending):
+            ref = flush.rhs[index]
+            if (
+                item.kind != "assign"
+                or len(item.lhs) != 1
+                or len(item.rhs) != 1
+                or item.start != next_pc
+                or item.start in self.targets
+                or item.lhs[0].reg < 0
+                or item.lhs[0].reg != ref.reg
+                or item.lhs[0].text != ref.text
+                or ref.text in self.local_names
+                or (item.pc, flush.pc) in self.guidance.retain
+                or not self._single_use(item, ref.reg, ref)
+            ):
+                return False
+            value = item.rhs[0].single()
+            entries.append(value if value.pc >= 0 else replace(value, pc=item.pc))
+            next_pc = item.last + 1
+        if next_pc != flush.start:
+            return False
+        entries.extend(flush.rhs[len(pending) :])
+        init.rhs = (replace(init.rhs[0], args=tuple(entries)),)
+        init.last = flush.last
+        for item in [*pending, flush]:
+            item.kind, item.dest, item.lhs, item.rhs = "nop", None, (), ()
+        return True
 
     def _private_fill(self, start: int, stop: int, reg: int) -> bool:
         cfg = self.ssa.cfg
@@ -742,16 +808,16 @@ class Folder:
                 return False
         return True
 
-    def guarded_methods(self, items: list[Statement]) -> None:
-        """Retry a saved method after structuring its short-circuit argument."""
+    def guarded_calls(self, items: list[Statement]) -> None:
+        """Retry calls after their short-circuit arguments have been structured."""
         if self.stack_version or self.delayed_method:
             return
         output: list[Statement] = []
         for stmt in items:
             if stmt.body:
-                self.guarded_methods(stmt.body)
+                self.guarded_calls(stmt.body)
             if stmt.other:
-                self.guarded_methods(stmt.other)
+                self.guarded_calls(stmt.other)
             if (
                 len(output) >= (3 if self.jit else 2)
                 and stmt.kind in ("return", "call", "assign")
@@ -760,8 +826,68 @@ class Folder:
                 and len(stmt.rhs[0].args) >= 3
             ):
                 self._guarded_method(output, stmt)
+            if (
+                stmt.kind in ("return", "call", "assign", "forin")
+                and len(stmt.rhs) == 1
+                and stmt.rhs[0].kind == "call"
+                and len(stmt.rhs[0].args) > 1
+            ):
+                self._guarded_arguments(output, stmt)
             output.append(stmt)
         items[:] = output
+
+    def _guarded_arguments(self, output: list[Statement], stmt: Statement) -> None:
+        """Inline the ordered prefix of one call, including merged arguments."""
+        call = stmt.rhs[0]
+        pc = call.args[0].pc
+        cfg = self.ssa.cfg
+        if pc < 0 or cfg.code[pc].name not in ("CALL", "TAILCALL"):
+            return
+        width = 0
+        for arg in call.args:
+            if arg.pc != pc or arg.kind != "reg":
+                break
+            width += 1
+        if width < 2 or width > len(output):
+            return
+        parts = output[-width:]
+        merged = False
+        values = []
+        for i, part in enumerate(parts):
+            arg = call.args[i]
+            after = parts[i + 1].start if i + 1 < width else stmt.start
+            if (
+                part.kind != "assign"
+                or len(part.lhs) != 1
+                or len(part.rhs) != 1
+                or (part.lhs[0].reg, part.lhs[0].text) != (arg.reg, arg.text)
+                or part.last + 1 != after
+                or arg.text in self.local_names
+                or self.observed(arg, pc)
+                or (part.pc, pc) in self.guidance.retain
+            ):
+                return
+            value = part.rhs[0]
+            if value.kind == "bin" and value.text in ("and", "or"):
+                # No external control path enters this merge. Its value
+                # must feed this argument and no later read or phi input.
+                phi = self.ssa.phis.get(after, {}).get(arg.reg)
+                if (
+                    not phi
+                    or self.ssa.reads[pc].get(arg.reg) != phi.value
+                    or self.ssa.uses.get(phi.value) != [pc]
+                    or not all(part.start < cfg.blocks[src].stop <= after for src in phi.incoming)
+                ):
+                    return
+                merged = True
+            elif after in self.targets or not self._single_use(part, arg.reg, arg):
+                return
+            values.append(value.single())
+        if not merged:
+            return
+        stmt.start = parts[0].start
+        stmt.rhs = (replace(call, args=(*values, *call.args[width:])),)
+        del output[-width:]
 
     def _guarded_method(self, output: list[Statement], stmt: Statement) -> None:
         guard = output[-1]

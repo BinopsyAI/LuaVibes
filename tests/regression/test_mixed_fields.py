@@ -209,7 +209,7 @@ def test_wide_arguments_keep_fixed_nils_before_varargs(kind: str) -> None:
         source = "return take(x:m(" + value + "))"
         original = compiler.compile(source)
         result = reconstruct(original)
-        assert result.source.replace(" ", "") == source.replace(" ", "")
+        assert "".join(result.source.split()) == source.replace(" ", "")
         assert compare_chunks(original, compiler.compile(result.source)).status == "exact"
 
 

@@ -72,7 +72,33 @@ class Names:
         # The original debug scopes may have thousands of *successive* names.
         # Only a subset can coexist after hoisting to a function with labels.
         # Keep parameter names and reserve space for temporary slots and loops.
-        spare = max(0, 145 - p.stack)
+        # Large module initializers often bind almost their entire frame
+        # to named functions. Without loops, closing scopes, or wide calls
+        # they need no hidden loop locals and only a few helper slots. Count
+        # the live names plus scratch aliases against Lua's 200-local limit.
+        self.module_frame = (
+            not p.params
+            and not p.native_pcs
+            and not p.stack_version
+            and 100 <= p.stack <= 180
+            and len(p.locals) >= p.stack // 2
+            and all(
+                i.name not in ("FORPREP", "FORLOOP", "TFORLOOP", "TFORPREP", "CLOSE", "TBC")
+                and not (
+                    i.name == "JMP"
+                    and (
+                        (i.version in ("5.2", "5.3") and i.a)
+                        or (i.target is not None and i.target <= i.pc)
+                    )
+                )
+                and not (
+                    i.name in ("RETURN", "CALL", "TAILCALL", "VARARG") and (i.b > 24 or i.c > 24)
+                )
+                and not (i.name == "SETLIST" and i.b > 24)
+                for i in ssa.cfg.code
+            )
+        )
+        spare = max(0, (196 if self.module_frame else 145) - p.stack)
         end = len(p.code)
         # Lua 5.1 often ends every local before the implicit empty return.
         if end and ssa.cfg.code[-1].name == "RETURN" and ssa.cfg.code[-1].b == 1:
@@ -86,7 +112,7 @@ class Names:
             # end of the function replaces a scratch name. Charging for
             # both loses later names in large tables of local functions.
             covered = (
-                p.stack <= 145
+                (p.stack <= 145 or self.module_frame)
                 and var.end >= end
                 and entry == (reg, 1)
                 and not ssa.uses.get((reg, 0))

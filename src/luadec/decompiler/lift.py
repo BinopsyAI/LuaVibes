@@ -203,7 +203,20 @@ class Lifter:
                 else any(0 <= bindings.close_level(i) <= reg for i in self.code)
             )
             if not explicit and closes:
-                self.cells[reg] = self.auxiliary(names.regs[reg] + "_cell")
+                label = names.regs[reg]
+                # A private cell can retain a recorded name when every
+                # use belongs to the same binding. Avoid applying it to
+                # later register lifetimes.
+                if len(capture_names[reg]) == 1:
+                    binding = next(iter(capture_names[reg]))
+                    if binding in names.scopes and all(
+                        names.at(at, reg, write) == binding
+                        for write, access in ((False, ssa.reads), (True, ssa.writes))
+                        for at, refs in enumerate(access)
+                        if reg in refs
+                    ):
+                        label = binding
+                self.cells[reg] = self.auxiliary(label + "_cell")
         # Additional locals must fit in the source compiler's register
         # frame. Wide functions continue to use the original shared slots.
         self.detached = (
@@ -221,7 +234,7 @@ class Lifter:
         # Expressions with many results or arguments need a contiguous
         # temporary range at the top of the compiler's register frame.
         width = max((i.b for i in self.code if i.name in ("CALL", "TAILCALL", "RETURN")), default=0)
-        threshold = min(155, max(0, 225 - width))
+        threshold = p.stack if names.module_frame else min(155, max(0, 225 - width))
         self.spilled = {
             r
             for r in range(max(p.params + int(self.vararg_name), threshold), p.stack)
@@ -560,7 +573,9 @@ class Lifter:
             elif u.index in self.cells:
                 cell = self.cells[u.index]
                 if cell not in parameters:
-                    parameters[cell] = self.names.allocate(self.names.regs[u.index] + "_ref")
+                    parameters[cell] = self.names.allocate(
+                        self.names.capture(i.pc, u.index) + "_ref"
+                    )
                 bound.append(parameters[cell] + "[1]")
             else:
                 name = (
@@ -900,6 +915,17 @@ class Lifter:
             )
         if n in ("RETURN", "RETURN0", "RETURN1"):
             count = {"RETURN0": 0, "RETURN1": 1}.get(n, b - 1)
+            # PUC 5.1 elides initial nil loads in unused frame slots.
+            # Preserve recorded bindings and the optional implicit arg table.
+            if (
+                pc == 0
+                and self.v == "5.1"
+                and not self.p.native_pcs
+                and 0 < count <= 64
+                and a >= self.p.params + int(bool(self.p.flags & 1))
+                and all((0, r) not in self.names.starts for r in range(a, a + count))
+            ):
+                return Statement("return", pc, rhs=(Expr("literal", "nil"),) * count)
             return Statement("return", pc, rhs=self.values(a, count))
         if n in ("CALL", "TAILCALL", "VARARG"):
             return self.call(i)
@@ -1130,7 +1156,7 @@ class Lifter:
                         )
         if self.open_values:
             self.fail("unconsumed open results")
-        self.folder.open_constructors()
+        self.folder.delayed_constructors()
         for stmt in self.folder.output:
             if self.folder.jit and len(stmt.rhs) == 1 and stmt.rhs[0].kind == "table":
                 stmt.rhs = (self.folder.complete_table(stmt.pc, stmt.rhs[0]),)

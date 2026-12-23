@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import replace
 
-from .ast import Expr, Statement, invert
+from .ast import Expr, Statement, invert, truth
 from .fold import Folder
 
 
@@ -117,6 +117,56 @@ def _diamonds(
             at += 1
 
 
+def _condition(test: Expr) -> Expr:
+    """Choose the polarity with fewer negations in a truth-only context.
+
+    Keep short-circuit order and never exchange less-than with greater-or-equal.
+    These rules do not apply to value-producing and/or expressions.
+    """
+    pending = [test]
+    order = []
+    while pending:
+        part = pending.pop()
+        order.append(part)
+        if (part.kind == "un" and part.text == "not ") or (
+            part.kind == "bin" and part.text in ("and", "or")
+        ):
+            pending.extend(part.args)
+    choices: dict[int, tuple[Expr, int, Expr, int]] = {}
+    for part in reversed(order):
+        if part.kind == "un" and part.text == "not ":
+            yes, pos, no, neg = choices[id(part.args[0])]
+            choices[id(part)] = no, neg, yes, pos
+        elif part.kind == "bin" and part.text in ("and", "or"):
+            left, lp, inv_left, ln = choices[id(part.args[0])]
+            right, rp, inv_right, rn = choices[id(part.args[1])]
+            yes = replace(part, args=(left, right))
+            pos = lp + rp
+            if ln + rn <= pos + 1:
+                no = Expr("bin", "or" if part.text == "and" else "and", (inv_left, inv_right))
+                neg = ln + rn
+            else:
+                no, neg = invert(yes), pos + 1
+            choices[id(part)] = yes, pos, no, neg
+        else:
+            inverse = invert(part)
+            choices[id(part)] = part, 0, inverse, int(inverse.kind == "un")
+    return choices[id(test)][0]
+
+
+def _logical_value(expr: Expr) -> Expr:
+    """Simplify boolean subexpressions while keeping the actual short-circuit value."""
+    if expr.kind == "un" and expr.text == "not ":
+        equivalent = _condition(expr)
+        if truth(equivalent) is equivalent:
+            return equivalent
+    elif expr.kind == "bin" and expr.text in ("and", "or"):
+        left, right = map(_logical_value, expr.args)
+        if left is not expr.args[0] or right is not expr.args[1]:
+            return replace(expr, args=(left, right))
+    return expr
+
+
 def _group(
     items: list[Statement],
     volatile: set[str],
@@ -162,22 +212,9 @@ def _group(
             s.start = result[-1].start
             s.rhs = (result.pop().rhs[0].single(),)
         if s.kind in ("if", "while", "repeat"):
-            test = s.rhs[0]
-            if (
-                test.kind == "un"
-                and test.text == "not "
-                and test.args[0].kind == "bin"
-                and test.args[0].text in ("and", "or")
-                and any(x.kind == "un" and x.text == "not " for x in test.args[0].args)
-            ):
-                sub = test.args[0]
-                s.rhs = (
-                    Expr(
-                        "bin",
-                        "and" if sub.text == "or" else "or",
-                        tuple(invert(x) for x in sub.args),
-                    ),
-                )
+            s.rhs = (_condition(s.rhs[0]),)
+        elif not historical and s.kind in ("assign", "return"):
+            s.rhs = tuple(_logical_value(e) for e in s.rhs)
         result.append(s)
     items[:] = result
 
@@ -246,6 +283,18 @@ def simplify(
                 visit(stmt.body, join)
             if stmt.other:
                 visit(stmt.other, join)
+        if (
+            follow
+            and follow.dest is not None
+            and body
+            and body[-1].kind == "goto"
+            and body[-1].dest == follow.dest
+        ):
+            # An arm already flows to the join after the containing if.
+            body.pop()
+            counts[follow.dest] -= 1
+            if not counts[follow.dest]:
+                consumed.add(follow.dest)
         if follow and follow.dest is not None and counts[follow.dest]:
             body.append(follow)
         else:
@@ -255,6 +304,13 @@ def simplify(
             if follow and follow.dest is not None and body[-1] is not follow:
                 counts[follow.dest] = 0
         _diamonds(body, counts, folder, follow)
+        # A fallback can itself end in a short circuit (e.g. a and b
+        # or read() or default). Folding that inner assignment exposes
+        # the enclosing diamond at the next label.
+        before = len(body)
+        _group(body, folder.captured, named, historical, retained)
+        if len(body) < before:
+            _diamonds(body, counts, folder, follow)
         if follow and follow.dest is not None:
             if body and body[-1] is follow:
                 body.pop()
@@ -262,7 +318,6 @@ def simplify(
                 consumed.add(follow.dest)
         if consumed:
             body[:] = [s for s in body if s.kind != "label" or s.dest not in consumed]
-        _group(body, folder.captured, named, historical, retained)
 
     visit(items)
     return {

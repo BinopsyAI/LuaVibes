@@ -392,3 +392,171 @@ def test_debug_suffixes_do_not_consume_two_local_slots(compiler: Compiler) -> No
     result = reconstruct(original)
     assert "local function f95(" in result.source
     assert compare_chunks(original, c.compile(result.source)).passed
+
+
+def test_guarded_call_saves_callee_and_left_to_right_arguments(compiler: Compiler) -> None:
+    plain = compiler.compile("return function(a,b) return test(1,a or 3,b or 6) end")
+    simple = reconstruct(plain)
+    assert "return test(1, arg1 or 3, arg2 or 6)" in simple.source
+    assert compare_chunks(plain, compiler.compile(simple.source)).status == "exact"
+    program = """
+local stamp = 15
+local function other(...) print("other", ...) end
+local function initial(...) print("initial", ...) end
+local callback = initial
+local function flip(k)
+  print("flip", k, stamp)
+  stamp=stamp+10
+  callback=other
+  return k,nil,k
+end
+local function run(a,b)
+  callback=initial
+  callback(stamp, a or flip(1), stamp, b or flip(2))
+end
+run(true,false)
+run(false,false)
+run(nil,3)
+"""
+    vm = runtime(compiler)
+    r = reconstruct(compiler.compile(program))
+    assert execute(vm, program.encode()) == execute(vm, r.source.encode())
+
+
+def test_boolean_result_separate_from_truth_context(compiler: Compiler) -> None:
+    src = """
+local function valid(a,b)
+  return a and b and not (not (0<=a) or not (0<=b)) and b<=255
+end
+print(valid(nil,2),valid(false,4),valid(0,0),valid(2,300))
+local function seen(x) print("effect",x) return x end
+local function check(x)
+  if not (seen(x)~="a" and seen(x)~="b") then print("match") end
+  return not(not x), x and seen(x)
+end
+print(check(nil))
+print(check(false))
+print(check("b"))
+print(check(6))
+"""
+    vm = runtime(compiler)
+    c = compiler.compile(src)
+    r = reconstruct(c)
+    assert execute(vm, src.encode()) == execute(vm, r.source.encode())
+
+
+def test_captured_table_assignment_to_function(compiler: Compiler) -> None:
+    src = "local m={} m.run=function(x) return m[x] end return m"
+    c = compiler.compile(src)
+    r = reconstruct(c)
+    assert ".run = function(" in r.source
+    assert compare_chunks(c, compiler.compile(r.source)).status == "exact"
+    program = """
+local saved
+local env=setmetatable({}, {__newindex=function(t,k,v)
+  print(k,type(v))
+  saved = v
+end})
+local function value(x) print("argument",x) return x end
+env.run = function(k) return env[k] end
+env={answer=42}
+print(saved(value("answer")))
+"""
+    r = reconstruct(compiler.compile(program))
+    assert execute(runtime(compiler), program.encode()) == execute(
+        runtime(compiler), r.source.encode()
+    )
+
+
+@pytest.mark.parametrize("kind", NATIVE_JIT)
+def test_empty_jit_template_consumed_by_method(kind: str) -> None:
+    from luadec.jit.reader import JitPrototype, Table
+
+    c = Compiler("luajit", kind, "strip")
+    try:
+        c.provenance()
+    except OSError:
+        pytest.skip("optional LuaJIT compiler")
+    original = c.compile("return obj:send(1,2,{field=x})")
+    assert isinstance(original.main, JitPrototype)
+    pos = next(idx for idx, obj in enumerate(original.main.objects) if isinstance(obj, Table))
+    # A writer can omit nil-valued hash reservations in a TDUP template.
+    original.main.objects[pos] = Table((), ())
+    result = reconstruct(original)
+    assert result.source == "return obj:send(1, 2, {field = x})"
+    assert compare_chunks(original, c.compile(result.source)).passed
+
+
+def test_nested_records_and_long_call_layout(compiler: Compiler) -> None:
+    records = ",".join("{code=" + str(i) + ",data={15,16,17}}" for i in range(45))
+    args = ",".join(map(str, range(1, 72)))
+    src = "local t={a={" + records + "},b=3} print(" + args + ") print(t.a[45].code)"
+    c = compiler.compile(src)
+    r = reconstruct(c)
+    assert max(map(len, r.source.splitlines())) < 180
+    assert r.source_map and len(r.source_map["lines"]) == len(r.source.splitlines())
+    assert r.source == reconstruct(c, source_map=False).source
+    assert execute(runtime(compiler), src.encode()) == execute(runtime(compiler), r.source.encode())
+
+
+def test_wide_module_uses_recorded_local_names() -> None:
+    c = Compiler("target", "5.1.5", "debug")
+    src = "\n".join(f"local function method{i}() return {i} end" for i in range(170))
+    src += "\nreturn method169"
+    data = c.compile(src)
+    r = reconstruct(data)
+    assert "local function method169(" in r.source and "slots_0[" not in r.source
+    assert compare_chunks(data, c.compile(r.source)).passed
+
+
+def test_unwritten_nil_return_preserves_debug_binding() -> None:
+    c = Compiler("target", "5.1.5", "strip")
+    raw = c.compile("return function(x) return nil end")
+    result = reconstruct(raw)
+    assert (
+        "return nil" in result.source
+        and compare_chunks(raw, c.compile(result.source)).status == "exact"
+    )
+    named = Compiler("target", "5.1.5", "debug").compile("return function(x) local y return y end")
+    assert "return y" in reconstruct(named).source
+
+
+def test_nested_fallback_and_early_exit(compiler: Compiler) -> None:
+    source = """
+local function probe(x) print('touched',x) return x end
+local function choose(enabled,flag,default)
+   local value=enabled and flag and probe(flag) or probe(default) or 'empty'
+   print(value)
+end
+choose(true,'chosen',false)
+choose(true,false,nil)
+choose(false,'skip',23)
+"""
+    original = compiler.compile(source)
+    result = reconstruct(original)
+    vm = runtime(compiler)
+    assert execute(vm, source.encode()) == execute(vm, result.source.encode())
+
+
+def test_grouped_forward_guards_have_no_invented_offsets() -> None:
+    from luadec.decompiler.ast import Expr, Statement
+    from luadec.decompiler.structure import forward_skips
+
+    jump = Statement("goto", 0, dest=100)
+    body = [
+        Statement("assign", i, (Expr("name", f"x{i}"),), (Expr("literal", "1"),))
+        for i in range(1, 18)
+    ]
+    code = forward_skips([jump, *body, Statement("label", 18, dest=100)], "skip")
+    assert len(code) == 3
+    assert code[1].kind == "if" and code[1].body == body
+    assert code[1].pc < 0
+
+
+def test_long_declaration_groups_preserve_variable_order() -> None:
+    from luadec.decompiler import _local_lines
+
+    names = [f"observed_value_{i}" for i in range(42)]
+    lines = _local_lines(names)
+    assert len(lines) > 1 and all(len(s) <= 96 for s in lines)
+    assert [v for line in lines for v in line.removeprefix("local ").split(", ")] == names

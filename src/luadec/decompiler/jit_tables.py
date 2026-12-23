@@ -4,8 +4,48 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+from ..analysis import SSA
 from ..chunk.prototype import Prototype
 from .ast import Expr
+
+
+def empty_arguments(p: Prototype, ssa: SSA) -> set[int]:
+    """Find empty TDUPs used solely for straight-line named argument fields.
+
+    A dump can omit the placeholder hash slots of dynamic fields. A single
+    fixed call must consume the fresh table after those writes. Do not
+    assume the same for a local table, a computed key or a later mutation.
+    """
+    result = set()
+    code = ssa.cfg.code
+    for pc, template in p.templates.items():
+        if template:
+            continue
+        reg = code[pc].a
+        value = ssa.writes[pc].get(reg)
+        if value is None:
+            continue
+        uses = ssa.uses.get(value, [])
+        if len(uses) < 2 or any(ssa.cfg.owner[k] != ssa.cfg.owner[pc] or k <= pc for k in uses):
+            continue
+        call = code[uses[-1]]
+        start = call.a + 1 + p.call_gap
+        if (
+            call.name not in ("CALL", "TAILCALL")
+            or not start <= reg < start + call.b - 1
+            or any(t >= uses[-1] for t in uses[:-1])
+        ):
+            continue
+        if all(
+            op.name == "SETTABLE"
+            and op.a == reg
+            and op.c != reg
+            and op.b >= op.rk_base
+            and isinstance(p.constants[op.b - op.rk_base], bytes)
+            for op in (code[k] for k in uses[:-1])
+        ):
+            result.add(pc)
+    return result
 
 
 def place_constants(p: Prototype, pc: int, table: Expr, offset: int | None = None) -> Expr:

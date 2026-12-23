@@ -61,11 +61,13 @@ def forward_skips(
     """Guard the intervening statements of non-local forward edges."""
     out: list[Statement] = []
     pending: set[int] = set()
+    guard: Statement | None = None
     test = Expr("un", "not ", (Expr("name", flag),))
     for s in items:
         if s.kind in ("goto", "label") and s.dest is None:
             raise ReconstructionError("missing destination for a forward transfer")
         if s.kind == "label" and s.dest is not None:
+            guard = None
             pending.discard(s.dest)
             text = f"if {flag} == {number(s.dest)} then {flag} = nil end"
             out.append(Statement("raw", s.pc, rhs=(Expr("raw", text),)))
@@ -82,11 +84,20 @@ def forward_skips(
             s.other = forward_skips(s.other, flag, number)
             if escaping and s.kind in ("for", "forin", "while", "repeat"):
                 s.body.append(
-                    Statement(
-                        "if", s.pc, rhs=(Expr("name", flag),), body=[Statement("break", s.pc)]
-                    )
+                    Statement("if", -1, rhs=(Expr("name", flag),), body=[Statement("break", -1)])
                 )
-        out.append(Statement("if", s.pc, rhs=(test,), body=[s]) if pending else s)
+        if pending:
+            # No intervening transfer can change the private flag. Use
+            # a single guard for the maximal consecutive run and end it
+            # before a label or immediately after any possible transfer.
+            if guard is None:
+                guard = Statement("if", -1, rhs=(test,))
+                out.append(guard)
+            guard.body.append(s)
+            if jumps or s.kind in ("break", "return"):
+                guard = None
+        else:
+            out.append(s)
         pending.update(escaping)
     return out
 

@@ -111,6 +111,12 @@ The [version guide](versions.md) describes the separate reference toolchains and
 - The [dialect checks](dialects.md) include real LNUM and LuaJIT dumps and a synthetic compact Lua 5.4 preamble. The ordinary PUC-Lua grid remains a separate release requirement.
 - The focused regression programs use high register numbers, long debug lifetimes, live phi inputs at a final instruction, unreachable closures, threaded loop exits, and variable-length result lists. `tools/edge_programs.py` generates wide assignments with nil holes to expose truncation or re-evaluation.
 
+## Reconstruction review
+
+`tests/regression/test_output_review.py` compares generated programs with the pinned compilers and checks behavior on local examples. Cases cover predicate order, loop latches, reusing a captured variable, mixed table fields, open calls, large constant pools, empty parameter scopes, and individual source-map anchors. The suite also tests direct field assignments whose closures capture the destination table. `tests/regression/test_structural_evidence.py` includes negative controls for shifted or closed open lists, argument counts, swapped multiple-result widths and modifications to a packed result.
+
+These checks cannot recover original names from stripped programs or prove semantic equivalence. A pair of dumps can agree on counts while differing in operand order, branch polarity or target identity. Inspect the listing alongside the source, particularly around conditional writes, helper calls and closure boundaries.
+
 ## Portable example archive
 
 The [edge-case walkthrough](edge-cases.md) identifies individual instruction sequences, expected outputs and failure modes.

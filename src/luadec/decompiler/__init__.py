@@ -172,6 +172,17 @@ def _nested_names(items: list[Statement]) -> set[str]:
     return refs
 
 
+def _local_lines(names: list[str]) -> list[str]:
+    """Group hoisted declarations without moving or reordering initializers."""
+    lines: list[str] = []
+    for name in names:
+        if not lines or len(lines[-1]) + len(name) + 2 > 96:
+            lines.append("local " + name)
+        else:
+            lines[-1] += ", " + name
+    return lines
+
+
 def _declare_loops(
     items: list[Statement], jumps: bool, order: dict[str, str], separate: set[str]
 ) -> None:
@@ -185,9 +196,9 @@ def _declare_loops(
                 pos = 1
             local = _declare(s.body, s.locals, declared, jumps, order, separate)
             if local:
-                s.body.insert(
-                    pos, Statement("raw", s.pc, rhs=(Expr("raw", "local " + ", ".join(local)),))
-                )
+                s.body[pos:pos] = [
+                    Statement("raw", s.pc, rhs=(Expr("raw", line),)) for line in _local_lines(local)
+                ]
         _declare_loops(s.body, jumps, order, separate)
         _declare_loops(s.other, jumps, order, separate)
 
@@ -274,7 +285,7 @@ def _declarations(
         separate,
     )
     if top:
-        prelude.append("local " + ", ".join(top))
+        prelude.extend(_local_lines(top))
     return prelude
 
 
@@ -674,7 +685,7 @@ def _reconstruct(
             historical=bool(p.stack_version),
             jit_dead=dead if original.is_jit else frozenset(),
         )
-        lift.folder.guarded_methods(items)
+        lift.folder.guarded_calls(items)
         if p.stack_version:
             from ..stack.source import fold_guards
 

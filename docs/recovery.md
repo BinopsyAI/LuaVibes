@@ -68,6 +68,8 @@ The array `lines` has one entry per physical output line, including annotations,
 | `line_origin` | `input`, `symbols` or `null` |
 | `related_pcs` | Additional native locations such as a relocated LuaJIT return |
 
+Long tables and argument lists can include additional `field` or `argument` rows. Each inline closure keeps its own child map. A `guard` row represents generated control flow, so it carries no native PC. A table allocated before a short-circuit argument can be emitted later at its list fill. In that case `related_pcs` records the earlier allocation.
+
 A statement can combine multiple operations. The anchor and span aid navigation. They do not assign each output token to a unique instruction. Purely generated lines have no instruction offset. LuaJIT maps refer to the native dump, including when a single native instruction expanded into several internal operations.
 
 To look up line 4 in an error report, check the file hash first.
@@ -92,7 +94,7 @@ Line numbers, local names, error messages and stack traces may change. If an app
 
 ## Selected functions and suggestions
 
-`--function main.0` preserves all child bodies needed by that function. An exported function with upvalues takes the values through a separate factory. The source map retains the original path and offset. The verifier checks the recompiled child inside that factory. A match says nothing about the original captured values. `--infer-names` can annotate an unnamed slot with a candidate derived from local def-use evidence. In the source map, `inferred_names` is separate from imported debug metadata. See [function selection and inspection](inspection.md).
+`--function main.0` preserves all child bodies needed by that function. An exported function with upvalues takes the values through a separate factory. The source map retains the original path and offset. The verifier checks the recompiled child inside that factory. A match says nothing about the original captured values. `--infer-names` can annotate an unnamed slot with a candidate derived from local def-use evidence. LuaDec checks which definitions still have visible bindings after expression folding. It withholds suggestions when the evidence disappeared or the same name would label unrelated definitions. In the source map, `inferred_names` is separate from imported debug metadata. See [function selection and inspection](inspection.md).
 
 The `--luau --dec` source backend uses the original dump's PC positions and matches the language revision for compiler checks. It can introduce aliases for `table.pack` and `table.unpack` to preserve open results across a delayed function lookup. When several Luau creation sites reference the same captured closure constant, a generated factory can use `rawequal` to compare snapshots. The first instance is cached. A different capture produces a new instance. The standard-helper warning and strict refusal apply. For a Luau comparison, an unused numeric initializer may disappear if it has no data-flow use, capture or other live reference. This is recorded as `unused_number_loads`. The exact grade still requires native field equality. See [versions and limits](versions.md).
 

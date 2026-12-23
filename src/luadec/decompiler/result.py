@@ -77,6 +77,8 @@ class LineMap:
         p = self.lift.p
         pc = s.pc
         start, last = s.start, s.last
+        if pc < 0 and role in ("if", "break"):
+            role = "guard"
         if role in ("delimiter", "raw", "do", "repeat"):
             pc = -1
         elif role in ("end", "until"):
