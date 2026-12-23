@@ -24,7 +24,7 @@ def sources(archive: Path, root: Path) -> None:
             if not member.isfile():
                 continue
             parts = Path(member.name).parts
-            if len(parts) < 3 or parts[1] not in ("src", "include") or ".." in parts:
+            if len(parts) < 3 or parts[1] not in ("src", "include", "clients") or ".." in parts:
                 continue
             path = root.joinpath(*parts[1:])
             if path.suffix not in (".c", ".h"):
@@ -51,7 +51,8 @@ def builds(all_targets: bool) -> list[tuple[str, Target]]:
 
 
 def tools_for(version: str) -> tuple[str, ...]:
-    return ("luac", "lua") if version.startswith("5.0") else ("luac",)
+    # The original 3.2 compiler is excluded from generated comparisons.
+    return ("luac",) if version == "3.2" else ("luac", "lua")
 
 
 def matches(version: str, t: Target) -> bool:
@@ -106,12 +107,22 @@ def build(version: str, t: Target, archive: Path, force: bool) -> None:
             core += sorted(p.relative_to(root) for p in (root / "src/lib").glob("*.c"))
         with (out / "build.log").open("wb") as log:
             for part in tools_for(version):
+                base = root / ("clients" if version < "3.1" and part == "lua" else "src")
+                options = flags.copy()
                 files = sorted(
-                    p.relative_to(root)
-                    for p in (root / "src" / part).glob("*.c")
-                    if p.name != "stubs.c"
+                    p.relative_to(root) for p in (base / part).glob("*.c") if p.name != "stubs.c"
                 )
-                command: list[str | Path] = [*flags, *core, *files, "-lm", "-o", out / part]
+                if part == "lua" and version < "5.0":
+                    files.extend(sorted(p.relative_to(root) for p in (base / "lib").glob("*.c")))
+                    options.append("-DPOSIX" if version == "2.4" else "-D_POSIX_SOURCE")
+                    if version == "2.4":
+                        # Modern libc makes stdin/stdout nonconstant. Move only
+                        # these I/O initializers to the test interpreter's open call.
+                        lib = base / "lib/iolib.c"
+                        text = lib.read_bytes().replace(b"*in=stdin, *out=stdout;", b"*in, *out;")
+                        init = b"void iolib_open (void)\n{"
+                        lib.write_bytes(text.replace(init, init + b"\n  in=stdin; out=stdout;"))
+                command: list[str | Path] = [*options, *core, *files, "-lm", "-o", out / part]
                 result = subprocess.run(
                     command, cwd=root, stdout=log, stderr=subprocess.STDOUT, timeout=150
                 )
