@@ -201,6 +201,8 @@ def windows(p: Prototype, ssa: SSA) -> Iterator[Window]:
                 continue
         if p.native_pcs and p.native_pcs[pc] == p.native_pcs[at]:
             name += ".sharedPC"
+        if op.semantic == "GETTABLE" and p.native_pcs and p.native_pcs[at] in p.import_pcs:
+            name += ".import"
         pool_order = False
         if (
             op.semantic in COMPARE

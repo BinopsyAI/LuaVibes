@@ -152,9 +152,11 @@ def _program(c: Chunk, explicit: str | Path | None) -> Path:
     raise _Failure("unavailable", f"no compiler for {_profile(c)}, use --compiler PATH")
 
 
-def _feedback12(chunk: LuauChunk) -> bool:
+def _feedback_flag(chunk: LuauChunk) -> bool:
     # Cost zero is still an explicitly stored inlining cost.
-    return chunk.revision == 12 and any(p.feedback or p.cost is not None for p in chunk.prototypes)
+    return chunk.revision in (12, 13) and any(
+        p.feedback or p.cost is not None for p in chunk.prototypes
+    )
 
 
 def _compile(
@@ -189,7 +191,7 @@ def _compile(
         if program.name in ("compile", "compile.exe"):
             flag = PROFILES[luau.revision][1]
             cmd = [str(program), str(optimization), debug, str(coverage), *([flag] if flag else [])]
-            if _feedback12(luau):
+            if _feedback_flag(luau):
                 cmd.append("LuauEmitCallFeedback")
         else:
             cmd = [str(program), "--binary", f"-O{optimization}", "-g" + debug, "-"]
@@ -829,8 +831,8 @@ def verify(
                         if result.status == "exact":
                             break
             result.details["optimization"], result.details["coverage"] = chosen
-            if luau.revision == 12 and program.name in ("compile", "compile.exe"):
-                result.details["call_feedback"] = _feedback12(luau)
+            if luau.revision in (12, 13) and program.name in ("compile", "compile.exe"):
+                result.details["call_feedback"] = _feedback_flag(luau)
         return Verification(result.status, result.message, selected, result.details)
     except _Failure as exc:
         details = {}

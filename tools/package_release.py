@@ -102,9 +102,12 @@ source distribution. Run the example disassembly from that directory.
     luadec --html tests/fixtures/chunks/ppc64-5.5-debug.luac -o example.html
     luadec --luau --dec tests/fixtures/luau/v14-shared.luac
     luadec --functions tests/fixtures/legacy/ppc64-5.0.3-debug.luac
+    luadec --patterns tests/fixtures/chunks/ppc64-5.5-debug.luac
+    luadec --pattern-catalog gt.calls --pattern-profile "Lua 5.4"
 
 Open example.html in a browser for the offline explorer. See docs/inspection.md
-for graphs, references, symbol export and function selection, docs/assembly.md
+for graphs, references, symbol export and function selection. See docs/patterns.md
+for compiler evidence and alternative source forms, docs/assembly.md
 for byte-preserving listings and docs/versions.md for historical and Luau formats.
 Open {PREFIX}-research.html to search the project survey offline. Its external
 links lead to source hosts when selected. The reference archives and private
@@ -222,6 +225,7 @@ def main() -> None:
         products.append(samples)
     for label, report in (
         ("matrix", REPORT),
+        ("patterns", ARTIFACTS / "validation/patterns.json"),
         ("releases", ARTIFACTS / "validation/releases.json"),
         ("upstream", ARTIFACTS / "validation/upstream.json"),
         ("dialects", ARTIFACTS / "validation/dialects.json"),

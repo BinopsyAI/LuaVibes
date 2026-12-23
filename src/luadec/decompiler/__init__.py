@@ -363,6 +363,7 @@ def reconstruct(
     whole = chunk
     compiler_profile = profile(chunk) if use_patterns and table is None else None
     decisions: list[Evidence] = []
+    rejected: list[Evidence] = []
     root, proto = resolve(chunk, function)
     standalone = root != "main"
     if standalone:
@@ -548,6 +549,7 @@ def reconstruct(
         flat = lift.run()
         origin_path = luau_paths.get(path, root + path[4:])
         decisions.extend(lift.guidance.evidence(p, origin_path))
+        rejected.extend(m.evidence(p, origin_path) for m in lift.guidance.conflicts)
         if lift.helper:
             helpers.add(path)
         wrapped.update(f"{path}.{n}" for n in lift.wrapped_children)
@@ -770,9 +772,11 @@ def reconstruct(
             rows = annotations + rows
     result_map = make_map(whole, text, rows, issues, root=root) if source_map else None
     evidence = tuple(dict.fromkeys(decisions))
-    if evidence and result_map is not None:
+    conflicts = tuple(dict.fromkeys(rejected))
+    if (evidence or conflicts) and result_map is not None:
         result_map["compiler_profile"] = compiler_profile
-        result_map["pattern_evidence"] = [asdict(fact) for fact in evidence]
+        result_map["pattern_evidence"] = [fact.as_dict() for fact in evidence]
+        result_map["pattern_conflicts"] = [fact.as_dict() for fact in conflicts]
     if infer_names and result_map is not None:
         result_map["inferred_names"] = [asdict(h) for h in hints]
     if standalone and result_map is not None:
@@ -797,6 +801,7 @@ def reconstruct(
         capture_table,
         tuple(hints),
         evidence,
+        conflicts,
     )
     if strict:
         outcome.require_strict()

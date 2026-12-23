@@ -55,6 +55,8 @@ def expressions(version: str, jit: bool, luau: int) -> Iterator[Probe]:
         arithmetic["idiv"] = "//"
     if (not (jit or luau) and version >= "5.3") or (jit and version == "2.1"):
         arithmetic.update(band="&", bor="|", bxor="~", shl="<<", shr=">>")
+    if jit and version == "2.1":
+        arithmetic["sar"] = "~>>"
     comparisons = {"gt": ">", "ge": ">=", "lt": "<", "le": "<=", "eq": "==", "ne": "~="}
     for tag, op in (arithmetic | comparisons | {"index": "[]"}).items():
         topic = "comparison" if tag in comparisons else "access" if tag == "index" else "allocation"
@@ -247,6 +249,9 @@ def probes(version: str, *, jit: bool = False, luau: int = 0) -> Iterator[Probe]
         "pair": "return X,F()",
         "last": "return X,(F())",
         "args": "return F(X,G())",
+        "args-fixed": "return (F(X,G()))",
+        "open-forward": "return X,F(G())",
+        "one-forward": "return X,(F(G()))",
         "list": "return {1,F()}",
         "list-fixed": "return {1,(F())}",
         "literal": "return true",
@@ -303,9 +308,19 @@ def probes(version: str, *, jit: bool = False, luau: int = 0) -> Iterator[Probe]
         yield Probe("jit.cdata", "literal", "return 123456789LL,42ULL,3i")
         yield Probe("jit.template", "constructor", 'return {1,X,3,k="s",...}')
         if version == "2.1":
-            yield Probe("jit.logical-shift", "immediate", "return X ~>> 3")
+            yield Probe("jit.arithmetic-shift", "immediate", "return X ~>> 3")
             yield Probe("jit.optional", "short-circuit", "return X?.y ?? 3")
     if luau:
+        yield Probe("luau.feedback-fixed", "arity", "return function() return (F()) end")
+        yield Probe("luau.feedback-open", "arity", "return function() return F() end")
+        yield Probe("luau.vararg-builtin", "dispatch", "return math.abs(...)")
+        yield Probe("luau.binary-builtin", "dispatch", "return math.max(X,Y)")
+        yield Probe("luau.ternary-builtin", "dispatch", "local a,b,c=...\nreturn math.clamp(a,b,c)")
+        yield Probe(
+            "luau.alias-closure",
+            "closure",
+            "local function make() return function() return 1 end end\nreturn make(),make()",
+        )
         yield Probe("luau.type", "annotation", "local n: number = 6\nreturn n")
         yield Probe("luau.continue", "loop", "for i=1,5 do if X then continue end F(i) end")
         yield Probe("luau.augment", "assignment", "local x = X\nx += Y\nreturn x")

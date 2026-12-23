@@ -190,7 +190,7 @@ def check(revision: int) -> dict[str, Any]:
     seen: set[str] = set()
     for name, source in examples(revision).items():
         for options in OPTIONS:
-            for feedback in [False, True] if revision == 12 else [False]:
+            for feedback in [False, True] if revision in (12, 13) else [False]:
                 try:
                     raw, expected = compile_program(revision, source, options, feedback=feedback)
                     if assemble(assembly(raw, version="luau")) != raw:

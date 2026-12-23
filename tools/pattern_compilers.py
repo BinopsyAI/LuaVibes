@@ -147,7 +147,7 @@ class Compiler:
         return result
 
 
-def compilers() -> Iterator[Compiler]:
+def native_compilers() -> Iterator[Compiler]:
     """Include debug and stripped output, plus explicit Luau optimizer configurations."""
     for version, target in build_legacy.builds(False):
         if version != "3.2":
@@ -163,8 +163,28 @@ def compilers() -> Iterator[Compiler]:
             yield Compiler("luajit", name, mode)
     for rev, (tag, _) in build_luau.PROFILES.items():
         for opt, debug, cover in ((0, 0, 0), (1, 0, 0), (2, 0, 0), (1, 2, 0), (1, 1, 2), (2, 2, 1)):
-            for fb in (False, True) if rev == 12 else (False,):
+            for fb in (False, True) if rev in (12, 13) else (False,):
                 mode = f"O{opt}g{debug}c{cover}" + ("fb" if fb else "")
                 yield Compiler(
                     "luau", tag, mode, revision=rev, options=(opt, debug, cover), feedback=fb
                 )
+
+
+def cross() -> Iterator[Compiler]:
+    for release, target in build_legacy.builds(True):
+        if release == "3.2" or target.name == ("x86" if release == "2.4" else "x86_64"):
+            continue
+        for mode in modes(release):
+            yield Compiler("legacy", release, mode, target.name)
+    for mode in ("debug", "strip"):
+        for arch in TARGETS:
+            for release, _ in RELEASES.values():
+                yield Compiler("target", release, mode, arch)
+        for name, target in build_dialects.CROSS_JIT.items():
+            yield Compiler("luajit", name, mode, target.name)
+
+
+def compilers() -> Iterator[Compiler]:
+    """Every configured producer, including cross-built versions of the same release."""
+    yield from native_compilers()
+    yield from cross()

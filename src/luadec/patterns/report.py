@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import asdict
 
 from ..chunk.prototype import Chunk
 from ..decompiler import reconstruct
@@ -19,6 +18,8 @@ from .signatures import profile
 # A statement about a compiler pair does not establish a particular history
 # for the user's file. Keep source alternatives separate from VM semantics.
 NOTES = {
+    "dotted": "The compiler used its dedicated field lookup form.",
+    "indexed": "The compiler looked up a string key separately from the table expression.",
     "fold": "The compiler can produce this numeric load from a literal or a folded expression.",
     "field": "Dot access and a quoted string key can compile identically.",
     "add-negative": "Adding a negative integer and subtracting its magnitude can compile identically.",
@@ -85,11 +86,24 @@ def report(c: Chunk, listing: Record, decisions: tuple[Evidence, ...], *, whole:
             witnesses.update((probe, contrast))
         used = []
         for event in by_path[path]:
-            used.append(
-                asdict(event)
-                | dict(detail=" ".join(DECISIONS[x] for x in event.actions), level="reconstruction")
-            )
+            if event.actions:
+                used.append(
+                    event.as_dict()
+                    | dict(
+                        detail=" ".join(DECISIONS[x] for x in event.actions), level="reconstruction"
+                    )
+                )
+            else:
+                facts.append(
+                    event.as_dict()
+                    | dict(
+                        kind="layout",
+                        level="ambiguous",
+                        detail="The same register layout supports different source forms. LuaDec withheld this rule.",
+                    )
+                )
             witnesses.update((event.probe, event.contrast))
+        facts.sort(key=lambda row: row["pc"])
         frames.append(dict(path=path, observations=facts, decisions=used))
     return dict(
         schema="luadec.patterns.v1",
@@ -123,7 +137,8 @@ def compiler_patterns(
         reason = "inspection only"
     else:
         try:
-            decisions = reconstruct(chunk, function=function, source_map=False).pattern_evidence
+            recovered = reconstruct(chunk, function=function, source_map=False)
+            decisions = recovered.pattern_evidence + recovered.pattern_conflicts
         except LuaError as exc:
             reason = str(exc)
     whole = root == "main" and (children or not (p.children or getattr(p, "extras", None)))

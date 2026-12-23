@@ -213,7 +213,6 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--verify-timeout",
         type=float,
-        default=10,
         metavar="SECONDS",
         help="time limit for each compiler invocation (default: 10)",
     )
@@ -532,7 +531,9 @@ class _Run:
             use_patterns=not a.no_patterns,
         )
         if result.pattern_evidence:
-            receipt["pattern_evidence"] = [asdict(e) for e in result.pattern_evidence]
+            receipt["pattern_evidence"] = [e.as_dict() for e in result.pattern_evidence]
+        if result.pattern_conflicts:
+            receipt["pattern_conflicts"] = [e.as_dict() for e in result.pattern_conflicts]
         if a.infer_names:
             receipt["inferred_names"] = [asdict(h) for h in result.inferred_names]
             if result.inferred_names:
@@ -827,6 +828,8 @@ def main(argv: list[str] | None = None) -> int:
             return 1
     if args.pattern_profile is not None:
         cli.error("--pattern-profile requires --pattern-catalog")
+    if args.verify_timeout is None:
+        args.verify_timeout = 10
     commands.configure(args, cli)
     if args.input is None and isinstance(args.source_map, Path):
         args.input, args.source_map = args.source_map, True

@@ -63,3 +63,14 @@ def test_explorer_has_examples(pattern_bytes: dict[str, bytes]) -> None:
             row["probe"] in doc["patterns"]["probes"] for row in doc["frames"][0]["patterns"]
         )
         assert "connect-src 'none'" in html
+
+
+def test_filtered_catalog_does_not_report_global_counts(capsys) -> None:
+    assert main(["--pattern-catalog", "--pattern-profile", "Lua 5.4"]) == 0
+    text = capsys.readouterr().out
+    assert "across 1 profile\n" in text
+    assert main(["--pattern-catalog", "--pattern-profile", "Lua 5.4", "--json"]) == 0
+    counts = json.loads(capsys.readouterr().out)["profiles"]["Lua 5.4"]
+    assert f"{counts['compilations']:,} reference compilations" in text
+    with pytest.raises(SystemExit):
+        main(["--pattern-catalog", "--verify-timeout", "10"])

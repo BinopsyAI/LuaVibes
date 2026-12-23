@@ -199,3 +199,37 @@ def test_catalog_snapshots_are_independent() -> None:
         pattern_catalog(profile="Lua 1.0")
     with pytest.raises(LuaError, match="no compiler probes"):
         pattern_catalog("unrelated.unknown.example")
+
+
+def test_ambiguous_allocation_keeps_both_witnesses(pattern_bytes: dict[str, bytes]) -> None:
+    c = load(pattern_bytes["patch"])
+    r = reconstruct(c)
+    assert not r.pattern_evidence and len(r.pattern_conflicts) == 1
+    event = r.pattern_conflicts[0]
+    assert event.probe != event.contrast and event.actions == ()
+    assert r.source_map and r.source_map["pattern_conflicts"] == [event.as_dict()]
+    report = compiler_patterns(c)
+    skipped = [x for x in report["functions"][0]["observations"] if x["kind"] == "layout"]
+    assert len(skipped) == 1 and skipped[0]["level"] == "ambiguous"
+    assert all(key in report["probes"] for key in (event.probe, event.contrast))
+    assert not reconstruct(c, use_patterns=False).pattern_conflicts
+
+
+def test_luau_key_range_includes_auxiliary_word(pattern_bytes: dict[str, bytes]) -> None:
+    c = load_luau(pattern_bytes["brackets"])
+    event = reconstruct(c).pattern_evidence[0]
+    assert (event.first, event.pc, event.last) == (2, 4, 5)
+    obs = compiler_patterns(c)["functions"][0]["observations"]
+    assert any((row["pc"], row["last"]) == (4, 5) for row in obs)
+
+
+def test_suppressed_signatures_are_not_live():
+    from luadec.patterns.policy import policy
+
+    data = policy()
+    for meta in data["profiles"].values():
+        excluded = data["excluded"][meta["excluded"]]
+        entries = data["sets"][meta["rules"]]
+        assert not set(excluded).intersection(entries)
+        assert len(excluded) == meta["conflicts"]
+        assert all(left != right for left, right in excluded.values())

@@ -52,7 +52,7 @@ def _model(
         try:
             recovered = reconstruct(chunk, function=function, table=table, infer_names=infer_names)
             hints = [asdict(h) for h in recovered.inferred_names]
-            decisions = recovered.pattern_evidence
+            decisions = recovered.pattern_evidence + recovered.pattern_conflicts
             warnings = [asdict(d) for d in recovered.diagnostics if d.severity != "info"]
             source = recovered.source + "\n"
             if recovered.source_map:

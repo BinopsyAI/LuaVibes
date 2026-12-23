@@ -154,10 +154,12 @@ def program_matches(chunk: Chunk) -> Record:
 
 
 def catalog_text(doc: Record) -> str:
-    total = doc["total"]
     if not doc["query"]:
+        count = sum(record["compilations"] for record in doc["profiles"].values())
+        profiles = len(doc["profiles"])
         lines = [
-            f"{total['compilations']:,} reference compilations across {total['profiles']} profiles",
+            f"{count:,} reference compilations across {profiles} "
+            + ("profile" if profiles == 1 else "profiles"),
             "Profile                   Builds  Compilations   Rules  Conflicts",
         ]
         for label, row in doc["profiles"].items():

@@ -1,0 +1,103 @@
+# Reading compiler evidence
+
+A Lua chunk records a program after parsing, register assignment and any compile-time optimizations. Evidence can recover the operand order of an expression, show how many results a call produces, or explain why an earlier expression has disappeared. Even a complete instruction match generally leaves several possible source programs.
+
+## Start with one function
+
+```sh
+sample=tests/fixtures/chunks/ppc64-5.5-debug.luac
+luadec --patterns "$sample"
+luadec --patterns --json -f main.0 --no-children "$sample"
+luadec --html "$sample" -o study.html
+luadec --source-map recovered.map.json -o recovered.lua "$sample"
+luadec --no-patterns -o baseline.lua "$sample"
+```
+
+Use the **Patterns** tab in `study.html`. Each row links to an instruction and shows the pair of reference examples behind the observation. Select a row to inspect the native instruction and the recovered line. Use the filter to search the examples, a mnemonic or a decision. A complete match appears only for whole-program inspection.
+
+| Evidence | Interpretation |
+|---|---|
+| Encoding | An observable instruction or operand such as a fixed result count or arithmetic tag method. |
+| Ambiguous | A reference compiler can remove a distinction. The examples illustrate alternatives. An arbitrary numeric load alone cannot establish a particular folding history. |
+| Reconstruction | A rule affected the source emitted for this function. Names of generated locals remain synthetic. |
+| Complete program match | The decoded functions, instructions and typed pools agree with a reference output under the matching profile. This supplies possible sources, with no uniqueness claim. |
+
+Both the command line and the library perform static analysis. Only the separate build and validation tools require the pinned compilers. The ordinary CLI never runs a chunk. The optional `--verify` path compiles generated text and compares the emitted program.
+
+## Three examples
+
+### Recovering evaluation order
+
+```sh
+luadec --pattern-catalog gt.calls --pattern-profile 'Lua 5.4'
+```
+
+The source `return F() > G()` first evaluates `F()` and then `G()`. The compiler compares their results with `LT` in the opposite operand order. Simply printing `G() < F()` could reverse side effects. LuaDec checks the order in which the operands were produced, the comparison polarity and the surrounding control flow. When the evidence agrees, it emits `F() > G()`. It never converts `not (a < b)` to `a >= b`, which can change behavior for NaN or tag methods.
+
+### Identical operations can have different spellings
+
+```sh
+luadec --pattern-catalog constant --pattern-profile 'Lua 5.4'
+luadec --pattern-catalog immediate --pattern-profile 'Lua 4.0'
+luadec --pattern-catalog immediate --pattern-profile 'Lua 5.4'
+```
+
+In the 5.4 reference builds `return 42`, `return 6 * 7` and `return 17 + 25` give identical executable output. The decompiler returns the value `42`. It cannot infer which arithmetic was written.
+
+The 4.0 writer emits the same negative addition immediate for `X - 3` and `X + (-3)`. The 5.4 and 5.5 writers preserve more information. In those versions the companion `MMBINI` distinguishes subtraction from addition. A left shift can likewise use `SHRI` with a negated count and a left-shift tag method. The operands and tag determine the operation even for a count of zero.
+
+### When releases disagree
+
+```sh
+luadec --pattern-catalog gt.call-number.direct --pattern-profile 'Lua 5.1' --json
+luadec --pattern-catalog lt.number-call --pattern-profile 'Lua 5.1' --json
+```
+
+For `F() > 3` and `3 < F()`, the pinned 5.1.1 compiler can place the global name and numeric constant in the same order. The 5.1.5 compiler distinguishes them. The shared 5.1 header does not identify which patch release was used. A conflicting allocation rule is withheld. On supported profiles where the pool evidence is consistent, the rule requires first use at function entry. A previously interned constant is insufficient.
+
+## Use from Python
+
+```python
+from luadec import compiler_patterns, load, pattern_catalog, reconstruct
+
+chunk = load("tests/fixtures/chunks/ppc64-5.5-debug.luac")
+view = compiler_patterns(chunk)
+print(view["profile"], view["program"]["status"])
+for function in view["functions"]:
+    for item in function["observations"] + function["decisions"]:
+        print(function["path"], item["pc"], item["detail"])
+
+recovery = reconstruct(chunk)
+baseline = reconstruct(chunk, use_patterns=False)
+print(len(recovery.pattern_evidence), len(recovery.pattern_conflicts))
+example = pattern_catalog("gt.calls.direct", profile="Lua 5.4")
+print(example["probes"])
+```
+
+Use `load_luau` or `--luau` for Luau. `compiler_patterns` accepts `function` and `children` in the same way as other [inspection views](inspection.md). `pattern_catalog()` returns the profile summary, available topics and examples. A query accepts a topic, probe name, dotted prefix or the exact probe ID from an evidence record. With a query, `results` maps probe IDs to program fingerprints and compiler configurations. `producers` records the source pins, target, flags and optimizer options. `programs` contains the corresponding decoded frames, words or stack rows, native listings and constant pools.
+
+The chunk report uses `luadec.patterns.v1`. Native PC numbers in the report and source maps start at one. `first` and `last` bound the matched region, inclusive. `pc` identifies the instruction that consumes the matched operands. A Luau auxiliary word belongs to its owner. In `signature`, register numbers following `@` are offsets from the first input slot, so a pattern can match in a larger function. A report can include separate observations and decisions at the same PC.
+
+The source map and verification JSON include applied decisions under `pattern_evidence`. `pattern_conflicts` records matched layouts with incompatible examples. A program with no evidence can still be reconstructed normally. The source text is generated by the normal expression and statement emitter. Probe sources are for explanation only.
+
+## Profiles and limits
+
+- Compiler configurations span the [supported wire formats](versions.md), including early stack programs, Lua 5.0, the pinned 5.1 through 5.5 patch releases, both LNUM widths, LuaJIT FR1 and FR2, and Luau revisions 1 through 14 and experimental 100. Debug, stripped, optimization, coverage, and feedback variants are included where the compiler supports them.
+- Lua 2.5 and 3.0 share a wire profile. Lua 3.2 text and native numbers have separate profiles supplied by 3.2.1 and 3.2.2. The original 3.2 compiler is excluded for the reason in the [version guide](versions.md). The compact Lua 5.4 preamble is modeled using unchanged 5.4 instructions. A standalone chunk cannot uniquely determine its CPU.
+- Generated examples cover folding, instruction selection, allocation, call arity, short circuits, table initializers, branches, loops, captures and scope. Only a subset has active source rewrites. Experimental Luau 100 has observations only. Custom opcode tables and unprofiled numeric builds use the ordinary source recovery path.
+- A complete program fingerprint excludes container offsets and external debug tables. It includes function topology, signatures, frame sizes, executable capture descriptors, instruction operands, typed constants, LuaJIT object pools and extended Luau records. Stack relocations are resolved before comparison. Embedded historical line instructions remain part of the program. Pools distinguish floating-point bit patterns, signed zero, integers, booleans and byte strings.
+- Local rules use bounded instruction sequences and data flow. A binding decision requires the same register relationships as the calibration, single uses and no intervening join. Explicit debug lifetimes and mutable captures take precedence. A copied Luau binding can lose its wrapper only for a stable parameter or a single dominating initializer, without aliasing or writes through the capture.
+- Code generation is many-to-one. No probe set proves the absence of other sources. Treat [structural verification](recovery.md) as a weaker check than an exact match. Both grades have limits.
+
+## Rebuild and validate
+
+Build the [reference toolchains](build.md) first. The generator works offline using verified local compiler receipts. The generated resources in `src/luadec/patterns` ship in the wheel and source archive.
+
+```sh
+python tools/build_patterns.py --check -j 8
+python tools/check_patterns.py --all --training -j 8
+```
+
+Omit `--check` on the generator to regenerate the three JSON files. Use `--directory` for a separate comparison build. `rules.json` is the small runtime index. `catalog.json` stores the compiler configurations, probe texts and references to deduplicated programs. `programs.json` holds the full native records and is read only for explicit catalog queries. The catalog pins both other files by SHA-256.
+
+The validation tool separates the construction examples from independent source cases. It compares round trips with rules off and on using the same compiler and flags. It also compares output from a fixed set of local behavior programs. Only these trusted examples and their generated reconstructions go to a VM. The historical Luau inputs use the pinned 0.751 text runtime for behavioral checks. No firmware or user program is executed.

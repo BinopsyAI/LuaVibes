@@ -796,11 +796,21 @@ class Lifter:
                 n in ("GETFIELD", "GETTABUP") or (n == "SELF" and (bool(i.k) or self.v == "5.5"))
             )
             key = Expr("literal", str(c)) if n == "GETI" else self.rk(c, iskey)
+            value = self.field(base, key)
             if pc in self.guidance.brackets:
-                value = Expr("index", "[]", (base, key))
-                self.guidance.record(pc, "preserve-key")
-            else:
-                value = self.field(base, key)
+                eligible = value.kind == "field"
+                if self.p.stack_version and key.kind == "reg":
+                    # Early grammar preparation converts a folded string
+                    # key to a field after this step. Only an identifier
+                    # could actually have been written with dot syntax.
+                    window = self.guidance.sites[pc].span
+                    load = self.code[window.definitions[-1]]
+                    eligible = load.name == "LOADK" and bool(
+                        global_identifier(self.p.constants[load.bx], self.variant)
+                    )
+                if eligible:
+                    value = Expr("index", "[]", (base, key))
+                    self.guidance.record(pc, "preserve-key")
             if n == "SELF":
                 return Statement("self", pc, self.regs(a, a + 2, True), (value, base))
         elif n == "NEWTABLE":

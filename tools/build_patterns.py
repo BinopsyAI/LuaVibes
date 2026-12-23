@@ -53,20 +53,33 @@ CONTROLS = (
     ("literal", "constant.literal", "constant.product", "fold", True),
     ("literal", "constant.other", "constant.other-sum", "fold", True),
     ("key", "constructor.field", "constructor.key", "field", True),
+    ("key", "constructor.field", "constructor.key", "dotted", False),
+    ("key", "constructor.key", "constructor.field", "indexed", False),
     ("negative", "immediate.subtract", "immediate.negative", "add-negative", True),
     ("immediate", "immediate.subtract", "immediate.negative", "subtraction", False),
     ("immediate", "immediate.negative", "immediate.subtract", "addition", False),
     ("immediate", "immediate.sub-zero", "immediate.add-zero", "subtraction", False),
+    ("immediate", "immediate.add-zero", "immediate.sub-zero", "addition", False),
+    ("immediate", "limit.shr.0", "limit.shl.0", "right-shift", False),
     ("immediate", "immediate.commute", "immediate.add", "flipped-add", False),
     ("immediate", "shift.left", "shift.negative", "left-shift", False),
     ("immediate", "shift.negative", "shift.left", "right-shift", False),
     ("immediate", "shift.flipped", "shift.left", "left-literal", False),
+    ("immediate", "limit.shl.0", "limit.shr.0", "left-shift", False),
     ("tail", "idiom.tail", "call.adjust", "tail", False),
+    ("tail", "idiom.args", "idiom.args-fixed", "tail", False),
+    ("call", "idiom.open-forward", "idiom.one-forward", "open-call", False),
+    ("call", "idiom.one-forward", "idiom.open-forward", "one-call", False),
+    ("call", "luau.feedback-fixed", "luau.feedback-open", "one-call", False),
     ("call", "call.adjust", "idiom.tail", "one-call", False),
     ("call", "idiom.pair", "idiom.last", "open-call", False),
     ("arguments", "vararg.all", "vararg.fixed", "open-arguments", False),
     ("arguments", "vararg.fixed", "vararg.all", "one-argument", False),
     ("builtin", "idiom.math", "idiom.tail", "builtin", False),
+    ("builtin", "luau.builtin", "idiom.tail", "builtin", False),
+    ("builtin", "luau.binary-builtin", "idiom.tail", "builtin", False),
+    ("builtin", "luau.ternary-builtin", "idiom.tail", "builtin", False),
+    ("builtin", "luau.vararg-builtin", "idiom.tail", "builtin", False),
 )
 OBSERVE = {name for _, a, b, _, _ in CONTROLS for name in (a, b)}
 
@@ -170,8 +183,12 @@ def mine(compiler: Compiler) -> Run:
                     )
                 }
             if example.name in OBSERVE:
-                rows = native(c)["functions"][0]["instructions"]
-                observed[example.name] = {key for _, _, key in features(c, c.main, rows)}
+                functions = dict(c.main.walk())
+                observed[example.name] = {
+                    feature
+                    for fn in native(c)["functions"]
+                    for _, _, feature in features(c, functions[fn["path"]], fn["instructions"])
+                }
             if vote := training(c, example):
                 proposals.append((example, *vote))
         except Exception as exc:
@@ -264,23 +281,39 @@ def combine(runs: Iterator[Run]) -> tuple[bytes, bytes, bytes, Record]:
                 raise ValueError(f"contradictory observation {sig}")
         for signature, votes in run.votes.items():
             ballots[run.producer["profile"]][signature].extend(votes)
+    rejected: Record = {}
     sets: Record = {}
     for label in sorted({x["profile"] for x in producers.values()}):
         rules: Record = {}
-        conflicts = 0
+        conflicts: Record = {}
         for key, votes in sorted(ballots[label].items()):
             actions = {a for a, _, _ in votes}
             if len(actions) != 1:
-                conflicts += 1
+                # Keep a concrete counterexample pair for inspection.
+                # Disagreements are never executable recovery rules.
+                first, probe, _ = votes[0]
+                other = next(positive for action, positive, _ in votes if action != first)
+                conflicts[key] = [probe, other]
                 continue
             action = actions.pop()
             proof = sorted({(positive, negative) for _, positive, negative in votes if negative})
             if not any(action) or not proof:
                 continue
             rules[key] = [*action, *proof[0]]
-        profiles[label] = dict(rules=_intern(sets, rules), count=len(rules), conflicts=conflicts)
+        profiles[label] = dict(
+            rules=_intern(sets, rules),
+            count=len(rules),
+            conflicts=len(conflicts),
+            excluded=_intern(rejected, conflicts),
+        )
     policy = _lines(
-        dict(schema="luadec.rules.v1", profiles=profiles, sets=sets, signals=dict(signals))
+        dict(
+            schema="luadec.rules.v1",
+            profiles=profiles,
+            sets=sets,
+            signals=dict(signals),
+            excluded=rejected,
+        )
     )
     info = dict(
         profiles=len(profiles),

@@ -7,7 +7,6 @@ import argparse
 import concurrent.futures
 import json
 from collections import Counter
-from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -15,29 +14,14 @@ import build_dialects
 import build_legacy
 import build_luau
 import check_releases
-from check_legacy import modes
 from pattern_cases import FIXTURES, behaviors, independent, snapshots
-from pattern_compilers import Compiler, compilers
-from targets import ARTIFACTS, RELEASES, TARGETS, digest
+from pattern_compilers import Compiler, cross, native_compilers
+from targets import ARTIFACTS, TARGETS, digest
 from validate import execute, save_report, source_hashes
 
 from luadec import Chunk, Reconstruction, compare_chunks, compiler_patterns, reconstruct
 from luadec.patterns.policy import policy
 from luadec.patterns.signatures import profile
-
-
-def cross() -> Iterator[Compiler]:
-    for release, target in build_legacy.builds(True):
-        if release == "3.2" or target.name == ("x86" if release == "2.4" else "x86_64"):
-            continue
-        for mode in modes(release):
-            yield Compiler("legacy", release, mode, target.name)
-    for mode in ("debug", "strip"):
-        for arch in TARGETS:
-            for release, _ in RELEASES.values():
-                yield Compiler("target", release, mode, arch)
-        for name, target in build_dialects.CROSS_JIT.items():
-            yield Compiler("luajit", name, mode, target.name)
 
 
 def runtime(c: Compiler) -> list[str]:
@@ -172,12 +156,12 @@ def main() -> None:
     if args.jobs < 1:
         parser.error("jobs must be positive")
     revision = source_hashes()
-    host = {c.name: c for c in compilers()}
+    host = {c.name: c for c in native_compilers()}
     if snapshots(host) != FIXTURES.read_bytes():
         raise ValueError("reference fixtures differ from verified compilers")
     tasks = [(c, args.training) for c in host.values()]
     if args.all:
-        tasks.extend((c, False) for c in cross())
+        tasks.extend((c, args.training) for c in cross())
     with concurrent.futures.ProcessPoolExecutor(args.jobs) as pool:
         records = []
         for item in pool.map(run, tasks):

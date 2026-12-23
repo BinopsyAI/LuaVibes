@@ -56,6 +56,19 @@ luadec --assembly "$sample" | luadec --assemble - -o - | cmp "$sample" -
 
 The [research report](docs/research.md) and [catalog](docs/research/catalog.json) record the surveyed implementations, format references and integration decisions for 0.4.0. Run `python tools/research_catalog.py --html research.html` to browse the catalog offline.
 
+## Inspect compiler decisions
+
+```sh
+luadec --patterns "$sample"
+luadec --patterns --json "$sample" -o evidence.json
+luadec --pattern-catalog
+luadec --pattern-catalog gt.calls --pattern-profile "Lua 5.4"
+```
+
+The [compiler pattern database](docs/patterns.md) records pairs of source examples and the native programs emitted by the pinned compilers. The **Patterns** tab in the HTML explorer links the examples to matching instructions. A compiler can emit identical code for `return 42` and `return 6 * 7`. LuaDec keeps the resulting value and explains the ambiguity. A different pattern can preserve evidence of evaluation order, argument counts or a separate local binding.
+
+Source recovery uses the packaged rules by default. Compare `luadec --no-patterns "$sample"` with the normal result. Neither mode needs a compiler. Use `--verify` separately to compare the recovered code with a trusted compiler.
+
 ## Recovery checks
 
 Use a matching debug build to suggest names, generate a source map and ask a trusted compiler to check the reconstructed text.

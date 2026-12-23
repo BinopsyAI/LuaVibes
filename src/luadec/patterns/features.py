@@ -18,6 +18,7 @@ def features(c: Chunk, p: Prototype, rows: list[Record]) -> Iterator[tuple[int, 
         pc, name = j + 1, row["name"]
         if "owner" in row:
             continue
+        last = pc + int(c.is_luau and row.get("aux") is not None)
         constants = row.get("constants", ())
         k = constants[0] if len(constants) == 1 else -1
         value = p.constants[k] if 0 <= k < len(p.constants) else None
@@ -30,6 +31,15 @@ def features(c: Chunk, p: Prototype, rows: list[Record]) -> Iterator[tuple[int, 
                 yield pc, pc, "negative/ADDI"
             if name.startswith("GETDOTTED") and isinstance(value, bytes) and identifier(value):
                 yield pc, pc, "key/GETDOTTED"
+            if name == "GETTABLE" and j and rows[j - 1]["name"].startswith("PUSHCONSTANT"):
+                keys = rows[j - 1]["constants"]
+                if (
+                    len(keys) == 1
+                    and 0 <= keys[0] < len(p.constants)
+                    and isinstance(p.constants[keys[0]], bytes)
+                    and identifier(p.constants[keys[0]])
+                ):
+                    yield pc - 1, pc, "key/PUSHCONSTANT.GETTABLE"
             if name == "PUSHINDEXED" and j and rows[j - 1]["name"] == "PUSHSTRING":
                 keys = rows[j - 1]["constants"]
                 if (
@@ -44,7 +54,9 @@ def features(c: Chunk, p: Prototype, rows: list[Record]) -> Iterator[tuple[int, 
             mm = rows[j + 1]
             if mm["name"] == "MMBINI" and mm["a"] == row["b"]:
                 a, b = row["c"] - 127, mm["b"] - 127
-                relation = "same" if a == b else "negated" if a == -b else ""
+                relation = (
+                    "zero" if a == b == 0 else "same" if a == b else "negated" if a == -b else ""
+                )
                 if relation:
                     yield pc, pc + 1, f"immediate/{name}.MMBINI.{mm['c']}.{mm['k']}.{relation}"
         if name == "TGETS" and isinstance(p, JitPrototype):
@@ -57,16 +69,27 @@ def features(c: Chunk, p: Prototype, rows: list[Record]) -> Iterator[tuple[int, 
             and isinstance(value, bytes)
             and identifier(value)
         ):
-            yield pc, pc, "key/" + name
+            if name == "GETTABLEKS":
+                # A global access at O0 and an import at O1 use the
+                # same lookup word. Retain the base producer as evidence.
+                if (
+                    j >= 2
+                    and rows[j - 1]["name"] == "AUX"
+                    and rows[j - 2]["name"] in ("GETGLOBAL", "GETIMPORT")
+                    and rows[j - 2]["a"] == row["b"]
+                ):
+                    yield pc, last, "key/" + rows[j - 2]["name"] + "." + name
+            else:
+                yield pc, last, "key/" + name
         if name in ("TAILCALL", "CALLT", "CALLMT"):
             yield pc, pc, "tail/" + name
         if name in ("CALL", "CALLFB", "CALLM"):
             count = row["b"] if c.is_jit else row["c"]
             if count in (0, 2):
-                yield pc, pc, f"call/{name}.{count}"
+                yield pc, last, f"call/{name}.{count}"
         if name in ("VARARG", "VARG", "GETVARARGS"):
             count = row["c"] if c.version in ("5.4", "5.5") else row["b"]
             if count in (0, 2):
                 yield pc, pc, f"arguments/{name}.{count}"
         if c.is_luau and name.startswith("FASTCALL") and row.get("fallback_pc") is not None:
-            yield pc, pc, "builtin/" + name
+            yield pc, last, "builtin/" + name

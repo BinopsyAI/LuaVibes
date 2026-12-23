@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from functools import cache
 from importlib.resources import files
 from itertools import chain
@@ -40,11 +40,15 @@ class Evidence:
     contrast: str
     actions: tuple[str, ...]
 
+    def as_dict(self) -> dict[str, Any]:
+        return asdict(self) | {"actions": list(self.actions)}
+
 
 @dataclass(frozen=True, slots=True)
 class Match:
     span: Window
     rule: Rule
+    excluded: bool = False
 
     def evidence(self, p: Prototype, path: str, actions: set[str] | None = None) -> Evidence:
         def original(pc: int) -> int:
@@ -64,11 +68,16 @@ class Match:
                 actions.add("literal-operation")
             if self.rule.direct:
                 actions.add("immutable-capture")
+        last = original(self.span.last)
+        if p.native_id is not None:
+            # Luau's AUX belongs to its preceding opcode. The consumer
+            # itself remains the anchor, including for nested functions.
+            last = p.native_copies.get(last - 1, last - 1) + 1
         return Evidence(
             path,
             original(self.span.first),
             original(self.span.pc),
-            original(self.span.last),
+            last,
             self.span.key,
             self.rule.probe,
             self.rule.contrast,
@@ -88,11 +97,14 @@ def policy() -> dict[str, Any]:
 def matches(label: str, p: Prototype, ssa: SSA) -> Iterator[Match]:
     data = policy()
     record = data["profiles"].get(label)
-    if record and record["count"]:
+    if record and (record["count"] or record["conflicts"]):
         entries = data["sets"][record["rules"]]
+        excluded = data["excluded"][record["excluded"]]
         for span in chain(windows(p, ssa), copied_values(p, ssa)):
             if value := entries.get(span.key):
                 yield Match(span, Rule(*value))
+            elif pair := excluded.get(span.key):
+                yield Match(span, Rule(0, False, False, False, False, False, *pair), excluded=True)
 
 
 class Guidance:
@@ -107,8 +119,12 @@ class Guidance:
         self.reversed: set[int] = set()
         self.ordered: set[tuple[int, int]] = set()
         self.applied: dict[int, set[str]] = {}
+        self.conflicts: list[Match] = []
 
     def add(self, match: Match) -> None:
+        if match.excluded:
+            self.conflicts.append(match)
+            return
         w, r = match.span, match.rule
         self.sites[w.pc] = match
         for j in range(r.bound):

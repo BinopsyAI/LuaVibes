@@ -222,15 +222,15 @@ def test_duplicate_closure_constant_preserves_identity(settings, branch: bool) -
     assert verify(c, r, compiler=TEST_VM.parent / "0.751" / "compile").passed
 
 
+@pytest.mark.parametrize("version", [12, 13])
 @pytest.mark.parametrize("feedback", [False, True])
 @pytest.mark.parametrize("source", [b"return 17", b"return function() return (F()) end"])
-def test_revision_12_feedback_verification(feedback: bool, source: bytes) -> None:
-    if not matches("0.730"):
-        pytest.skip("optional Luau 12 compiler")
-    c = load_luau(compile_program(12, source, (1, 0, 0), feedback=feedback)[0])
-    check = verify(
-        c, reconstruct(c), compiler=TEST_VM.parent / "0.730" / "compile", prefer_exact=True
-    )
+def test_optional_feedback_verification(version: int, feedback: bool, source: bytes) -> None:
+    tag = PROFILES[version][0]
+    if not matches(tag):
+        pytest.skip("optional Luau compiler")
+    c = load_luau(compile_program(version, source, (1, 0, 0), feedback=feedback)[0])
+    check = verify(c, reconstruct(c), compiler=TEST_VM.parent / tag / "compile", prefer_exact=True)
     assert check.status == "exact" and check.details["call_feedback"] == feedback
 
 
