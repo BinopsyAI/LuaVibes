@@ -21,15 +21,16 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from .analysis.cfg import graph
+from .analysis.cfg import Graph, graph
 from .analysis.ssa import SSA, Value, analyze
 from .binary.extractor import validate_references
 from .chunk import Chunk, load
-from .chunk.prototype import Prototype
+from .chunk.prototype import Constant, Prototype
 from .comparison import changes, compatible, scalar
 from .decompiler.result import Reconstruction
 from .errors import LuaError, ReconstructionError
 from .folding import Key, folded_booleans
+from .ir import delayed_lookup, list_offset
 from .jit.opcodes import PRIMITIVES, Op, decode
 from .jit.reader import FR2, CData, JitPrototype, Table
 from .luau import LuauChunk
@@ -274,6 +275,9 @@ class _Facts:
     returns: set[int] = field(default_factory=set)
     iterator_calls: int = 0
     call_widths: Counter[int] = field(default_factory=Counter)
+    open_lists: Counter[int] = field(default_factory=Counter)
+    multi_results: Counter[tuple[str, int]] = field(default_factory=Counter)
+    unpacked: Counter[tuple[str, int]] = field(default_factory=Counter)
     field_writes: Counter[tuple[Key, Key]] = field(default_factory=Counter)
     table_fields: list[Counter[tuple[Key, Key]]] = field(default_factory=list)
     extended_slots: dict[tuple[str, int], set[Key]] = field(default_factory=dict)
@@ -283,6 +287,69 @@ class _Facts:
     @property
     def calls(self) -> int:
         return self.iterator_calls + self.call_widths.total()
+
+
+def _unpack_width(p: Prototype, code: list[Instruction] | list[Op], pc: int, base: int) -> int:
+    """Recognize the emitter's wide assignment readback, not arbitrary table use."""
+    count = 0
+    loaded: dict[int, Constant] = {}
+    # The emitter copies groups of 24 into the destination bindings. Older
+    # compilers may need extra literal loads and stores into spill slots.
+    for at in range(pc + 1, min(pc + 1 + 4 * 255, len(code))):
+        op = code[at]
+        if op.name in ("MOVE", "MOV", "SETTABLE", "SETFIELD", "SETI", "TSETB", "TSETV"):
+            if op.name in ("MOVE", "MOV"):
+                if op.a == base:
+                    break
+                loaded.pop(op.a, None)
+            continue
+        if op.a == base:
+            break
+        index: Constant
+        if isinstance(op, Instruction) and op.name == "LOADK":
+            loaded[op.a] = p.constants[op.bx]
+            continue
+        if op.b != base:
+            break
+        if op.name in ("GETI", "TGETB"):
+            index = op.c
+        elif isinstance(op, Instruction) and op.name == "GETTABLE":
+            index = p.constants[op.c - op.rk_base] if op.c >= op.rk_base else loaded.get(op.c)
+        else:
+            break
+        if type(index) not in (float, int) or index != count + 1:
+            break
+        loaded.pop(op.a, None)
+        count += 1
+    return count
+
+
+def _record_list(
+    facts: _Facts,
+    p: Prototype,
+    code: list[Instruction] | list[Op],
+    pc: int,
+    base: int,
+    offset: int,
+) -> None:
+    facts.open_lists[offset] += 1
+    if not offset and pc and code[pc - 1].name in ("CALL", "CALLM", "VARARG", "VARG"):
+        width = _unpack_width(p, code, pc, base)
+        if width > 64:
+            kind = "vararg" if code[pc - 1].name in ("VARARG", "VARG") else "call"
+            facts.unpacked[kind, width] += 1
+
+
+def _result_changes(before: _Facts, after: _Facts) -> tuple[bool, bool]:
+    missing = before.multi_results - after.multi_results
+    lists = after.open_lists.copy()
+    # A wide group can be collected in one open table and read back exactly
+    # once in slot order. Match each group against only one observed unpack.
+    for shape, n in (missing & after.unpacked).items():
+        consumed = min(n, max(0, lists[0] - before.open_lists[0]))
+        lists[0] -= consumed
+        missing[shape] -= consumed
+    return bool(+missing or after.multi_results - before.multi_results), lists != before.open_lists
 
 
 def _jit_reachable(ops: list[Op]) -> set[int]:
@@ -307,12 +374,24 @@ def _jit_reachable(ops: list[Op]) -> set[int]:
     return seen
 
 
-def _open_width(code: list[Instruction], pc: int, start: int) -> int:
+def _open_width(p: Prototype, cfg: Graph, pc: int, start: int) -> int:
     """Use -1 minus the fixed prefix to distinguish open widths from fixed counts."""
-    if pc:
-        prior = code[pc - 1]
+    code = cfg.code
+    for at in range(pc - 1, cfg.owner[pc] - 1, -1):
+        prior = code[at]
         if prior.name in ("CALL", "VARARG") and prior.count == 0:
-            return -1 - max(0, prior.a - start)
+            if all(delayed_lookup(p, code, j, prior.a) for j in range(at + 1, pc)):
+                return -1 - max(0, prior.a - start)
+            break
+        if p.native_id is None or prior.name not in (
+            "GETGLOBAL",
+            "GETTABLE",
+            "GETUPVAL",
+            "MOVE",
+            "SELF",
+            "LOADK",
+        ):
+            break
     return -1
 
 
@@ -594,6 +673,12 @@ def _facts(c: Chunk, p: Prototype, table: OpcodeTable | None) -> _Facts:
             elif op.name in ("CALL", "CALLT", "CALLM", "CALLMT"):
                 width = -1 - op.arg if op.name in ("CALLM", "CALLMT") else op.arg - 1
                 facts.call_widths[width] += 1
+            if op.name in ("CALL", "CALLM", "VARG") and op.b > 2:
+                facts.multi_results["vararg" if op.name == "VARG" else "call", op.b - 1] += 1
+            if op.name == "TSETM":
+                bias = p.constants[op.d]
+                if isinstance(bias, (int, float)) and 2**52 < bias < 2**53:
+                    _record_list(facts, p, ops, op.pc, op.a - 1, int(bias - 2**52) - 1)
             if op.name == "RET0" or (op.name == "RET" and op.d == 1):
                 facts.returns.add(0)
             if op.name == "RET1":
@@ -623,15 +708,24 @@ def _facts(c: Chunk, p: Prototype, table: OpcodeTable | None) -> _Facts:
             if cfg.owner[i.pc] not in cfg.idom or i.pc in cfg.bindings:
                 continue
             if i.name in ("CALL", "TAILCALL"):
-                width = i.b - 1 if i.b else _open_width(cfg.code, i.pc, i.a + 1 + p.call_gap)
+                width = i.b - 1 if i.b else _open_width(p, cfg, i.pc, i.a + 1 + p.call_gap)
                 facts.call_widths[width] += 1
+            if not p.stack_version and i.name in ("CALL", "VARARG") and i.count > 2:
+                facts.multi_results["vararg" if i.name == "VARARG" else "call", i.count - 1] += 1
+            if not p.stack_version and (
+                i.name == "SETLISTO" or (i.name == "SETLIST" and i.version != "5.0" and i.b == 0)
+            ):
+                offset, _ = list_offset(p, cfg.code, i)
+                first = p.list_starts.get(i.pc, i.a + 1)
+                width = _open_width(p, cfg, i.pc, first)
+                _record_list(facts, p, cfg.code, i.pc, i.a, offset - width - 1)
             iterator = "TFORLOOP" if c.version <= "5.1" else "TFORCALL"
             if i.name == iterator and not p.stack_version:
                 facts.iterator_calls += 1
             if i.name == "TAILCALL":
                 facts.returns.add(-1)
             elif i.name == "RETURN" and i.b == 0:
-                facts.returns.add(_open_width(cfg.code, i.pc, i.a))
+                facts.returns.add(_open_width(p, cfg, i.pc, i.a))
             elif i.name == "RETURN0" or (i.name == "RETURN" and i.b == 1):
                 facts.returns.add(0)
             if i.semantic in BINARY or i.name in ("BNOT", "UNM", "LEN"):
@@ -895,6 +989,8 @@ def compare_chunks(
     lost_iterator = False
     lost_calls = False
     changed_arguments = False
+    changed_open_lists = False
+    changed_results = False
     changed_template = False
     # Use the emitter's explicit helper relocation map when available.
     # A caller that provides only a count can check global retention.
@@ -922,6 +1018,11 @@ def compare_chunks(
             # Compare only positions with known literal evidence on both sides.
             # The optimizer can reorder or duplicate individual calls.
             if old_calls == new_calls:
+                # Compare the first expanding position, regardless of how
+                # many fixed batches the compiler flushed before the tail.
+                fixed, spread = _result_changes(f, match)
+                changed_results |= fixed
+                changed_open_lists |= spread
                 for slot in f.extended_slots.keys() & match.extended_slots.keys():
                     changed_template |= f.extended_slots[slot].isdisjoint(
                         match.extended_slots[slot]
@@ -957,6 +1058,12 @@ def compare_chunks(
         reasons.append("call sites missing after recompilation")
     if changed_arguments:
         reasons.append("call argument arity changed after recompilation")
+    if changed_results:
+        detail["fixed_result_conflict"] = True
+        reasons.append("fixed result count changed after recompilation")
+    if changed_open_lists:
+        detail["open_list_conflict"] = True
+        reasons.append("open table result position changed after recompilation")
     if lost_iterator:
         reasons.append("iterator invocation missing after recompilation")
     if changed_template:

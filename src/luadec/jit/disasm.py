@@ -9,6 +9,7 @@ from ..chunk.prototype import Chunk, Constant
 from ..errors import ChunkError
 from ..inspection.selection import raw_prefix, selected
 from ..literals import literal
+from .effects import effects
 from .opcodes import OBJECTS, PRIMITIVES, Op, check, decode
 from .reader import CData, Child, JitPrototype, Table
 
@@ -45,13 +46,55 @@ def _object_json(obj: bytes | CData | Child | Table) -> dict[str, Any]:
     return _constant(obj, "5.1")
 
 
-def _description(p: JitPrototype, i: Op) -> str:
+def _range(start: int, count: int | None) -> str:
+    if count is None:
+        return f"R{start}..top"
+    if count == 0:
+        return "none"
+    if count == 1:
+        return f"R{start}"
+    return f"R{start}..R{start + count - 1}"
+
+
+def _values(start: int, fixed: int, spread: bool) -> str:
+    if not spread:
+        return _range(start, fixed)
+    tail = _range(start + fixed, None)
+    return f"{_range(start, fixed)} + {tail}" if fixed else tail
+
+
+def _description(p: JitPrototype, i: Op, row: dict[str, Any]) -> str:
+    from ..disassembler import _registers
+
     if i.name.startswith("UNKNOWN"):
         return f"unknown opcode {i.word & 255}"
     try:
         check(p, i)
     except ChunkError as e:
         return f"invalid: {e}"
+    n, a = i.name, i.a
+    if "argument_base" in row:
+        kind = "tail call" if n.endswith("T") else "call"
+        args = _values(row["argument_base"], row["fixed_arguments"], row["open_arguments"])
+        text = f"{kind} R{a}, args {args}"
+        if "result_count" in row:
+            text += ", results " + _range(a, row["result_count"])
+        return text
+    if "fixed_returns" in row:
+        return "return " + _values(a, row["fixed_returns"], row["open_returns"])
+    if n in ("ITERC", "ITERN"):
+        return f"iterator R{a - 3}, args R{a - 2}, R{a - 1}, results " + _range(
+            a, row["result_count"]
+        )
+    if n == "VARG":
+        return "varargs to " + _range(a, row["result_count"])
+    if n == "TSETM":
+        return f"table R{a - 1}, first index {row['first_index']}, values R{a}..top"
+    if "region_end" in row:
+        return f"loop hint, region ends at pc {row['region_end']}"
+    if n in ("CAT", "KNIL"):
+        text = "write " + _registers(row["writes"])
+        return text + (", read " + _registers(row["reads"]) if n == "CAT" else "")
     details = []
     for mode, index in zip(i.modes, (i.a, i.b, i.arg), strict=True):
         if mode in ("var", "dst", "base", "rbase"):
@@ -69,13 +112,15 @@ def _description(p: JitPrototype, i: Op) -> str:
             )
             details.append(f"GC{index}={text}")
         elif mode == "num":
-            value = p.constants[index]
-            if i.name == "TSETM" and isinstance(value, (int, float)):
-                details.append(f"first index {int(value - 2**52)}")
-            else:
-                details.append(f"K{index}=" + _quote(value))
+            details.append(f"K{index}=" + _quote(p.constants[index]))
         elif mode == "pri":
             details.append(_quote(PRIMITIVES[index]))
+    if n in ("TGETB", "TSETB"):
+        details.append(f"index {i.c}")
+    if n == "FNEW" and row.get("child", len(p.children)) < len(p.children):
+        for slot, binding in enumerate(p.children[row["child"]].upvalues):
+            source = "R" if binding.instack else "U"
+            details.append(f"capture U{slot} <- {source}{binding.index}")
     return ", ".join(details)
 
 
@@ -88,6 +133,7 @@ def listing(chunk: Chunk, *, function: str | None = None, children: bool = True)
             raise ChunkError("expected LuaJIT prototype")
         rows = []
         for i in decode(p, chunk.version):
+            facts = effects(p, i, chunk.header.dump_flags)
             rows.append(
                 {
                     "pc": i.pc + 1,
@@ -103,8 +149,8 @@ def listing(chunk: Chunk, *, function: str | None = None, children: bool = True)
                     "c": i.c,
                     "d": i.d,
                     "operands": i.operands(),
-                    "target": i.target + 1 if i.target is not None else None,
-                    "comment": _description(p, i),
+                    **facts,
+                    "comment": _description(p, i, facts),
                 }
             )
         functions.append(
@@ -160,7 +206,7 @@ def disassemble(
             if positions is not None:
                 positions[len(lines)] = (path, i.pc)
             line = str(p.lines[i.pc]) if p.lines else "-"
-            comment = _description(p, i)
+            comment = _description(p, i, effects(p, i, chunk.header.dump_flags))
             lines.append(
                 (
                     (raw_prefix(chunk, p, i.pc) if raw else "")

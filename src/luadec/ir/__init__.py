@@ -182,6 +182,50 @@ def effects(p: Prototype, code: list[Instruction], i: Instruction) -> Effects:
     return Effects(tuple(dict.fromkeys(reads)), tuple(writes), tuple(const), tuple(uv))
 
 
+def delayed_lookup(p: Prototype, code: list[Instruction], pc: int, base: int) -> bool:
+    """A normalized Luau lookup can occur after open arguments are evaluated."""
+
+    def key_load(at: int) -> bool:
+        if not 0 <= at < len(code) - 1 or not p.native_pcs:
+            return False
+        load, lookup = code[at : at + 2]
+        return (
+            load.name == "LOADK"
+            and lookup.name in ("SELF", "GETTABLE")
+            and lookup.c == load.a
+            and p.native_pcs[at] == p.native_pcs[at + 1]
+        )
+
+    # A key beyond the RK range uses a temporary from the same native
+    # instruction. The temporary cannot overlap any native open value.
+    i = code[pc]
+    if key_load(pc):
+        return True
+    return (
+        i.name in ("GETGLOBAL", "GETTABLE", "GETUPVAL", "MOVE", "SELF")
+        and i.a + int(i.name == "SELF") < base
+        and (i.name not in ("GETTABLE", "SELF", "MOVE") or i.b < base)
+        and (i.name not in ("GETTABLE", "SELF") or not base <= i.c < 256 or key_load(pc - 1))
+    )
+
+
+def list_offset(p: Prototype, code: list[Instruction], i: Instruction) -> tuple[int, int]:
+    """Number of preceding list slots and final word of a SETLIST flush."""
+    if i.version == "5.0":
+        return i.bx & ~31, i.pc
+    offset, last = i.c, i.pc
+    if i.modern:
+        if i.k:
+            last += 1
+            offset += code[last].ax << (10 if i.version == "5.5" else 8)
+    else:
+        if not offset:
+            last += 1
+            offset = code[last].word if i.version == "5.1" else code[last].ax
+        offset = (offset - 1) * 50
+    return p.list_offsets.get(i.pc, offset), last
+
+
 def extension(i: Instruction) -> str | None:
     if (
         i.name == "LOADKX"

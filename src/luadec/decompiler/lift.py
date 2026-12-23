@@ -7,16 +7,15 @@ from math import copysign
 from typing import NoReturn
 
 from ..analysis import SSA
-from ..chunk.prototype import Constant, Prototype
+from ..chunk.prototype import Prototype
 from ..errors import ReconstructionError
-from ..ir import captures
+from ..ir import captures, delayed_lookup, list_offset
 from ..literals import global_identifier, identifier, literal
 from ..opcodes import Instruction
 from ..opcodes.tables import BINARY, COMPARE, MM, STACK_COMPARE, TESTS, UNARY
 from ..patterns.policy import Guidance, matches
 from .ast import Expr, Statement, invert
 from .fold import Folder
-from .jit_tables import initialized_keys
 from .names import Names
 
 ChildEmitter = Callable[[Prototype, list[str], set[str]], str]
@@ -75,8 +74,8 @@ class Lifter:
         self.skip: set[int] = set(ssa.cfg.bindings)
         self.open_values: tuple[int, Expr] | None = None
         self.open_start = -1
+        self.delayed_vararg = -1
         self.pending_results: str | None = None
-        self.nil_fields: dict[int, list[Constant]] = {}
         self.helper: str | None = None
         self.shared: dict[int, Expr] = {}
         self.shared_definitions: list[Statement] = []
@@ -267,6 +266,7 @@ class Lifter:
             self.targets,
             stack_version=p.stack_version,
             jit=p if variant == "normalized" else None,
+            delayed_method=variant == "luau-ir",
             guidance=self.guidance,
         )
 
@@ -606,6 +606,8 @@ class Lifter:
             self.fail("open argument list without preceding open result")
         base, value = self.open_values
         self.open_values = None
+        if self.delayed_vararg >= 0:
+            self.open_start, self.delayed_vararg = self.delayed_vararg, -1
         return (*self.regs(start, base), value)
 
     def call(self, i: Instruction) -> Statement | None:
@@ -667,24 +669,11 @@ class Lifter:
         if self.v == "5.0":
             # Bx is the final zero-based index. The open form consumes top.
             count = (i.bx & 31) + 1 if i.name == "SETLIST" else -1
-            return Statement(
-                "setlist", i.pc, (self.reg(i.a),), self.values(i.a + 1, count), i.bx & ~31
-            )
-        base = i.c
-        last = i.pc
-        if i.modern:
-            if i.k:
-                base += self.code[i.pc + 1].ax << (10 if self.v == "5.5" else 8)
-                last = i.pc + 1
-                self.skip.add(last)
-        else:
-            if not base:
-                extra = self.code[i.pc + 1]
-                base = extra.word if self.v == "5.1" else extra.ax
-                last = i.pc + 1
-                self.skip.add(last)
-            base = (base - 1) * 50
-        base = self.p.list_offsets.get(i.pc, base)
+            base, _ = list_offset(self.p, self.code, i)
+            return Statement("setlist", i.pc, (self.reg(i.a),), self.values(i.a + 1, count), base)
+        base, last = list_offset(self.p, self.code, i)
+        if last > i.pc:
+            self.skip.add(last)
         if base < 0:
             self.fail("negative table index")
         items = self.values(self.p.list_starts.get(i.pc, i.a + 1), i.b or -1)
@@ -952,20 +941,9 @@ class Lifter:
                 self.skip.add(last)
             fields = []
             next_index = 1
-            template = self.p.templates.get(pc, ())
-            hint = self.p.jit_tables.get(pc)
-            filled = (
-                initialized_keys(self.p, self.ssa, pc)
-                if hint and a not in self.captured and any(v is None for _, v in template)
-                else set()
-            )
-            for template_key, item in template:
+            for template_key, item in self.p.templates.get(pc, ()):
                 if item is None:
-                    if template_key in filled:
-                        continue
-                    if not hint or not hint.keep_nil:
-                        self.nil_fields.setdefault(pc, []).append(template_key)
-                        continue
+                    continue
                 entry = Expr("literal", literal(item, self.v))
                 if type(template_key) is int and template_key == next_index:
                     fields.append(entry)
@@ -1009,30 +987,15 @@ class Lifter:
         if self.variant != "luau-ir" or i.pc in self.targets:
             self.fail("unconsumed open results")
 
-        # A key beyond the RK range uses a temporary in the normalized
-        # register frame. It cannot overlap the native open values, and
-        # is used immediately by the lookup from the same native word.
-        def key_load(pc: int) -> bool:
-            if not 0 <= pc < len(self.code) - 1:
-                return False
-            load, lookup = self.code[pc : pc + 2]
-            return (
-                load.name == "LOADK"
-                and lookup.name in ("SELF", "GETTABLE")
-                and lookup.c == load.a
-                and self.p.native_pcs[pc] == self.p.native_pcs[pc + 1]
-            )
-
-        if not key_load(i.pc) and (
-            i.name not in ("GETGLOBAL", "GETTABLE", "GETUPVAL", "MOVE", "SELF")
-            or i.a + int(i.name == "SELF") >= base
-            or (i.name in ("GETTABLE", "SELF", "MOVE") and i.b >= base)
-            or (i.name in ("GETTABLE", "SELF") and base <= i.c < 256 and not key_load(i.pc - 1))
-        ):
+        if not delayed_lookup(self.p, self.code, i.pc, base):
             self.fail("unconsumed open results")
         if self.open_start < 0:
             return
-        if value.kind != "vararg":
+        if value.kind == "vararg":
+            # No pack statement is emitted. Attribute GETVARARGS to the
+            # eventual consumer even with a NAMECALL or a key load between.
+            self.delayed_vararg = self.open_start
+        else:
             if not self.pending_results:
                 self.pending_results = self.auxiliary("pending_results")
             saved = Expr("name", self.pending_results)
@@ -1095,11 +1058,16 @@ class Lifter:
             else:
                 self.folder.add(stmt)
             if i.pc in self.p.templates:
-                # LuaJIT 2.0 can discard a nil hash key when a template
-                # is recompiled, even if the literal appeared in source.
-                for key in self.nil_fields.pop(i.pc, ()):
-                    target = self.field(self.reg(i.a, True), Expr("literal", literal(key, self.v)))
-                    self.folder.add(Statement("store", i.pc, (target,), (Expr("literal", "nil"),)))
+                for key, value in self.p.templates[i.pc]:
+                    # The folder keeps pending LuaJIT hash reservations
+                    # until their corresponding stores actually merge.
+                    if value is None and not (self.folder.jit and isinstance(key, bytes)):
+                        target = self.field(
+                            self.reg(i.a, True), Expr("literal", literal(key, self.v))
+                        )
+                        self.folder.add(
+                            Statement("store", i.pc, (target,), (Expr("literal", "nil"),))
+                        )
         if self.open_values:
             self.fail("unconsumed open results")
         for stmt in self.folder.output:

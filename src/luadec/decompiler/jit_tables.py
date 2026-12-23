@@ -4,43 +4,33 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from ..analysis import SSA
 from ..chunk.prototype import Prototype
 from .ast import Expr
 
 
-def initialized_keys(p: Prototype, ssa: SSA, pc: int) -> set[bytes]:
-    """Find reserved hash slots filled before the fresh table is observed."""
-    cfg = ssa.cfg
-    reg = cfg.code[pc].a
-    value = ssa.writes[pc].get(reg)
-    keys: set[bytes] = set()
-    if value is None:
-        return keys
-    for use in sorted(ssa.uses.get(value, ())):
-        store = cfg.code[use]
-        if (
-            cfg.owner[use] != cfg.owner[pc]
-            or use <= pc
-            or store.name != "SETTABLE"
-            or store.a != reg
-            or store.b == reg
-            or store.c == reg
-        ):
-            break
-        if store.b >= store.rk_base:
-            key = p.constants[store.b - store.rk_base]
-            if isinstance(key, bytes):
-                keys.add(key)
-    return keys
-
-
-def place_constants(p: Prototype, pc: int, table: Expr) -> Expr:
-    """Place named template literals after an earlier object in the GC pool."""
+def place_constants(p: Prototype, pc: int, table: Expr, offset: int | None = None) -> Expr:
+    """Use pool order to place template constants around runtime stores."""
     hint = p.jit_tables.get(pc)
-    if hint is None or hint.previous_object_pc <= p.native_pcs[pc]:
+    if hint is None:
         return table
     fields = table.args
+    if hint.previous_object_pc <= p.native_pcs[pc]:
+        # A leading nil created the template before the first dynamically
+        # computed field. Keep the array in front of that field. A write
+        # to the hole must stay keyed, even when it is a write to slot 1.
+        size = hint.capacity - 1
+        if (
+            1 < size <= len(fields) + 32
+            and offset in (None, size)
+            and hint.next_object_pc > p.native_pcs[pc]
+            and all(field.kind == "pair" for field in fields)
+        ):
+            at = next((i for i, field in enumerate(fields) if field.pc >= 0), len(fields))
+            if 0 < at < len(fields) and p.native_pcs[fields[at].pc] > hint.next_object_pc:
+                template = positional(replace(table, args=fields[:at]), offset=size)
+                if template and template.args[0].text == "nil":
+                    return replace(table, args=(*template.args, *fields[at:]))
+        return table
     for i, item in enumerate(fields):
         if (
             item.kind == "pair"

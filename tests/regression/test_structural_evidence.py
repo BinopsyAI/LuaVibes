@@ -319,3 +319,78 @@ def test_luau_cell_does_not_keep_stale_data_after_a_call(revision: int) -> None:
     ):
         c = lower(compiler.compile(prefix + " local t={} t.width=cell[1] return t"))
         assert not _facts(c, c.main, IR_TABLE).field_writes
+
+
+@pytest.mark.parametrize("c", PRODUCERS, ids=lambda c: c.name)
+def test_shifted_or_closed_constructor_tail(c: Compiler) -> None:
+    checked(c)
+    for width in (1, 31, 32, 33, 49, 50, 51):
+        prefix = "return {First()," + "2," * (width - 1) + "tag=2,"
+        original = c.compile(prefix + "Last()}")
+        for suffix in ("(Last())}", "nil,Last()}"):
+            changed = compare_chunks(original, c.compile(prefix + suffix))
+            assert not changed.passed
+            assert changed.details["open_list_conflict"] is True
+        result = reconstruct(original)
+        rebuilt = c.compile(result.source)
+        assert compare_chunks(
+            original,
+            rebuilt,
+            generated_functions=result.generated_functions,
+            rebuilt_paths=result.rebuilt_paths,
+        ).passed
+
+
+@pytest.mark.parametrize("revision", range(1, 15))
+def test_luau_delayed_lookup_preserves_argument_width_and_vararg_origin(revision: int) -> None:
+    from luadec import listing
+
+    compilers = [
+        c for c in native_compilers() if c.revision == revision and c.mode.endswith("g0c0")
+    ]
+    assert compilers
+    for c in compilers:
+        checked(c)
+        prefix = "local t=Make() return "
+        call = c.compile(prefix + "t:step(Arg())")
+        wider = c.compile(prefix + "t:step(t, Arg())")
+        direct = c.compile(prefix + "t.step(t, Arg())")
+        assert not compare_chunks(call, wider).passed
+        assert compare_chunks(call, direct).passed
+        small = c.compile("return math.max(1,...)")
+        large = c.compile("return math.max(1,1,...)")
+        assert not compare_chunks(small, large).passed
+        original = c.compile("return function(t,...) return t:read(...) end")
+        extra = listing(original)["functions"][1]["instructions"]
+        start = next(r["pc"] for r in extra if r["name"] == "GETVARARGS")
+        result = reconstruct(original)
+        assert result.source_map
+        returns = [
+            line
+            for line in result.source_map["lines"]
+            if line["function"] == "main.0" and line["kind"] == "return"
+        ]
+        assert len(returns) == 1 and returns[0]["start_pc"] <= start <= returns[0]["end_pc"]
+        loop = c.compile("local t=Build() while ok do t:step({One(),tag=2,Last()}) end")
+        assert compare_chunks(loop, c.compile(reconstruct(loop).source)).status == "exact"
+
+
+@pytest.mark.parametrize("c", PRODUCERS, ids=lambda c: c.name)
+def test_multivalue_arity_and_emitted_table_unpack(c: Compiler) -> None:
+    checked(c)
+    for expr in ["Read()"] if c.version == "5.0" else ["Read()", "..."]:
+        stmt = "local a,b=" + expr + " return a,b"
+        raw = c.compile(stmt)
+        changed = c.compile("local a,b=(" + expr + ") return a,b")
+        conflict = compare_chunks(raw, changed)
+        assert not conflict.passed and conflict.details["fixed_result_conflict"]
+        assert not compare_chunks(changed, raw).passed
+        for size in (64, 65, 73):
+            variables = ",".join(f"r{i}" for i in range(size))
+            original = c.compile(f"local {variables}={expr} return r1,r{size - 1}")
+            recovered = reconstruct(original)
+            restored = c.compile(recovered.source)
+            assert compare_chunks(original, restored).passed
+            if size > 64:
+                wrong = c.compile(f"local t={{{expr}}} return t[2],t[1]")
+                assert not compare_chunks(original, wrong).passed

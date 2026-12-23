@@ -66,3 +66,36 @@ def test_no_speculative_padding_or_reversed_dynamic_keys() -> None:
         for i, (key, value) in enumerate((("2", "First"), ("1", "Last")))
     )
     assert positional(Expr("table", args=fields), offset=2) is None
+
+
+@pytest.mark.parametrize("kind,gap", [("luajit-v2.0", 0), ("luajit-fr1", 0), ("luajit-v2.1", 1)])
+def test_native_luajit_call_windows(pattern_bytes: dict[str, bytes], kind: str, gap: int) -> None:
+    from luadec import assemble, assembly, disassemble
+
+    data = pattern_bytes[f"method-{kind}"]
+    c = load(data)
+    f = listing(c)["functions"][0]
+    ops = f["instructions"]
+    text = disassemble(c)
+    first, middle, final = (op for op in ops if op["a"] == 0 and op["name"].startswith("CALL"))
+    assert first["fixed_arguments"] == 0 and first["result_count"] == 1
+    assert first["reads"] == first["writes"] == (0,)
+    assert middle["result_count"] == 1 and middle["writes"] == (0,)
+    assert final["flow"] == "return" and final["writes"] == ()
+    for row in (middle, final):
+        assert row["argument_base"] == 1 + gap
+        assert row["fixed_arguments"] == 1 and row["open_arguments"]
+        assert row["reads"] == (0, *range(1 + gap, f["stack"]))
+        assert f"args R{1 + gap} + R{2 + gap}..top" in row["comment"]
+        assert row["comment"] in text
+    assert assemble(assembly(data)) == data
+
+
+def test_native_luajit_open_store(pattern_bytes: dict[str, bytes]) -> None:
+    original = load(pattern_bytes["open-jit"])
+    f = listing(original)["functions"][0]
+    (op,) = (i for i in f["instructions"] if i["name"] == "TSETM")
+    assert op["first_index"] == 5
+    assert op["reads"] == tuple(range(f["stack"]))
+    assert op["constants"] == [op["d"]]
+    assert op["comment"] == "table R0, first index 5, values R1..top"

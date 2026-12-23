@@ -6,19 +6,23 @@ from dataclasses import replace
 
 from ..analysis import SSA
 from ..chunk.prototype import Prototype
-from ..literals import global_identifier
+from ..literals import global_identifier, identifier, literal
 from ..patterns.policy import Guidance
 from .ast import Expr, Statement
 from .jit_tables import place_constants, positional
 
 
-def _before(expr: Expr, target: Expr, volatile: set[str]) -> bool:
+def _before(expr: Expr, target: Expr, volatile: set[str], delayed_method: bool) -> bool:
     """True if no earlier sibling of target can call Lua or observe a mutable value."""
     if expr is target:
         return True
-    for part in expr.args:
+    for index, part in enumerate(expr.args):
+        if index and expr.kind == "method" and not delayed_method:
+            # Looking up receiver:method can run __index before the first
+            # explicit argument, even when the receiver is a stable local.
+            return False
         if any(node is target for node in part.walk()):
-            return _before(part, target, volatile)
+            return _before(part, target, volatile, delayed_method)
         if part.kind == "pair" and all(
             x.kind == "literal" or (x.kind == "reg" and x.text not in volatile) for x in part.args
         ):
@@ -49,10 +53,23 @@ class Folder:
         guidance: Guidance,
         stack_version: str | None = None,
         jit: Prototype | None = None,
+        delayed_method: bool = False,
     ):
+        # Luau emits NAMECALL after argument setup. PUC-Lua and LuaJIT
+        # look up the method before the arguments, potentially invoking Lua.
+        self.delayed_method = delayed_method
         self.guidance = guidance
         self.stack_version = stack_version
         self.jit = jit
+        self.jit_starts = {v: pc for (pc, _), v in ssa.entries.items()} if jit else {}
+        self.reserved_keys = (
+            {
+                pc: {literal(k, "5.1"): k for k, v in fields if isinstance(k, bytes) and v is None}
+                for pc, fields in jit.templates.items()
+            }
+            if jit
+            else {}
+        )
         self.ssa = ssa
         self.captured = captured
         self.local_names = local_names
@@ -91,6 +108,12 @@ class Folder:
         if prev.kind != "assign" or len(prev.rhs) != 1 or not prev.lhs:
             return False
         if len(prev.lhs) > 1:
+            if (
+                self.ssa.cfg.code[prev.pc].name == "LOADNIL"
+                and not self.stack_version
+                and self._nil_arguments(prev, s)
+            ):
+                return True
             # A generic for consumes exactly three or four iterator results.
             if (
                 s.kind == "forin"
@@ -261,7 +284,7 @@ class Folder:
                 exprs = (*s.lhs[0].args, *s.rhs)
             elif self.stack_version and s.kind == "store" and s.lhs[0].kind == "name":
                 exprs = s.rhs
-            if not _before(Expr("list", args=exprs), target, self.captured):
+            if not _before(Expr("list", args=exprs), target, self.captured, self.delayed_method):
                 return False
         if len(prev.lhs) == 1 and value.expand:
             value = value.single()
@@ -294,6 +317,32 @@ class Folder:
             self.guidance.record(target.pc, "inline-global")
         return True
 
+    def _nil_arguments(self, prev: Statement, s: Statement) -> bool:
+        """A single LOADNIL can supply many fixed slots of one argument list."""
+        if any(x.text in self.captured or x.text in self.local_names for x in prev.lhs):
+            return False
+        first, width = prev.lhs[0].reg, len(prev.lhs)
+        for expr in s.rhs:
+            for call in expr.walk():
+                if call.kind not in ("call", "method"):
+                    continue
+                for index, arg in enumerate(call.args[1:], 1):
+                    if arg.reg != first or index + width > len(call.args):
+                        continue
+                    slots = call.args[index : index + width]
+                    if not all(
+                        ref.reg == dest.reg
+                        and ref.pc == arg.pc
+                        and self._single_use(prev, dest.reg, ref)
+                        for ref, dest in zip(slots, prev.lhs, strict=True)
+                    ):
+                        continue
+                    args = call.args[:index] + prev.rhs * width + call.args[index + width :]
+                    new = replace(call, args=args)
+                    s.rhs = tuple(e.substitute(call, new) for e in s.rhs)
+                    return True
+        return False
+
     def _jit_method(self, saved: Statement, lookup: Statement, s: Statement) -> bool:
         """Match LuaJIT's saved receiver and lookup without rewriting native PCs."""
         if (
@@ -308,14 +357,18 @@ class Folder:
         ):
             return False
         field = lookup.rhs[0]
-        if field.kind == "index" and not field.text and lookup.pc == lookup.start + 1:
-            # A string outside TGETS's byte-sized pool index uses KSTR
-            # followed by TGETV. The normal folder already proved that the
-            # key load has a single use in this lookup.
+        if field.kind == "index" and not field.text and field.args[1].kind == "literal":
+            # Use LuaJIT's identifier grammar for both direct TGETS keys
+            # and the KSTR + TGETV form beyond the byte-sized pool index.
+            op = self.ssa.cfg.code[lookup.pc]
             load = self.ssa.cfg.code[lookup.start]
-            if load.name != "LOADK" or field.args[1].kind != "literal":
+            if op.c >= op.rk_base:
+                index = op.c - op.rk_base
+            elif lookup.pc == lookup.start + 1 and load.name == "LOADK" and load.a == op.c:
+                index = load.bx
+            else:
                 return False
-            label = global_identifier(self.jit.constants[load.bx], "normalized")
+            label = global_identifier(self.jit.constants[index], "normalized")
             if not label:
                 return False
             lookup = replace(lookup, rhs=(Expr("field", label, (field.args[0],)),))
@@ -352,7 +405,9 @@ class Folder:
                     saved or prev, receiver.reg, receiver
                 ):
                     return False
-                if saved and not _before(Expr("list", args=s.rhs), call, self.captured):
+                if not self.delayed_method and not _before(
+                    Expr("list", args=s.rhs), call, self.captured, self.delayed_method
+                ):
                     return False
                 field = prev.rhs[0]
                 if field.kind != "field":
@@ -366,9 +421,27 @@ class Folder:
 
     def complete_table(self, pc: int, table: Expr) -> Expr:
         if self.jit and (hint := self.jit.jit_tables.get(pc)):
+            # Unmerged TDUP reservations affect the hash capacity even
+            # though looking up a reserved name returns nil. Retain them
+            # after the other fields but before an open list expression.
+            if pending := self.reserved_keys.get(pc):
+                nil = Expr("literal", "nil")
+                fields = []
+                for text, key in pending.items():
+                    if name := identifier(key):
+                        fields.append(Expr("pair", name, (nil,)))
+                    else:
+                        fields.append(Expr("pair", args=(Expr("literal", text), nil)))
+                end = len(table.args) - int(bool(table.args and table.args[-1].expand))
+                table = replace(table, args=(*table.args[:end], *fields, *table.args[end:]))
             if not (table.args and table.args[-1].expand):
                 table = place_constants(self.jit, pc, table)
                 if hint.capacity:
+                    # The serialized TDUP array includes slot zero. Retain
+                    # leading holes and the original array storage when a
+                    # sparse table can have several valid length boundaries.
+                    if pc in self.jit.templates:
+                        return positional(table, offset=hint.capacity - 1) or table
                     return positional(table, capacity=hint.capacity) or table
         return table
 
@@ -412,6 +485,22 @@ class Folder:
             if base.kind not in ("field", "index") or base.args[0].reg != reg:
                 return False
             key = _key(base)
+            if self.jit:
+                # Do not absorb writes after a local enters scope. Even
+                # stripped dumps distinguish reserved hash keys from later
+                # writes. Literal array entries would already be in TDUP.
+                owner = self.ssa.reads[s.pc].get(reg)
+                if owner is None or self.jit_starts.get(owner, s.pc + 1) <= s.pc:
+                    return False
+                if key is not None and key.startswith('"'):
+                    if key not in self.reserved_keys.get(prev.pc, {}):
+                        return False
+                elif key is not None and s.rhs[0].kind == "literal":
+                    return False
+                elif prev.pc not in self.jit.templates and (
+                    (hint := self.jit.jit_tables.get(prev.pc)) and not hint.capacity
+                ):
+                    return False
             if keys and (key is None or None in keys or key in keys):
                 return False
             fields = (Expr("pair", base.text, (*base.args[1:], *s.rhs), pc=s.pc),)
@@ -419,7 +508,7 @@ class Folder:
             if base.reg != reg:
                 return False
             if self.jit and s.dest is not None:
-                table = place_constants(self.jit, prev.pc, table)
+                table = place_constants(self.jit, prev.pc, table, s.dest)
                 positioned = positional(table, offset=s.dest)
                 if positioned is None:
                     return False
@@ -434,6 +523,8 @@ class Folder:
             return False
         if s.kind == "setlist":
             self.list_sizes[prev.pc] += len(fields)
+        if key is not None and self.jit and prev.pc in self.reserved_keys:
+            self.reserved_keys[prev.pc].pop(key, None)
         keys.add(key)
         self.consumed.add((s.pc, reg))
         s.kind, s.lhs, s.rhs, s.dest = (
@@ -529,8 +620,10 @@ class Folder:
         depth = 0
         # Wide returns and calls have many siblings but need not be deeply
         # nested. Leaving half their constants as locals exhausts the frame.
-        width = max((len(e.args) for e in stmt.rhs if e.kind in ("call", "method")), default=0)
-        limit = max(100, width + 1, len(stmt.rhs) + 1)
+        width = sum(
+            len(node.args) for e in stmt.rhs for node in e.walk() if node.kind in ("call", "method")
+        )
+        limit = max(100, width + len(stmt.rhs) + 1)
         while self.output and stmt.start not in self.targets and depth < limit:
             prev = self.output[-1]
             if (
@@ -545,7 +638,7 @@ class Folder:
                 continue
             elif not self._fold(prev, stmt):
                 break
-            stmt.start = prev.start
+            stmt.start = min(stmt.start, prev.start)
             self.output.pop()
             depth += 1
         self.output.append(stmt)

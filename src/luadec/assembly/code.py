@@ -101,8 +101,10 @@ class Codec:
             args = [r["a"]]
             if r["mode"] == "ABC":
                 args.extend([r["b"], r["c"]])
-            elif r["target"] is not None:
-                args.append(f"@{r['target']}")
+            elif r["target"] is not None or "region_end" in r:
+                # LOOP and ILOOP encode the end of a region as a relative
+                # operand even though control falls through to the next PC.
+                args.append(f"@{r.get('region_end', r['target'])}")
             else:
                 args.append(r["d"] - 65536 if n == "KSHORT" and r["d"] >= 32768 else r["d"])
         elif self.version.startswith("Luau "):

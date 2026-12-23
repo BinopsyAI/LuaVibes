@@ -88,6 +88,22 @@ def test_jit_frame_spacing_and_extended_string_key(kind: str, mode: str) -> None
 
 
 @pytest.mark.parametrize("kind", NATIVE_JIT)
+@pytest.mark.parametrize("name", ["goto", "global", "método"])
+def test_jit_method_identifiers_across_pool_boundaries(kind: str, name: str) -> None:
+    if not (OUT / kind / "luajit").exists():
+        pytest.skip("optional LuaJIT compiler")
+    method = f"return Build():{name}(...)"
+    for mode in ("debug", "strip"):
+        compiler = Compiler("luajit", kind, mode)
+        for size in (0, 260):
+            source = "".join(f'log("item{i}")\n' for i in range(size)) + method
+            original = compiler.compile(source)
+            result = reconstruct(original)
+            assert result.source.endswith(method)
+            assert compare_chunks(original, compiler.compile(result.source)).status == "exact"
+
+
+@pytest.mark.parametrize("kind", NATIVE_JIT)
 def test_jit_aliases_and_template_slots(kind: str) -> None:
     if not (OUT / kind / "luajit").exists():
         pytest.skip("optional LuaJIT compiler")
@@ -119,3 +135,100 @@ local t={{{fields},tag=read(12),read(14,nil,16)}}
 print(t.tag,t[49],t[50],t[51],t[52],t[53],t[54])
 """,
         )
+
+
+@pytest.mark.parametrize("kind", NATIVE_JIT)
+@pytest.mark.parametrize("mode", ["debug", "strip"])
+def test_table_writes_after_initialization(kind: str, mode: str) -> None:
+    from check_patterns import runtime
+    from validate import execute
+
+    if not (OUT / kind / "luajit").exists():
+        pytest.skip("optional LuaJIT compiler")
+    compiler = Compiler("luajit", kind, mode)
+    for source in (
+        "local t={1} t.x=2 return t",
+        "local t={1} t.x=V return t",
+        "local t={1} t[2]=2 return t",
+        "local t={1} t['abc!']=Find() return t",
+        "local t={1,type} t[8]=8 print(#t)",
+        "return {1, x=V}",
+        "return {nil,2,[1]=V,3,4}",
+    ):
+        original = compiler.compile(source)
+        result = reconstruct(original)
+        assert compare_chunks(original, compiler.compile(result.source)).status == "exact"
+
+    # For a table with holes the original parser's array allocation can
+    # differ from that of the dumped chunk. Compare the two serialized forms.
+    from luadec import load
+
+    vm = runtime(compiler)
+    for source in (
+        "local t={nil,4,x=type(0)} print(#t,t[2],t.x)",
+        "local t={1,nil,4,x=2} print(#t,t[1],t[3])",
+        "local i=2 local t={[i]=type,[0]=3,x=print} print(#t,t[0])",
+        "local t={1,type} t[8]=8 table.insert(t,3) print(t[3],t[9])",
+    ):
+        data = compiler.dump(source)
+        result = reconstruct(load(data))
+        assert execute(vm, data) == execute(vm, compiler.dump(result.source))
+
+
+@pytest.mark.parametrize("kind", [*NATIVE_JIT, *RELEASES])
+def test_method_lookup_can_run_before_argument_evaluation(kind: str) -> None:
+    program = """
+    local function run(x)
+      local v=x:first()
+      return x:second(v)
+    end
+    local x=setmetatable({}, {__index=function(_,k)
+      print(k)
+      return function() return 1 end
+    end})
+    print(run(x))
+    print(x:second(x:first()))
+    """
+    if kind in NATIVE_JIT:
+        if not (OUT / kind / "luajit").exists():
+            pytest.skip("optional LuaJIT compiler")
+        assert check_jit(kind, program.encode()) == 2
+    else:
+        compare(kind, program)
+
+
+@pytest.mark.parametrize("kind", [*NATIVE_JIT, *RELEASES])
+def test_wide_arguments_keep_fixed_nils_before_varargs(kind: str) -> None:
+    if kind in NATIVE_JIT:
+        if not (OUT / kind / "luajit").exists():
+            pytest.skip("optional LuaJIT compiler")
+        compiler = Compiler("luajit", kind, "strip")
+    else:
+        compiler = Compiler("target", RELEASES[kind][0], "strip")
+    for value in ("1," + "nil," * 150 + "...", ",".join(map(str, range(1, 133)))):
+        source = "return take(x:m(" + value + "))"
+        original = compiler.compile(source)
+        result = reconstruct(original)
+        assert result.source.replace(" ", "") == source.replace(" ", "")
+        assert compare_chunks(original, compiler.compile(result.source)).status == "exact"
+
+
+@pytest.mark.parametrize("kind", NATIVE_JIT)
+def test_jit_capture_slots_and_loop_marker(kind: str) -> None:
+    from luadec import assemble, assembly, load
+
+    if not (OUT / kind / "luajit").exists():
+        pytest.skip("optional LuaJIT compiler")
+    compiler = Compiler("luajit", kind, "strip")
+    data = compiler.dump(
+        "local a=Read() while a do a=Step(a) end "
+        "return function(b) return function() return a,b end end"
+    )
+    frames = listing(load(data))["functions"]
+    (marker,) = (r for r in frames[0]["instructions"] if r["name"] == "LOOP")
+    assert marker["target"] is None and marker["region_end"] > marker["pc"]
+    assert marker["flow"] == "next"
+    (closure,) = (r for r in frames[1]["instructions"] if r["name"] == "FNEW")
+    assert "capture U0 <- U0, capture U1 <- R0" in closure["comment"]
+    assert closure["reads"] == (0,) and closure["upvalues"] == [0]
+    assert assemble(assembly(data)) == data

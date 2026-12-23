@@ -38,6 +38,8 @@ Two ideas proved useful in the Rust decompiler. Its [call lifting pass](https://
 * For constructors, a `TDUP` template can hold constants while later stores fill gaps. `TSETM` specifies where the final call or varargs expand. LuaDec keeps dynamic writes in evaluation order, bounds padding, and distinguishes a final one-result call from an open result list. Separate writes or a helper remain when the transformation cannot preserve the order.
 * The same [constructor analysis](https://github.com/jte/lua-decompiler/blob/feef0240126d8b0e34db0dff4c63608ccb2aa265/decompiler/src/simplify.rs#L489-L574) helped identify a PUC-Lua case. A named store can interrupt list evaluation before `SETLIST`. LuaDec checks the register definitions used by the flush before placing these expressions back in a mixed literal. Regression tests cover Lua 5.0 through 5.5, Luau, and separate 49, 50 and 51 element list boundaries.
 
+The [native LuaJIT listing](https://github.com/jte/lua-decompiler/blob/feef0240126d8b0e34db0dff4c63608ccb2aa265/disassembler/src/luajit.rs#L139-L168) also highlighted that a call base alone says little about argument and result ranges. LuaDec now shares the register and pool effects used by its reference index with the disassembler. Tests compare the fields against the encoded words, including open tails, frame gaps, closure slots and loop region markers.
+
 ## Findings and decisions
 
 | Evidence | Useful behavior or constraint | Application in LuaDec |

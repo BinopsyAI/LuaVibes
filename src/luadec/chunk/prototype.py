@@ -33,7 +33,7 @@ class TableHint:
 
     capacity: int
     previous_object_pc: int = -1
-    keep_nil: bool = False
+    next_object_pc: int = -1
 
 
 @dataclass(slots=True)

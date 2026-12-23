@@ -118,7 +118,7 @@ class Lowerer(RegisterBuilder[JitPrototype]):
                 self.p.jit_tables[len(self.p.code)] = TableHint(
                     len(obj.array),
                     self.first_object.get(d - 1, -1),
-                    self.chunk.version == "LuaJIT 2.1",
+                    self.first_object.get(d + 1, -1),
                 )
             elif d < 0x800:
                 # TNEW with a hash part may only reserve the array for key 0.
