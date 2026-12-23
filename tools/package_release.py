@@ -160,7 +160,7 @@ def check_packages(wheel: Path, sdist: Path, revision: dict[str, str]) -> None:
     }
     with ZipFile(wheel) as package:
         names = package.namelist()
-        actual = {name for name in names if name.startswith("luadec/") and name.endswith(".py")}
+        actual = {name for name in names if name.startswith("luadec/") and not name.endswith("/")}
         if actual != set(modules) or len(names) != len(set(names)):
             raise ValueError("unexpected or missing wheel modules")
         for name, expected in modules.items():
@@ -176,7 +176,7 @@ def check_packages(wheel: Path, sdist: Path, revision: dict[str, str]) -> None:
         actual = {
             name.removeprefix(f"{PREFIX}/src/")
             for name in files
-            if name.startswith(f"{PREFIX}/src/luadec/") and name.endswith(".py")
+            if name.startswith(f"{PREFIX}/src/luadec/")
         }
         if actual != set(modules):
             raise ValueError("unexpected or missing source distribution modules")

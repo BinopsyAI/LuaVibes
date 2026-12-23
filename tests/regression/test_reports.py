@@ -14,6 +14,9 @@ def test_validation_report_pins_executable_inputs() -> None:
     names = validate.source_hashes()
     for path in (
         "src/luadec/cli.py",
+        "src/luadec/inspection/explorer.js",
+        "src/luadec/inspection/explorer.html",
+        "src/luadec/inspection/explorer.css",
         "tools/validate.py",
         "tools/validation_worker.py",
         "tools/stress.py",

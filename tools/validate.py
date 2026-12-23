@@ -221,6 +221,10 @@ def source_hashes() -> dict[str, str]:
     files.extend(
         ROOT / name
         for name in (
+            "src/luadec/py.typed",
+            "src/luadec/inspection/explorer.html",
+            "src/luadec/inspection/explorer.css",
+            "src/luadec/inspection/explorer.js",
             "pyproject.toml",
             "MANIFEST.in",
             "toolchains/SHA512SUMS",

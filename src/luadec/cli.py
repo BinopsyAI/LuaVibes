@@ -22,6 +22,7 @@ from .chunk.header import MAGIC, version_name
 from .errors import LuaError
 from .inspection import commands
 from .inspection.diff import difference, difference_text
+from .inspection.explorer import explorer
 from .jit import MAGIC as JIT_MAGIC
 from .opcodes import OpcodeTable
 from .symbols import MissingSymbols, symbol_file, symbol_map
@@ -73,6 +74,14 @@ def parser() -> argparse.ArgumentParser:
         help="list function paths, offsets and frame sizes",
     )
     commands.arguments(mode)
+    mode.add_argument(
+        "--html",
+        "--explore",
+        dest="mode",
+        action="store_const",
+        const="html",
+        help="save an interactive offline bytecode explorer",
+    )
     mode.add_argument(
         "--assembly",
         dest="mode",
@@ -602,6 +611,7 @@ def _process(
         suffixes = {
             "dis": ".dis.txt",
             "assembly": ".lasm",
+            "html": ".html",
             **commands.SUFFIXES,
             "dec": ".lua",
             "extract": ".luac",
@@ -659,6 +669,8 @@ def _process(
                 doc = None
                 if mode == "extract":
                     result = bytes(data[item.offset : item.offset + item.length])
+                elif mode == "html":
+                    result = explorer(chunk, table=table, function=args.function, name=path.name)
                 elif mode == "assembly":
                     result = render_assembly(data, chunk, table)
                 elif mode == "dis":

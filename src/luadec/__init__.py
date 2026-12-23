@@ -8,6 +8,7 @@ from .decompiler.result import Diagnostic, Reconstruction
 from .disassembler import disassemble, listing
 from .errors import ChunkError, LuaError, ReconstructionError
 from .inspection.diff import difference
+from .inspection.explorer import explorer
 from .inspection.flow import control_flow, graphviz
 from .inspection.locals import lifetimes
 from .inspection.references import calls, constants, references
@@ -37,6 +38,7 @@ __all__ = [
     "decompile",
     "difference",
     "disassemble",
+    "explorer",
     "functions",
     "graphviz",
     "lifetimes",

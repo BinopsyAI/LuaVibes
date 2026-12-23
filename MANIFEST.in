@@ -6,3 +6,5 @@ recursive-include tests *.py
 recursive-include tests/fixtures *.luac *.lua *.list *.txt *.json *.exe *.dll *.macho *.dylib *.so *.o *.elf
 include docs/research/catalog.json
 include toolchains/luau.json tools/luau_fixture.cpp
+include src/luadec/py.typed
+include src/luadec/inspection/explorer.html src/luadec/inspection/explorer.css src/luadec/inspection/explorer.js

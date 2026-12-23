@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-@@HASH@@'; connect-src 'none'; media-src 'none'; base-uri 'none'; form-action 'none'">
+<title>LuaDec · Bytecode explorer</title>
+<style>@@STYLE@@</style>
+</head>
+<body>
+<header>
+  <div id="brand">
+    <svg viewBox="0 0 32 32" width="31" height="31" aria-hidden="true"><circle cx="14" cy="18" r="12" fill="#61dbbf"/><circle cx="20" cy="12" r="9" fill="#142936"/><circle cx="24.5" cy="6.5" r="4.5" fill="#ffbf85"/><path d="M15 2Q2 4 1 16M30 15Q31 24 23 29" fill="none" stroke="#bdd5dc" stroke-linecap="round" stroke-dasharray="2 4"/></svg>
+    <b>LuaDec</b><span>Explorer</span>
+  </div>
+  <div id="filename"></div>
+  <div class="headActions"><button id="download" type="button" title="Download recovered Lua as untrusted text">Save Lua</button><button id="about" type="button">File details</button></div>
+</header>
+<div id="notice" hidden></div>
+<main>
+  <aside id="nav" aria-label="Function tree">
+    <div class="sideTitle"><h2>Functions</h2><span id="fnTotal" class="count"></span></div>
+    <input id="filter" aria-label="Filter function names and paths" type="search" placeholder="Filter functions" autocomplete="off">
+    <div id="tree"></div>
+    <div id="navFoot"></div>
+  </aside>
+  <section id="workspace">
+    <div class="context">
+      <div class="mobileNav"><button type="button" id="openTree">Functions</button><button type="button" id="openInspect">Inspect</button></div>
+      <div class="titlebar"><div class="identity"><h1 id="current"></h1><div id="signature"></div></div><div id="badge"></div></div>
+      <div id="tabs" role="group" aria-label="Inspection views"></div>
+    </div>
+    <div class="toolbar">
+      <input id="query" type="search" aria-label="Filter the active view" placeholder="Filter instructions" autocomplete="off">
+      <span id="found" aria-live="polite"></span>
+      <button type="button" id="back" disabled aria-label="Restore previous instruction" title="Previous location">&#8592;</button>
+      <div class="pcGroup"><label for="pc">PC</label><input id="pc" type="number" min="1" value="1" aria-label="Instruction number"><button type="button" id="go">Go</button></div>
+    </div>
+    <div id="status" role="status" hidden></div>
+    <div id="view" tabindex="0" aria-label="Selected view"></div>
+    <div class="foot"><span id="results"></span><div><button type="button" id="prev">Previous</button><button type="button" id="next">Next</button></div></div>
+  </section>
+  <aside id="detail" aria-label="Instruction details">
+    <div class="sideTitle"><h2>Inspector</h2><span id="pcBadge" class="count"></span></div>
+    <div id="details"></div>
+  </aside>
+</main>
+<button id="shade" type="button" hidden aria-label="Close side panel"></button>
+<dialog id="file"><div class="sideTitle"><h2>File details</h2><button id="close" type="button">Close</button></div><div id="filebody"></div></dialog>
+<noscript>Enable JavaScript locally to navigate this offline bytecode listing.</noscript>
+<script id="data" type="application/json">@@DATA@@</script>
+<script>@@SCRIPT@@</script>
+</body>
+</html>
