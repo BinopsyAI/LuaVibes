@@ -78,3 +78,63 @@ def test_generated_index_respects_numeric_pool(kind: str, stripped: bool) -> Non
 )
 def test_jit_template_values_and_truth(kind: str, strip: bool, program: bytes) -> None:
     roundtrip(OUT / kind / "luajit", program, strip)
+
+
+@pytest.mark.parametrize("version", ["2.4", "2.5", "3.0"])
+@pytest.mark.parametrize(("name", "arity"), [("f", 2), ("t:f", 3)])
+def test_arity_after_debug_lines(version: str, name: str, arity: int) -> None:
+    from build_legacy import matches
+    from check_legacy import compile_source
+    from targets import TARGETS
+
+    target = TARGETS["x86" if version == "2.4" else "x86_64"]
+    if not matches(version, target):
+        pytest.skip("optional historical compiler")
+    s = f"function {name}(\na,\nb\n)\n return a+b\nend".encode()
+    for flags in (["-d"], []):
+        c = load(compile_source(version, target, s, flags)[0])
+        assert c.main.children[0].params == arity
+
+
+@pytest.mark.parametrize("version", ["5.0", "5.0.1", "5.0.2", "5.0.3"])
+@pytest.mark.parametrize("stripped", [True, False])
+@pytest.mark.parametrize(
+    "source",
+    [
+        b"""local a,i={},1
+while i<=3 and a[i]==nil do
+    local k=i; a[i]=function() return k end; i=i+1
+end
+print(a[1](),a[2](),a[3](),i)""",
+        b"""local function pass(i) print(i) return i==2 end
+local i=1
+while pass(i) or true do i=i+1; if i>3 then break end end
+print(i)""",
+        b"""local function mark(i) print(i); return i<3 end
+local skip_guard,i=5,0
+while (mark(i) or mark(i+1)) and (mark(i-1) or mark(i*2)) do
+    i=i+1; if i>6 then break end
+    local k=i
+    local h=function() return k end
+    skip_guard=skip_guard+h()
+end
+print(i,skip_guard)""",
+    ],
+)
+def test_lua50_condition_with_intermediate_values(
+    version: str, stripped: bool, source: bytes
+) -> None:
+    from build_legacy import DEST, matches
+    from check_legacy import compile_source
+    from targets import TARGETS
+
+    target = TARGETS["x86_64"]
+    if not matches(version, target):
+        pytest.skip("optional historical compiler")
+    c = load(compile_source(version, target, source, ["-s"] if stripped else [])[0])
+    r = reconstruct(c, annotate=True)
+    assert r.source_map and len(r.source_map["lines"]) == len(r.source.splitlines())
+    folder = DEST / target.name / version
+    cmd = [str(folder / "lua"), "-"]
+    assert execute(cmd, source, seconds=3) == execute(cmd, r.source.encode(), seconds=3)
+    assert verify(c, r, compiler=folder / "luac").passed

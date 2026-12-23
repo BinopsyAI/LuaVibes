@@ -18,7 +18,7 @@ from .lift import Lifter
 from .names import ChunkNames, Names
 from .result import Diagnostic, LineMap, Origin, Reconstruction, make_map, native
 from .simplify import simplify
-from .structure import Structurer
+from .structure import Structurer, forward_skips
 
 
 def _redirect_continues(items: list[Statement], next_label: int) -> None:
@@ -54,33 +54,6 @@ def _redirect_continues(items: list[Statement], next_label: int) -> None:
                 visit(stmt.other)
 
     visit(items)
-
-
-def _forward_skips(items: list[Statement], flag: str) -> list[Statement]:
-    """Lua 5.1 has no goto. Guard the intervening statements of non-local forward edges."""
-    out: list[Statement] = []
-    guarded = False
-    test = Expr("un", "not ", (Expr("name", flag),))
-    for s in items:
-        if s.kind == "label":
-            text = f"if {flag} == {s.dest} then {flag} = nil end"
-            out.append(Statement("raw", s.pc, rhs=(Expr("raw", text),)))
-            continue
-        jumps = any(q.kind == "goto" for q in s.walk())
-        if s.kind == "goto":
-            s = Statement("assign", s.pc, (Expr("name", flag),), (Expr("literal", str(s.dest)),))
-        elif jumps:
-            s.body = _forward_skips(s.body, flag)
-            s.other = _forward_skips(s.other, flag)
-            if s.kind in ("for", "forin", "while", "repeat"):
-                s.body.append(
-                    Statement(
-                        "if", s.pc, rhs=(Expr("name", flag),), body=[Statement("break", s.pc)]
-                    )
-                )
-        out.append(Statement("if", s.pc, rhs=(test,), body=[s]) if guarded else s)
-        guarded |= jumps
-    return out
 
 
 def _loop_variables(items: list[Statement], lift: Lifter) -> None:
@@ -489,7 +462,7 @@ def reconstruct(
                 )
             )
         dead = frozenset(pc for pc, block in enumerate(ssa.cfg.owner) if block not in ssa.cfg.idom)
-        struct = Structurer(flat, lift.code, dead)
+        struct = Structurer(flat, lift.code, dead, allocate=names.allocate)
         items = struct.run()
         struct.labels = simplify(items, lift.volatile, set(names.scopes))
         _loop_variables(items, lift)
@@ -532,7 +505,7 @@ def reconstruct(
                     )
             flag = names.allocate("skip_to")
             lines.append(f"local {flag}")
-            items = _forward_skips(items, flag)
+            items = forward_skips(items, flag)
         lines.extend(_declarations(items, lift, bool(struct.labels)))
         if mapping:
             mapping.rows.extend(

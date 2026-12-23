@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from bisect import bisect_left
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import replace
 
 from ..errors import ReconstructionError
@@ -11,6 +12,33 @@ from ..opcodes import Instruction
 from .ast import Expr, Statement, invert, truth
 
 _TRANSFERS = {"branch", "jump", "assignjump"}
+
+
+def forward_skips(items: list[Statement], flag: str) -> list[Statement]:
+    """Guard the intervening statements of non-local forward edges."""
+    out: list[Statement] = []
+    guarded = False
+    test = Expr("un", "not ", (Expr("name", flag),))
+    for s in items:
+        if s.kind == "label":
+            text = f"if {flag} == {s.dest} then {flag} = nil end"
+            out.append(Statement("raw", s.pc, rhs=(Expr("raw", text),)))
+            continue
+        jumps = any(q.kind == "goto" for q in s.walk())
+        if s.kind == "goto":
+            s = Statement("assign", s.pc, (Expr("name", flag),), (Expr("literal", str(s.dest)),))
+        elif jumps:
+            s.body = forward_skips(s.body, flag)
+            s.other = forward_skips(s.other, flag)
+            if s.kind in ("for", "forin", "while", "repeat"):
+                s.body.append(
+                    Statement(
+                        "if", s.pc, rhs=(Expr("name", flag),), body=[Statement("break", s.pc)]
+                    )
+                )
+        out.append(Statement("if", s.pc, rhs=(test,), body=[s]) if guarded else s)
+        guarded |= jumps
+    return out
 
 
 def _test_pair(test: Expr, yes: list[Statement], no: list[Statement], pc: int) -> Statement:
@@ -50,7 +78,10 @@ class Structurer:
         flat: list[Statement],
         code: list[Instruction],
         unreachable: frozenset[int] = frozenset(),
+        *,
+        allocate: Callable[[str], str],
     ):
+        self.allocate = allocate
         self.unreachable = unreachable
         self.flat = flat
         self.code = code
@@ -231,12 +262,17 @@ class Structurer:
                         return None
                 block.append(part)
             block.append(Statement("break", latch.pc, start=end, last=latch.last))
-            nested = Structurer(block, self.code, self.unreachable)
-            prefix = nested.run()
+            nested = Structurer(block, self.code, self.unreachable, allocate=self.allocate)
+            prefix = nested.run(exit_loop=len(block) - 1)
             if nested.labels:
-                raise ReconstructionError(
-                    f"pc {latch.pc + 1}: cannot structure Lua 5.0 loop condition"
-                )
+                # Every internal target was checked to be forward above.
+                # Guard-local labels use a separate numbering space and
+                # must reset on every iteration, even after an early exit.
+                flag = self.allocate("skip_guard")
+                prefix = [
+                    Statement("raw", latch.pc, rhs=(Expr("raw", f"local {flag}"),)),
+                    *forward_skips(prefix, flag),
+                ]
         body = self._body(first, guard, {guard}, post)
         if guard in self.labels:
             body.append(Statement("nop", self.flat[guard].pc, start=self.flat[guard].start))
@@ -457,9 +493,9 @@ class Structurer:
             terminated = stmt.kind in ("return", "break", "goto")
         return result
 
-    def run(self) -> list[Statement]:
+    def run(self, *, exit_loop: int | None = None) -> list[Statement]:
         size = len(self.flat)
-        stmts = self._body(0, size, {size})
+        stmts = self._body(0, size, {size}, exit_loop)
         pending = self.labels.copy()
         result = self._label(stmts, pending)
         if size in pending:

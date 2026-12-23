@@ -51,6 +51,7 @@ class StackReader(Parser):
         bind = r.uint(2) if parent is not None else 0
         p = StackPrototype(source, line, 0, 0, 0, 0, code_offset=r.pos)
         code = self._code(length)
+        in_prologue = parent is not None
         current = 0
         refs: dict[int, tuple[bytes, int, int]] = {}
         while code.pos < code.end:
@@ -62,7 +63,7 @@ class StackReader(Parser):
             args: list[int | float] = []
             if name in op.EARLY_BYTE:
                 args = [code.byte()]
-                if name == "ADJUST" and parent is not None and not p.rows:
+                if name == "ADJUST" and in_prologue:
                     p.params = int(args[0])
                 if name == "VARARGS":
                     p.flags = 1
@@ -91,6 +92,10 @@ class StackReader(Parser):
                 row.target = code.pos + (-1 if "UP" in name else 1) * int(args[0])
             if name == "SETLINE":
                 current = int(args[0])
+            else:
+                # A multiline argument list can emit several leading
+                # line records before ADJUST (or ADJUST0).
+                in_prologue = False
             p.lines.append(current)
         if p.rows[-1].name not in ("RETCODE", "RETCODE0"):
             r.fail("missing return in early function")
