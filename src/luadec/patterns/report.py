@@ -67,14 +67,14 @@ def report(c: Chunk, listing: Record, decisions: tuple[Evidence, ...], *, whole:
     for fn in listing["functions"]:
         path = fn["path"]
         facts = []
-        for first, last, key in features(c, prototypes[path], fn["instructions"]):
+        for first, pc, last, key in features(c, prototypes[path], fn["instructions"]):
             if key not in observations:
                 continue
             kind, probe, contrast = observations[key]
             facts.append(
                 dict(
                     first=first,
-                    pc=last if c.is_stack else first,
+                    pc=pc,
                     last=last,
                     signature=key,
                     probe=probe,

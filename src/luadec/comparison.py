@@ -77,6 +77,21 @@ def changes(p: Prototype, q: Prototype) -> list[str]:
         scalar(x) != scalar(y) for x, y in zip(p.constants, q.constants, strict=True)
     ):
         result.append("constants")
+    if p.templates or q.templates:
+
+        def template_data(
+            frame: Prototype,
+        ) -> dict[int, list[tuple[tuple[type, object], tuple[type, object]]]]:
+            return {
+                site: [(scalar(key), scalar(value)) for key, value in fields]
+                for site, fields in frame.templates.items()
+                if fields
+            }
+
+        if template_data(p) != template_data(q):
+            result.append("templates")
+    if p.extended_literals != q.extended_literals:
+        result.append("extended-literals")
     if list(_objects(p)) != list(_objects(q)):
         result.append("objects")
     return result

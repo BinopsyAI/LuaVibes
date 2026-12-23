@@ -9,7 +9,15 @@ from check_luau import compile_program
 from targets import ARTIFACTS
 from validate import execute
 
-from luadec import compare_chunks, compiler_patterns, decompile, load, load_luau, reconstruct
+from luadec import (
+    compare_chunks,
+    compiler_patterns,
+    decompile,
+    listing,
+    load,
+    load_luau,
+    reconstruct,
+)
 from luadec.luau import LuauChunk
 from luadec.patterns.signatures import profile
 
@@ -33,6 +41,27 @@ def test_explicit_string_key_and_imported_member(version: int, level: int) -> No
     for k in ("short word", "end", "field-name"):
         invalid = luau(version, f'return Ledger["{k}"]', level)
         assert not reconstruct(invalid).pattern_evidence
+
+
+@pytest.mark.parametrize("revision", [1, 6, 7, 14])
+@pytest.mark.parametrize(
+    ("level", "source", "base", "kind"),
+    [
+        (0, "return Account.Name", "GETGLOBAL", "dotted"),
+        (1, 'return Account["Name"]', "GETIMPORT", "indexed"),
+        (2, 'return Account["Name"]', "GETIMPORT", "indexed"),
+    ],
+)
+def test_luau_key_span_includes_base_and_anchors_lookup(
+    revision: int, level: int, source: str, base: str, kind: str
+) -> None:
+    chunk = luau(revision, source, level)
+    observations = compiler_patterns(chunk)["functions"][0]["observations"]
+    event = next(row for row in observations if row["kind"] == kind)
+    rows = listing(chunk)["functions"][0]["instructions"]
+    span = rows[event["first"] - 1 : event["last"]]
+    assert [row["name"] for row in span] == [base, "AUX", "GETTABLEKS", "AUX"]
+    assert event["pc"] == span[2]["pc"]
 
 
 @pytest.mark.parametrize("revision", [11, 12, 13, 14])

@@ -213,7 +213,7 @@ def mine(compiler: Compiler) -> Run:
                 observed[example.name] = {
                     feature
                     for fn in native(c)["functions"]
-                    for _, _, feature in features(c, functions[fn["path"]], fn["instructions"])
+                    for _, _, _, feature in features(c, functions[fn["path"]], fn["instructions"])
                 }
             if vote := training(c, example):
                 proposals.append((example, *vote))

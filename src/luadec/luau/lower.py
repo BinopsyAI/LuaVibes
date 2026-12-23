@@ -77,6 +77,17 @@ class Lowerer(RegisterBuilder[LuauPrototype]):
             pc = self.ops[pc].target
         return pc
 
+    def _same_loop_target(self, left: int | None, right: int | None) -> bool:
+        # A terminal break can become a copy of the final RETURN at the
+        # body entry, the loop exit, or both. Its base and arity must agree.
+        a, b = self._through(left), self._through(right)
+        if a is None or b is None or not (0 <= a < len(self.ops) and 0 <= b < len(self.ops)):
+            return False
+        return a == b or (
+            self.ops[a].name == self.ops[b].name == "RETURN"
+            and self.ops[a].word == self.ops[b].word
+        )
+
     def _loops(self) -> dict[int, int]:
         # The optimizer can thread a loop's empty exit or its body edge
         # past one or more jumps. Check the physical latch *and* the two
@@ -91,24 +102,11 @@ class Lowerer(RegisterBuilder[LuauPrototype]):
             elif op.name.startswith(("FORNLOOP", "FORGLOOP")) and starts.get(key):
                 prep = starts[key].pop()
                 first = prep.pc + 1
-                body = self._through(first)
-                if body is None or self._through(op.target) != body:
+                if not self._same_loop_target(first, op.target):
                     continue
                 if numeric:
-                    end = self._through(op.pc + 1)
-                    alternate = self._through(prep.target)
-                    if end is None or alternate is None:
+                    if not self._same_loop_target(op.pc + 1, prep.target):
                         continue
-                    if alternate != end:
-                        # Empty-loop and exhausted-loop exits can be threaded
-                        # to two copies of the same RETURN instruction.
-                        if not (
-                            0 <= end < len(self.ops)
-                            and 0 <= alternate < len(self.ops)
-                            and self.ops[end].name == "RETURN"
-                            and self.ops[end].word == self.ops[alternate].word
-                        ):
-                            continue
                     redirects[prep.pc] = op.pc
                 elif prep.target != op.pc:
                     continue

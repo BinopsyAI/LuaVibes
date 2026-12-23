@@ -182,3 +182,16 @@ function f(a)
 end
 print(f(1),f(nil))""",
     )
+
+
+@pytest.mark.parametrize("version", ["5.0", "5.0.1", "5.0.2", "5.0.3"])
+def test_rotated_condition_is_not_the_skip_destination(version: str) -> None:
+    check(
+        version,
+        """local n=0
+while (n or 0)<4 do
+ n=n+1
+ if n==1 or n==3 then print(1) else print(2) end
+end
+print(n)""",
+    )

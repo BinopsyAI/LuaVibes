@@ -16,6 +16,12 @@ EXPRESSIONS = (
     "(test(i) and test(i+1)) or (i==1 and test(i-1))",
 )
 PROGRAMS = {
+    "continue_to_guard": """local i=0
+while (i or 0)<3 do
+    i=i+1
+    if i==1 or i==2 then print(1) else print(2) end
+end
+print(i)""",
     "arithmetic": "local x,y=6,2;print(-x,x/y,x^y)",
     "recursive": "local function f(n) if n<1 then return 1 end return n*f(n-1) end print(f(5))",
     "mutating": "local x=1;local function f(v) x=x+v;return x end; print(f(3),f(7))",

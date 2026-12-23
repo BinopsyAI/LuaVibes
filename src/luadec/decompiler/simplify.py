@@ -152,6 +152,32 @@ def _group(
     items[:] = result
 
 
+def _disabled(items: list[Statement], counts: Counter[int], dead: frozenset[int]) -> None:
+    """Retain a LuaJIT dead arm behind a literal guard, with no fake live edge."""
+    start = None
+    for n, s in enumerate(items):
+        if s.kind == "goto":
+            start = n if s.dest is not None and counts[s.dest] == 1 else None
+        elif start is not None and s.kind == "label":
+            jump = items[start]
+            if s.dest == jump.dest and n > start + 1:
+                items[start] = Statement(
+                    "if",
+                    jump.pc,
+                    rhs=(Expr("literal", "false"),),
+                    body=items[start + 1 : n],
+                    start=jump.start,
+                )
+                for i in range(start + 1, n + 1):
+                    items[i] = Statement("nop", items[i].pc)
+            start = None
+        elif start is not None and any(
+            q.pc not in dead or q.kind in ("goto", "label") for q in s.walk()
+        ):
+            start = None
+    items[:] = [s for s in items if s.kind != "nop"]
+
+
 def simplify(
     items: list[Statement],
     volatile: set[str],
@@ -159,6 +185,7 @@ def simplify(
     *,
     retained: set[tuple[int, int]],
     historical: bool = False,
+    jit_dead: frozenset[int] = frozenset(),
 ) -> set[int]:
     counts = Counter(
         s.dest for item in items for s in item.walk() if s.kind == "goto" and s.dest is not None
@@ -170,6 +197,8 @@ def simplify(
                 visit(stmt.body)
             if stmt.other:
                 visit(stmt.other)
+        if jit_dead:
+            _disabled(body, counts, jit_dead)
         _diamonds(body, counts, volatile)
         _group(body, volatile, named, historical, retained)
 

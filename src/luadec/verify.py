@@ -29,7 +29,7 @@ from .comparison import changes, compatible, scalar
 from .decompiler.result import Reconstruction
 from .errors import LuaError, ReconstructionError
 from .folding import Key, folded_booleans
-from .jit.opcodes import PRIMITIVES, decode
+from .jit.opcodes import PRIMITIVES, Op, decode
 from .jit.reader import FR2, CData, JitPrototype, Table
 from .luau import LuauChunk
 from .luau.profiles import PROFILES
@@ -270,8 +270,31 @@ class _Facts:
     items: set[Key] = field(default_factory=set)
     returns: set[int] = field(default_factory=set)
     calls: int = 0
+    iterator_calls: int = 0
     compared_booleans: set[bool] = field(default_factory=set)
     math_ops: Counter[str] = field(default_factory=Counter)
+
+
+def _jit_reachable(ops: list[Op]) -> set[int]:
+    """An epilogue after an unconditional return is not a result alternative."""
+    seen: set[int] = set()
+    todo = [0]
+    while todo:
+        pc = todo.pop()
+        if not 0 <= pc < len(ops) or pc in seen:
+            continue
+        seen.add(pc)
+        i = ops[pc]
+        if i.name in ("RET", "RET0", "RET1", "RETM", "CALLT", "CALLMT"):
+            continue
+        if i.target is not None and i.name not in ("LOOP", "ILOOP"):
+            todo.append(i.target)
+        if i.name in ("UCLO", "JMP", "ISNEXT"):
+            continue
+        if i.name.startswith("IS") and i.name not in ("ISTYPE", "ISNUM"):
+            todo.append(pc + 2)
+        todo.append(pc + 1)
+    return seen
 
 
 def _facts(c: Chunk, p: Prototype, table: OpcodeTable | None) -> _Facts:
@@ -293,7 +316,11 @@ def _facts(c: Chunk, p: Prototype, table: OpcodeTable | None) -> _Facts:
                     items.add(scalar(key))
                     if item is not None:
                         items.add(scalar(item))
-        for op in decode(p, c.version):
+        ops = list(decode(p, c.version))
+        reachable = _jit_reachable(ops)
+        for op in ops:
+            if op.pc not in reachable:
+                continue
             if op.name[:3] in ("ADD", "SUB", "MUL", "DIV", "MOD", "POW") or op.name in (
                 "BNOT",
                 "BAND",
@@ -308,10 +335,16 @@ def _facts(c: Chunk, p: Prototype, table: OpcodeTable | None) -> _Facts:
                 facts.math_ops[
                     op.name.removesuffix("VV").removesuffix("VN").removesuffix("NV")
                 ] += 1
-            if op.name in ("CALLT", "CALLMT", "RETM"):
+            if op.name in ("CALLT", "CALLMT"):
                 facts.returns.add(-1)
-            if op.name in ("CALL", "CALLM", "CALLMT", "CALLT"):
+            elif op.name == "RETM":
+                facts.returns.add(-1 - op.d)
+            if op.name in ("CALL", "CALLM", "CALLMT", "CALLT", "ITERC", "ITERN"):
                 facts.calls += 1
+            if op.name in ("ITERC", "ITERN"):
+                facts.iterator_calls += 1
+            if op.name == "RET0" or (op.name == "RET" and op.d == 1):
+                facts.returns.add(0)
             if op.name == "RET1":
                 facts.returns.add(1)
             elif op.name == "RET" and op.d > 1:
@@ -335,8 +368,23 @@ def _facts(c: Chunk, p: Prototype, table: OpcodeTable | None) -> _Facts:
                 continue
             if i.name in ("CALL", "TAILCALL"):
                 facts.calls += 1
-            if i.name == "TAILCALL" or (i.name == "RETURN" and i.b == 0):
+            iterator = "TFORLOOP" if c.version <= "5.1" else "TFORCALL"
+            if i.name == iterator and not p.stack_version:
+                facts.calls += 1
+                facts.iterator_calls += 1
+            if i.name == "TAILCALL":
                 facts.returns.add(-1)
+            elif i.name == "RETURN" and i.b == 0:
+                # Negative widths encode the fixed prefix before the open
+                # call/varargs. Returning nil,... is wider than returning ...
+                prefix = 0
+                if i.pc:
+                    prior = cfg.code[i.pc - 1]
+                    if prior.name in ("CALL", "VARARG") and prior.count == 0:
+                        prefix = max(0, prior.a - i.a)
+                facts.returns.add(-1 - prefix)
+            elif i.name == "RETURN0" or (i.name == "RETURN" and i.b == 1):
+                facts.returns.add(0)
             if i.semantic in BINARY or i.name in ("BNOT", "UNM", "LEN"):
                 name = i.semantic
                 if i.name in ("SHLI", "SHRI", "ADDI") and i.pc + 1 < len(cfg.code):
@@ -597,6 +645,8 @@ def compare_chunks(
     lost_returns = False
     changed_math = False
     changed_predicate = False
+    lost_iterator = False
+    changed_template = False
     # Use the emitter's explicit helper relocation map when available.
     # A caller that provides only a count can check global retention.
     for k, p in new.items():
@@ -613,6 +663,11 @@ def compare_chunks(
         lost_returns |= f.returns != returns if match else bool(f.returns - returns)
         if match:
             changed_predicate |= bool(f.compared_booleans - match.compared_booleans)
+            lost_iterator |= f.iterator_calls > match.iterator_calls
+            alternate = new[target_path]
+            if old[k].code == alternate.code and (old[k].templates or old[k].extended_literals):
+                different = changes(old[k], alternate)
+                changed_template |= "templates" in different or "extended-literals" in different
             if f.math_ops != match.math_ops:
                 changed_math = True
         absent = f.items - values
@@ -638,6 +693,10 @@ def compare_chunks(
         reasons.append("numeric or boolean literals missing after recompilation")
     if detail["original_calls"] > detail["rebuilt_calls"]:
         reasons.append("call sites missing after recompilation")
+    if lost_iterator:
+        reasons.append("iterator invocation missing after recompilation")
+    if changed_template:
+        reasons.append("template or extended literal changed after recompilation")
     if lost_returns:
         reasons.append("return arity changed after recompilation")
     if changed_predicate:

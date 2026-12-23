@@ -60,29 +60,34 @@ def forward_skips(
 ) -> list[Statement]:
     """Guard the intervening statements of non-local forward edges."""
     out: list[Statement] = []
-    guarded = False
+    pending: set[int] = set()
     test = Expr("un", "not ", (Expr("name", flag),))
     for s in items:
         if s.kind in ("goto", "label") and s.dest is None:
             raise ReconstructionError("missing destination for a forward transfer")
         if s.kind == "label" and s.dest is not None:
+            pending.discard(s.dest)
             text = f"if {flag} == {number(s.dest)} then {flag} = nil end"
             out.append(Statement("raw", s.pc, rhs=(Expr("raw", text),)))
             continue
-        jumps = any(q.kind == "goto" for q in s.walk())
+        # Only a transfer leaving this statement can suppress a later
+        # sibling. After the last destination, a guard could incorrectly
+        # make a function-ending return look conditional to a compiler.
+        jumps = {q.dest for q in s.walk() if q.kind == "goto" and q.dest is not None}
+        escaping = jumps - {q.dest for q in s.walk() if q.kind == "label"} if jumps else set()
         if s.kind == "goto" and s.dest is not None:
             s = Statement("assign", s.pc, (Expr("name", flag),), (Expr("literal", number(s.dest)),))
         elif jumps:
             s.body = forward_skips(s.body, flag, number)
             s.other = forward_skips(s.other, flag, number)
-            if s.kind in ("for", "forin", "while", "repeat"):
+            if escaping and s.kind in ("for", "forin", "while", "repeat"):
                 s.body.append(
                     Statement(
                         "if", s.pc, rhs=(Expr("name", flag),), body=[Statement("break", s.pc)]
                     )
                 )
-        out.append(Statement("if", s.pc, rhs=(test,), body=[s]) if guarded else s)
-        guarded |= jumps
+        out.append(Statement("if", s.pc, rhs=(test,), body=[s]) if pending else s)
+        pending.update(escaping)
     return out
 
 
@@ -140,6 +145,7 @@ class Structurer:
         self.incoming: dict[int, list[int]] = defaultdict(list)
         self.back: dict[int, list[int]] = defaultdict(list)
         self.labels: set[int] = set()
+        self.guard_labels: dict[int, Statement] = {}
         self.depth = 0
         self.budget = 4_000_000
         for pos, s in enumerate(flat):
@@ -325,7 +331,12 @@ class Structurer:
                 ]
         body = self._body(first, guard, {guard}, post)
         if guard in self.labels:
-            body.append(Statement("nop", self.flat[guard].pc, start=self.flat[guard].start))
+            # The rotated condition now also occurs at the loop head.
+            # Only the original body tail owns forward transfers that
+            # continue to it; reset their flags before testing for break.
+            anchor = Statement("nop", self.flat[guard].pc, start=self.flat[guard].start)
+            self.guard_labels[guard] = anchor
+            body.append(anchor)
         loop = Statement(
             "while",
             self.flat[guard].pc,
@@ -509,7 +520,12 @@ class Structurer:
         terminated = False
         for stmt in items:
             index = bisect_left(self.starts, stmt.start)
-            if index in pending and self.starts[index] == stmt.start:
+            if (
+                index in pending
+                and index < len(self.starts)
+                and self.starts[index] == stmt.start
+                and self.guard_labels.get(index, stmt) is stmt
+            ):
                 pending.remove(index)
                 # Dropping intervening dead instructions can make a goto
                 # adjacent to its own label. Lua 5.2 can redirect the entire

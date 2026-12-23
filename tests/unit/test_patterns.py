@@ -93,6 +93,7 @@ def test_instruction_and_companion(
         assert observed[0]["level"] == "ambiguous"
     else:
         assert observed[0]["level"] == "encoding"
+        assert observed[0]["pc"] == observed[0]["first"]
         assert observed[0]["last"] == observed[0]["first"] + 1
 
 
@@ -220,7 +221,8 @@ def test_luau_key_range_includes_auxiliary_word(pattern_bytes: dict[str, bytes])
     event = reconstruct(c).pattern_evidence[0]
     assert (event.first, event.pc, event.last) == (2, 4, 5)
     obs = compiler_patterns(c)["functions"][0]["observations"]
-    assert any((row["pc"], row["last"]) == (4, 5) for row in obs)
+    indexed = next(row for row in obs if row["kind"] == "indexed")
+    assert (indexed["first"], indexed["pc"], indexed["last"]) == (2, 4, 5)
 
 
 def test_suppressed_signatures_are_not_live():
@@ -235,8 +237,11 @@ def test_suppressed_signatures_are_not_live():
         assert all(left != right for left, right in excluded.values())
 
 
-def test_stack_lookup_evidence_identifies_consumer(pattern_bytes: dict[str, bytes]) -> None:
-    c = load(pattern_bytes["stack"])
+@pytest.mark.parametrize("name", ["stack", "stack-native", "stack-text"])
+def test_stack_lookup_evidence_identifies_consumer(
+    pattern_bytes: dict[str, bytes], name: str
+) -> None:
+    c = load(pattern_bytes[name])
     indexed = next(
         e for e in compiler_patterns(c)["functions"][0]["observations"] if e["kind"] == "indexed"
     )

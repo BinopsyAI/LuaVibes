@@ -180,9 +180,12 @@ class Lifter:
                 candidates = [
                     reg
                     for reg in ssa.cfg.effects[ins.pc].reads
-                    if p.params + int(self.vararg_name) <= reg < closed
+                    if reg < closed and not (implicit and reg == p.params)
                 ]
                 if len(candidates) > 1:
+                    # Prefer locals, which already have explicit initializers.
+                    # Stable parameters can share the same table when needed.
+                    candidates.sort(key=lambda reg: reg < p.params)
                     self.spilled.update(candidates[:3])
         if p.stack_version:
             # Historical %name captures require a real lexical slot.

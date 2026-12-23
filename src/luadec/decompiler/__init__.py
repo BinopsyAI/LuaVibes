@@ -222,13 +222,15 @@ def _declarations(
             for node in expr.walk()
         )
     ):
-        name = lift.names.spill
-        anchor = lift.spill_parameter
-        if anchor is None:
-            prelude.insert(0, f"local {name} = {{}}")
-        else:
-            saved = f"[{lift.index_text(anchor)}] = {name}" if anchor in lift.spilled else ""
-            prelude.insert(0, f"{name} = {{{saved}}}")
+        # Copy incoming values before replacing a formal with the table.
+        # Explicit keys preserve the register indices across nil arguments.
+        saved = ", ".join(
+            f"[{lift.index_text(reg)}] = {lift.names.params[reg]}"
+            for reg in range(lift.p.params)
+            if reg in lift.spilled
+        )
+        prefix = "local " if lift.spill_parameter is None else ""
+        prelude.insert(0, f"{prefix}{lift.names.spill} = {{{saved}}}")
     if lift.helper and lift.v == "5.0":
         prelude.extend(
             [
@@ -589,6 +591,7 @@ def reconstruct(
             set(names.scopes),
             retained=set(lift.guidance.retain),
             historical=bool(p.stack_version),
+            jit_dead=dead if original.is_jit else frozenset(),
         )
         if p.stack_version:
             from ..stack.source import fold_guards
