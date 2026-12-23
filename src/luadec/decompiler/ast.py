@@ -108,6 +108,16 @@ class Expr:
             # the last argument or returned value. Keep its arity fixed.
             return f"({op})" if last else op
         if self.kind == "table":
+            if op == "stack":
+                # Before 5.0 a constructor has at most one list and one
+                # record part, delimited with a semicolon.
+                fields = []
+                for j, arg in enumerate(args):
+                    if j:
+                        changed = (arg.kind == "pair") != (args[j - 1].kind == "pair")
+                        fields.append("; " if changed else ", ")
+                    fields.append(bare(arg, last=True))
+                return "{" + "".join(fields) + "}"
             return "{" + expr_list(args) + "}"
         if self.kind == "pair":
             key = op if op else "[" + args[0].lua() + "]"
@@ -189,6 +199,10 @@ class Statement:
 
 def _line(s: Statement) -> str:
     lhs = ", ".join(v.lua() for v in s.lhs)
+    if s.kind == "definition":
+        return "function " + lhs + s.rhs[0].text[len("function") :]
+    if s.kind == "function-value":
+        return "local " + lhs + " = " + s.rhs[0].text
     if s.kind == "assign":
         prefix = "local " if s.local else ""
         if s.local and len(s.lhs) == len(s.rhs) == 1 and s.rhs[0].kind == "function":

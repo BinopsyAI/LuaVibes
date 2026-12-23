@@ -29,7 +29,16 @@ def _key(expr: Expr) -> str | None:
 
 
 class Folder:
-    def __init__(self, ssa: SSA, captured: set[str], local_names: set[str], targets: set[int]):
+    def __init__(
+        self,
+        ssa: SSA,
+        captured: set[str],
+        local_names: set[str],
+        targets: set[int],
+        *,
+        stack_version: str | None = None,
+    ):
+        self.stack_version = stack_version
         self.ssa = ssa
         self.captured = captured
         self.local_names = local_names
@@ -91,11 +100,23 @@ class Folder:
         # Substitution in a predicate with an edge assignment would duplicate its source.
         if any(reg in stmt.regs() for stmt in s.body):
             return False
-        exprs = (*s.lhs, *s.rhs) if s.kind in ("store", "setlist") else s.rhs
+        exprs = (*s.lhs, *s.rhs) if s.kind in ("store", "setlist", "setmap") else s.rhs
         matches = [node for expr in exprs for node in expr.walk() if node.reg == reg]
         if len(matches) != 1 or not self._single_use(prev, reg, matches[0]):
             return False
         target = matches[0]
+        if self.stack_version:
+            # Historical Lua requires a name (or a suffix chain on a
+            # name) to begin a call or an indexing expression.
+            prefix = value.kind in ("reg", "name", "index", "field") or (
+                self.stack_version >= "3.1" and value.kind in ("call", "method")
+            )
+            if not prefix and any(
+                node.kind in ("field", "index", "call", "method") and node.args[0] is target
+                for expr in exprs
+                for node in expr.walk()
+            ):
+                return False
         if value.kind not in ("reg", "literal") and any(
             part.kind == "bin"
             and part.text in ("and", "or")
@@ -142,11 +163,13 @@ class Folder:
             # Assigning a field evaluates its base and key, without reading the field.
             if s.kind == "store" and s.lhs[0].kind in ("field", "index"):
                 exprs = (*s.lhs[0].args, *s.rhs)
+            elif self.stack_version and s.kind == "store" and s.lhs[0].kind == "name":
+                exprs = s.rhs
             if not _before(Expr("list", args=exprs), target, self.captured):
                 return False
         if len(prev.lhs) == 1 and value.expand:
             value = value.single()
-        if s.kind in ("store", "setlist"):
+        if s.kind in ("store", "setlist", "setmap"):
             # Lua may defer reading a local or upvalue used as an assignment
             # base/key until after evaluating the RHS. A preceding MOVE can
             # be an intentional snapshot of the binding across those effects.
@@ -182,7 +205,7 @@ class Folder:
         return False
 
     def _table(self, prev: Statement, s: Statement) -> bool:
-        if s.kind not in ("store", "setlist"):
+        if s.kind not in ("store", "setlist", "setmap"):
             return False
         reg = prev.lhs[0].reg
         if prev.lhs[0].text in self.captured:
@@ -203,7 +226,13 @@ class Folder:
         # Both a list flush and an unknown key stop subsequent field folding.
         key = None
         fields: tuple[Expr, ...]
-        if s.kind == "store":
+        if s.kind == "setmap":
+            if base.reg != reg:
+                return False
+            fields = s.rhs
+        elif s.kind == "store":
+            if self.stack_version:
+                return False
             # A nil field followed by non-nil fields can vanish completely
             # when LuaJIT 2.0 compiles the resulting template.
             if len(s.rhs) == 1 and s.rhs[0].kind == "literal" and s.rhs[0].text == "nil":

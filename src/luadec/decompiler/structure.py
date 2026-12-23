@@ -121,7 +121,9 @@ class Structurer:
         unreachable: frozenset[int] = frozenset(),
         *,
         allocate: Callable[[str], str],
+        rotated_while: bool = False,
     ):
+        self.rotated_while = rotated_while
         self.allocate = allocate
         self.unreachable = unreachable
         self.flat = flat
@@ -392,7 +394,7 @@ class Structurer:
                 result.append(loop)
                 i = post
                 continue
-            if s.kind == "jump" and self.code[pc].version == "5.0":
+            if s.kind == "jump" and self.rotated_while:
                 rotated = self._while50(i, dest, hi)
                 if rotated is not None:
                     loop, i = rotated

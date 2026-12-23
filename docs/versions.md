@@ -6,11 +6,11 @@ For a PUC-Lua or LuaJIT file, start with `luadec --info file.luac`. For a file y
 
 | Producer | Format | Listing and assembly | Source recovery |
 |---|---|---|---|
-| Lua 2.4 | `1b 4c 75 61 23` | Yes | No |
-| Lua 2.5 and 3.0 | `1b 4c 75 61 25` | Yes, shared format | No |
-| Lua 3.1 | `31` after the Lua signature | Yes | No |
-| Lua 3.2, 3.2.1 and 3.2.2 | `32` after the Lua signature | Yes, text and native numbers | No |
-| Lua 4.0 and 4.0.1 | `40` after the Lua signature | Yes | No |
+| Lua 2.4 | `1b 4c 75 61 23` | Yes | Yes |
+| Lua 2.5 and 3.0 | `1b 4c 75 61 25` | Yes, shared format | Yes |
+| Lua 3.1 | `31` after the Lua signature | Yes | Yes |
+| Lua 3.2, 3.2.1 and 3.2.2 | `32` after the Lua signature | Yes, text and native numbers | Yes |
+| Lua 4.0 and 4.0.1 | `40` after the Lua signature | Yes | Yes |
 | Lua 5.0 through 5.0.3 | `50` after the Lua signature | Yes | Yes |
 | Lua 5.1 through 5.5 | `51` through `55` | Yes | Yes |
 | LuaJIT 2.0 and 2.1 | `1b 4c 4a` followed by dump revision 1 or 2 | Yes | Yes, see [dialects](dialects.md) |
@@ -26,6 +26,8 @@ luadec -d --raw tests/fixtures/legacy/x86-2.4-debug.luac
 luadec --functions tests/fixtures/legacy/mips64-3.2.2-native.luac
 luadec --cfg tests/fixtures/legacy/x86-4.0-strip.luac -o blocks.dot
 luadec --html tests/fixtures/legacy/ppc64-4.0.1-debug.luac -o history.html
+luadec --dec tests/fixtures/legacy/x86_64-4.0.1-debug.luac --verify -o restored.lua
+luadec --ssa-dump --json tests/fixtures/legacy/x86-3.1-debug.luac
 ```
 
 - Use `pc` for the one-based row number within the function. `byte` is the zero-based position in the function's original code vector. The `offset` in JSON is the absolute position in the input file. A jump distance in bytes can span a different number of rows.
@@ -34,7 +36,13 @@ luadec --html tests/fixtures/legacy/ppc64-4.0.1-debug.luac -o history.html
 - Lua 3.1 and 3.2 use big-endian sizes even when numbers use native little-endian storage. The `variant` field describes the numbers. `stack32-text` has `number_size` zero. Early formats without a recorded stack size use zero in the common model.
 - Lua 4.0 stores string and number constants separately. The JSON listing gives each one a `pool` and a unique `K` index. The printed instruction retains the compiler's original pool-relative operand. Line deltas and sparse PC positions expand to one source position per instruction.
 
-The pre-register formats support inspection, references, graphs and lossless [assembly](assembly.md). Their debug events and stack operations cannot be passed to the register SSA or high-level source emitter.
+The reader propagates stack depth along both edges of each branch. JSON `stack_before`, `stack_after` and `stack_taken` describe the incoming, fall-through and taken frames. Each `top` counts the fixed entries. A true `open` means a variable-length result list begins there. A missing frame can indicate a return, a jump without fall-through or unreachable code. If `stack_analysis_error` is present, use the raw disassembly. A stack join with different incoming depths stops source recovery.
+
+Source recovery maps stack positions to temporary registers and computes SSA over that normalized program. Each recovered statement retains its original byte offset. Debug events on source lines in 3.x remain in `--locals`. They do not identify exact instruction-level scopes. Lua 4.0 records those scopes explicitly. The output uses the [original language grammar](https://www.lua.org/manual/4.0/manual.html), including `%name` copied captures, `arg` for variadic arguments, and the old two-variable table loop. Use a matching compiler. A newer Lua interpreter can reject or reinterpret these constructs.
+
+For 2.4 through 3.0 an exported function uses a named global declaration. The earliest lexers lack decimal byte escapes. Recovery declines null bytes and strings without a lossless UTF-8 source spelling in those formats. The normalized frame is limited to 255 slots and a historical compiler can impose a smaller local-variable limit. Macro settings that change field flush widths are absent from the wire format. The defaults follow the reference builds. Use lossless [assembly](assembly.md) when source cannot represent an input.
+
+The compiler check compares native stack listings and pools first. For differing encodings it checks the normalized functions, constants, calls, returns and arithmetic. It selects 3.0 for the shared 2.5–3.0 marker, 3.2.2 for 3.2, and 4.0.1 for 4.0. Supply `--lua-version 2.5` or an explicit matching `--compiler` when the producer is known. Historical symbol import is independent of the stack analysis and remains unavailable for these early formats.
 
 ## Lua 5.0
 
@@ -79,7 +87,7 @@ python tools/check_luau_behavior.py --seeds 30
 
 Use `--offline` on the two builders after the archives are cached. The historical builder uses the pinned Linux GCC toolchains. The Luau builder requires GNU C++17 on Linux. Its default compiler-only driver links the compiler and bytecode components. The optional test runtime is separate, used only with the short generated programs in the behavior check. The CLI never executes a reconstructed function. No external files enter the behavior generator.
 
-The historical build set includes the published compiler sources in [legacy.json](../toolchains/legacy.json). Lua 2.4 has a fixed four-byte pointer field in its writer. It is built for x86 and ARMv7. Other historical releases are built for all seven targets. The 3.1 reference uses the documented native number mode on LP64 because its portable double writer assumes 32-bit longs. The original 3.2 compiler stopped on an ordinary example during listing. That attempt is excluded from successful results. The 3.2 format is compared against the 3.2.1 and 3.2.2 maintenance releases.
+The historical build set includes the published compiler sources in [legacy.json](../toolchains/legacy.json). Lua 2.4 has a fixed four-byte pointer field in its writer. It is built for x86 and ARMv7. The test interpreter initializes its standard I/O streams when opening the library so modern C libraries can compile it. This adjustment does not change the compiler or the VM. Other historical releases are built for all seven targets. The 3.1 reference uses the documented native number mode on LP64 because its portable double writer assumes 32-bit longs. The original 3.2 compiler stopped on an ordinary example during listing. That attempt is excluded from successful results. The 3.2 format is compared against the 3.2.1 and 3.2.2 maintenance releases.
 
 Ten [pinned Luau compilers](../toolchains/luau.json) produce 15 formats including the experimental one. The listing gate checks emitted words, printed mnemonics, selected operands, line numbers and labeled jumps. The behavior test compiles the original and reconstructed text with the same 0.751 test runtime. Its inputs include reconstructions from older compilers. It does not claim to execute historical Luau runtimes.
 

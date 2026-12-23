@@ -9,6 +9,7 @@ from typing import Any
 from ..chunk.prototype import Chunk, Prototype
 from ..errors import ReconstructionError
 from ..inspection.selection import selected
+from ..stack.model import StackPrototype
 from .ast import Statement
 from .hints import NameHint
 from .lift import Lifter
@@ -137,9 +138,13 @@ def make_map(
                 function=row.path,
                 kind=row.role,
                 pc=at + 1 if at is not None else None,
-                offset=p.code_offset + chunk.header.instruction_size * at
-                if at is not None
-                else None,
+                offset=None
+                if at is None
+                else (
+                    p.rows[at].offset
+                    if isinstance(p, StackPrototype)
+                    else p.code_offset + chunk.header.instruction_size * at
+                ),
                 source_line=original,
                 line_origin=source_kind,
                 start_pc=first + 1 if first is not None else None,

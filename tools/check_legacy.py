@@ -17,6 +17,7 @@ from typing import Any
 
 from build_legacy import DEST, builds, matches
 from examples50 import more
+from examples_stack import more_stack
 from targets import ARTIFACTS, ROOT, Target
 from validate import execute, save_report, source_hashes
 
@@ -35,6 +36,7 @@ from luadec import (
     verify,
 )
 from luadec.opcodes import TABLES
+from luadec.stack.model import StackPrototype
 
 SAMPLE = b'a=1\nb="example"\nif a>0 then a=a+3 end\nprint(a,b)\n'
 CHILD = b"function f(x) local y={x,5.25}; return y[1] end\n"
@@ -63,6 +65,8 @@ def examples(version: str) -> Iterator[tuple[str, bytes]]:
         yield "generic", b"local a=0\nfor k,v in {1,2,3} do a=a+v end\nprint(a)\n"
     if version.startswith("5.0"):
         yield from more()
+    else:
+        yield from more_stack(version)
     if version in ("3.1", "3.2", "3.2.1", "3.2.2", "4.0", "4.0.1"):
         yield "closure", b"function f(x) return function(y) return %x+y end end\nprint(f(1)(3))\n"
 
@@ -127,7 +131,8 @@ def compare_listing(
     actual = [(p, row) for p in doc["functions"] for row in p["instructions"]]
     index = 0
     fields: list[str] = []
-    for text in compiled.decode("ascii", "replace").splitlines():
+    lines = iter(compiled.decode("ascii", "replace").split("\n"))
+    for text in lines:
         m = pattern.match(text)
         if not m:
             continue
@@ -153,7 +158,11 @@ def compare_listing(
             if int(args) != len(values):
                 raise ValueError("wrong number of fields")
         elif early and values:
-            if values != [text.partition(";")[2].strip().strip('"')]:
+            # Early luac prints embedded newlines literally inside quotes.
+            for _ in range(values[0].count("\n")):
+                text += "\n" + next(lines, "")
+            expected = '"' + values[0] + '"' if name in ("PUSHSTRING", "PUSHSELF") else values[0]
+            if text.partition(";")[2].strip() != expected:
                 raise ValueError(f"relocation mismatch {values}: {text}")
         elif early and name == "PUSHFUNCTION":
             if row["child"] is None:
@@ -197,8 +206,10 @@ def check(version: str, t: Target) -> dict[str, Any]:
                     json.dumps(doc)
                 ):
                     raise ValueError("inconsistent disassembly")
-                if version.startswith("5.0"):
-                    recovered = reconstruct(c)
+                if any(f.get("stack_analysis_error") for f in doc["functions"]):
+                    raise ValueError("historical stack-height analysis failed")
+                recovered = reconstruct(c)
+                if not c.is_stack:
                     if mode == "debug":
                         donor = c
                     elif donor is not None:
@@ -206,40 +217,49 @@ def check(version: str, t: Target) -> dict[str, Any]:
                         if reconstruct(assisted).source != reconstruct(donor).source:
                             raise ValueError("donor and assisted reconstruction differ")
                         imports += 1
-                    if not recovered.source_map:
-                        raise ValueError("missing map")
-                    mapping = dict(c.main.walk())
-                    for line in recovered.source_map["lines"]:
-                        if line["pc"] is not None:
-                            p = mapping[line["function"]]
-                            if (
-                                line["offset"]
-                                != p.code_offset + (line["pc"] - 1) * c.header.instruction_size
-                            ):
-                                raise ValueError("wrong instruction byte offset")
-                    rebuilt = load(compile_source(version, t, recovered.source.encode(), [])[0])
-                    outcome = compare_chunks(
-                        c,
-                        rebuilt,
-                        generated_functions=recovered.generated_functions,
-                        rebuilt_paths=recovered.rebuilt_paths,
-                    )
-                    if not outcome.passed:
-                        raise ValueError(outcome.message)
-                    if t.name == "x86_64":
-                        report = verify(c, recovered, compiler=DEST / t.name / version / "luac")
-                        if report.status != outcome.status:
-                            raise ValueError(
-                                f"5.0 compiler verification disagrees: {report.status}"
-                            )
-                    command = [*t.runner, str(DEST / t.name / version / "lua"), "-"]
-                    # Both chunks come exclusively from the fixed programs above.
-                    if execute(command, raw) != execute(command, recovered.source.encode()):
-                        raise ValueError("runtime result differs")
-                    runtime += 1
-                    exact += int(outcome.status == "exact")
-                    for f in doc["functions"]:
-                        covered.update(row["name"] for row in f["instructions"])
+                if not recovered.source_map:
+                    raise ValueError("missing map")
+                mapping = dict(c.main.walk())
+                for line in recovered.source_map["lines"]:
+                    if line["pc"] is not None:
+                        p = mapping[line["function"]]
+                        pc = line["pc"] - 1
+                        expected = (
+                            p.rows[pc].offset
+                            if isinstance(p, StackPrototype)
+                            else p.code_offset + pc * c.header.instruction_size
+                        )
+                        if line["offset"] != expected:
+                            raise ValueError("wrong instruction byte offset")
+                rebuilt = load(
+                    compile_source(
+                        version, t, recovered.source.encode(), flags if version < "4" else []
+                    )[0]
+                )
+                outcome = compare_chunks(
+                    c,
+                    rebuilt,
+                    generated_functions=recovered.generated_functions,
+                    rebuilt_paths=recovered.rebuilt_paths,
+                )
+                if not outcome.passed:
+                    raise ValueError(outcome.message)
+                if t.name == ("x86" if version == "2.4" else "x86_64"):
+                    report = verify(c, recovered, compiler=DEST / t.name / version / "luac")
+                    if report.status != outcome.status:
+                        raise ValueError(
+                            f"{version} compiler verification disagrees: {report.status} {report.message}"
+                        )
+                command = [*t.runner, str(DEST / t.name / version / "lua"), "-"]
+                # Both texts come exclusively from the fixed programs above.
+                # Never pass historical stack dumps to an interpreter.
+                original = execute(command, source if c.is_stack else raw)
+                if original[1] or original != execute(command, recovered.source.encode()):
+                    raise ValueError("runtime result differs")
+                runtime += 1
+                exact += int(outcome.status == "exact")
+                for f in doc["functions"]:
+                    covered.update(row["name"] for row in f["instructions"])
                 count += 1
             except Exception as exc:
                 raise ValueError(f"{version} {t.name} {name} {mode}: {exc}") from exc

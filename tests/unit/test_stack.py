@@ -17,6 +17,7 @@ from luadec import (
     disassemble,
     listing,
     load,
+    reconstruct,
     scan,
     verify,
 )
@@ -35,7 +36,7 @@ def test_stack_listing_and_extraction(filename: str) -> None:
     assert hashlib.sha256(data).hexdigest() == item["sha256"]
     c = load(data)
     assert c.version == item["version"]
-    assert c.is_stack and c.inspection_only
+    assert c.is_stack and not c.inspection_only
     assert c.stripped == (item["mode"] in ("plain", "strip"))
     assert c.length == len(data)
     d = json.loads(disassemble(c, as_json=True))
@@ -54,13 +55,22 @@ def test_stack_listing_and_extraction(filename: str) -> None:
         == c.main.code_offset + 3
     )
     assert "main" in disassemble(c)
-    with pytest.raises(LuaError, match="disasm"):
-        decompile(c)
-    with pytest.raises(LuaError, match="disasm"):
-        dump_ssa(c)
+    assert "print" in decompile(c)
+    assert "Normalized stack slots" in dump_ssa(c)
+    result = reconstruct(embedded[0].chunk, annotate=True)
+    assert result.source_map
+    rows = result.source_map["lines"]
+    assert len(rows) == result.source.count("\n") + 1
+    assert sum(row["kind"] == "annotation" for row in rows) == item["instructions"]
+    tree = dict(embedded[0].chunk.main.walk())
+    for slot in rows:
+        if slot["pc"] is not None:
+            proto = tree[slot["function"]]
+            assert isinstance(proto, StackPrototype)
+            assert slot["offset"] == proto.rows[slot["pc"] - 1].offset
     with pytest.raises(LuaError, match="symbol"):
         apply_symbols(c, c)
-    assert verify(c, "", compiler="not-used").status == "incompatible"
+    assert verify(c, result, compiler="not-used").status == "unavailable"
     with pytest.raises(ChunkError):
         load(data, limits=Limits(items=1))
     for cut in (0, 4, c.header.length - 1, c.main.code_offset, len(data) - 1):

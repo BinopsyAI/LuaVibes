@@ -48,7 +48,7 @@ def lifetimes(
     """
     if ssa and chunk.inspection_only:
         raise LuaError(f"SSA unavailable for {chunk.version}, use --locals for debug records")
-    if table and (chunk.is_jit or chunk.is_luau or chunk.inspection_only):
+    if table and (chunk.is_jit or chunk.is_luau or chunk.is_stack):
         raise LuaError("this format does not accept a PUC-Lua register opcode table")
     header = chunk.header
     if chunk.is_jit:
@@ -58,6 +58,17 @@ def lifetimes(
         header = data.header
         by_path = dict(data.main.walk())
         table = IR_TABLE
+    elif chunk.is_stack:
+        from ..stack.lower import lower as lower_stack
+
+        try:
+            data = lower_stack(chunk)
+            header = data.header
+            by_path = dict(data.main.walk())
+        except LuaError:
+            if ssa:
+                raise
+            by_path = {}
     elif chunk.is_luau and not chunk.inspection_only:
         from ..luau.lower import IR_TABLE as luau_table
         from ..luau.lower import for_analysis
@@ -82,7 +93,7 @@ def lifetimes(
             values=[],
         )
         functions.append(f)
-        if chunk.inspection_only or (chunk.is_luau and p is original):
+        if chunk.inspection_only or ((chunk.is_luau or chunk.is_stack) and p is original):
             continue
         info = analyze(p, header.version, table, header=header)
         definitions = {
@@ -151,7 +162,9 @@ def lifetimes(
         schema="luadec.ssa.v1" if ssa else "luadec.locals.v1",
         version=chunk.version,
         symbols=chunk.symbols.kind if chunk.symbols else None,
-        block_positions="normalized" if chunk.is_jit or chunk.is_luau else "native",
+        block_positions="normalized"
+        if chunk.is_jit or chunk.is_luau or chunk.is_stack
+        else "native",
         functions=functions,
     )
 

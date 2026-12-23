@@ -34,8 +34,10 @@ def test_historical_cli(fixtures: Path, tmp_path: Path, capsys) -> None:
     early = fixtures / "legacy/x86-2.4-debug.luac"
     assert main(["-d", str(early)]) == 0
     assert "STOREGLOBAL" in capsys.readouterr().out
-    assert main([str(early)]) == 1
-    assert "disasm" in capsys.readouterr().err
+    assert main([str(early)]) == 0
+    assert "print" in capsys.readouterr().out
+    assert main(["--ssa-dump", "--json", str(early)]) == 0
+    assert json.loads(capsys.readouterr().out)["block_positions"] == "normalized"
     output = tmp_path / "code.lua"
     stripped = fixtures / "legacy/x86_64-5.0.3-strip.luac"
     donor = fixtures / "legacy/ppc64-5.0.3-debug.luac"

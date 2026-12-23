@@ -75,7 +75,9 @@ def operation(version: str, r: Row) -> Op:
     if name in ("SETLIST", "SETLIST0", "STORELIST", "STORELIST0"):
         if name.endswith("0"):
             a, b = 0, a
-        return Op("LIST", a * (40 if version < "3.1" else 64), b)
+        # 4.0 caps the block at MAXSTACK/4, i.e. 250//4 words.
+        width = 40 if version < "3.1" else 62 if version == "4.0" else 64
+        return Op("LIST", a * width, b)
     if name in ("SETMAP", "STOREMAP"):
         return Op("MAP", a + int(version in ("3.1", "3.2")))
     if name == "STORERECORD":

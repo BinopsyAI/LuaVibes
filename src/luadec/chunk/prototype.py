@@ -56,6 +56,11 @@ class Prototype:
     value_captures: dict[int, set[int]] = field(default_factory=dict)
     loop_layout: tuple[int, int, int, int] | None = None
 
+    # A historical stack frame is normalized as numbered stack slots.
+    # Map flushes have embedded keys (2.4/2.5) or alternating key/value slots.
+    stack_version: str | None = None
+    map_keys: dict[int, tuple[int, ...]] = field(default_factory=dict)
+
     native_id: int | None = None
     # Original dump PC for each instruction produced by lowering.
     native_pcs: list[int] = field(default_factory=list)
@@ -105,7 +110,7 @@ class Chunk:
 
     @property
     def inspection_only(self) -> bool:
-        return self.is_stack or (self.is_luau and self.version == "Luau 100")
+        return self.is_luau and self.version == "Luau 100"
 
     @property
     def source(self) -> str | None:

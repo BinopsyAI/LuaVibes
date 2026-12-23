@@ -184,3 +184,33 @@ def test_repeatable_jit_compiler_driver(kind: str) -> None:
     chunks = [_compile(compiler, text, True, 10) for _ in range(4)]
     assert len({c.sha256 for c in chunks}) == 1
     assert all(c.main.lines and c.main.locals for c in chunks)
+
+
+@pytest.mark.parametrize("version", ["5.4", "5.5"])
+def test_metamethod_destination_and_empty_local_scopes(version: str) -> None:
+
+    from luadec import lifetimes, listing, references
+    from luadec.inspection.locals import locals_text
+
+    compiler = ARTIFACTS / "x86_64" / version / "luac"
+    if not compiler.is_file():
+        pytest.skip("optional Lua compiler")
+    s = b"do local x,y,z=... end; local a,b=...; return a+b,a+1,a+1.5"
+    c = load(execute([str(compiler), "-o", "-", "-"], s)[0])
+    rows = listing(c)["functions"][0]["instructions"]
+    companions = [r for r in rows if r["name"].startswith("MMBIN")]
+    assert [r["name"] for r in companions] == ["MMBIN", "MMBINI", "MMBINK"]
+    refs = references(c)["functions"][0]["references"]
+    for row in companions:
+        dest = rows[row["pc"] - 2]["a"]
+        assert row["writes"] == (dest,)
+        assert any(
+            r["pc"] == row["pc"] and r["target"] == f"R{dest}" and r["role"] == "write"
+            for r in refs
+        )
+    doc = lifetimes(c, ssa=True)
+    slots = doc["functions"][0]["locals"]
+    assert [item["register"] for item in slots] == [None, None, None, 0, 1]
+    assert "RNone" not in locals_text(doc)
+    instructions = [i for b in doc["functions"][0]["blocks"] for i in b["instructions"]]
+    assert all(not i["writes"] for i in instructions if i["name"].startswith("MMBIN"))

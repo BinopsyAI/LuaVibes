@@ -159,6 +159,10 @@ def effects(p: Prototype, code: list[Instruction], i: Instruction) -> Effects:
         if i.version == "5.5":
             reads.append(a + 2)
             writes.extend([a + 2, a + 3])
+    elif n == "TFORLOOP" and p.stack_version == "4.0":
+        # The native protocol consumes the table and yields key and value.
+        reads.append(a)
+        writes.extend((a + 1, a + 2))
     elif n == "TFORCALL" or (n == "TFORLOOP" and i.version == "5.1"):
         reads.extend([a, a + 1, a + (3 if i.version == "5.5" else 2)])
         writes.extend(span(a + (4 if i.version == "5.4" else 3), c))
@@ -172,6 +176,7 @@ def effects(p: Prototype, code: list[Instruction], i: Instruction) -> Effects:
         reads.append(a)
         reads.extend(span(a + 1, (i.bx & 31) + 1 if n == "SETLIST" else -1))
     elif n == "SETLIST":
+        const.extend(p.map_keys.get(i.pc, ()))
         reads.append(a)
         reads.extend(span(p.list_starts.get(i.pc, a + 1), b or -1))
     return Effects(tuple(dict.fromkeys(reads)), tuple(writes), tuple(const), tuple(uv))

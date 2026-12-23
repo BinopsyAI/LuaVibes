@@ -32,7 +32,7 @@ def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="luadec",
         allow_abbrev=False,
-        description="Recover Lua 5.0 through 5.5 and LuaJIT 2.x source and inspect early Lua and Luau bytecode.",
+        description="Inspect and recover PUC-Lua 2.4 through 5.5, LuaJIT 2.x and Luau bytecode.",
     )
     p.add_argument(
         "input", type=Path, nargs="?", help="chunk, container, directory or - for standard input"

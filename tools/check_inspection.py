@@ -117,6 +117,7 @@ def export(path: Path) -> Counter[str]:
                 c.is_jit,
                 10,
                 c if isinstance(c, LuauChunk) else None,
+                stack=c if c.is_stack else None,
             )
             for x in (baseline, hinted)
         ]

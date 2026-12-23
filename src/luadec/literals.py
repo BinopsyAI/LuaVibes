@@ -37,6 +37,8 @@ def global_identifier(value: Constant, variant: str) -> str | None:
     """Names encoded by GETGLOBAL/SETGLOBAL in Lua 5.1 and lowered LuaJIT."""
     if not isinstance(value, bytes):
         return None
+    if variant == "historic-ir" and value in (b"true", b"false", b"for", b"in", b"break"):
+        return value.decode("ascii")
     if value == b"goto":
         # A regular name in 5.1, and contextual in LuaJIT.
         return "goto"

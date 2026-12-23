@@ -98,7 +98,8 @@ class Lifter:
             if i.name == "CLOSURE":
                 for reg in ssa.cfg.effects[i.pc].reads:
                     self.captured.add(reg)
-                    capture_names.setdefault(reg, set()).add(names.capture(i.pc, reg))
+                    source = names.at(i.pc, reg) if p.stack_version else names.capture(i.pc, reg)
+                    capture_names.setdefault(reg, set()).add(source)
             if i.target is not None:
                 self.targets.add(i.target)
         # Closed register slots can be reused while the older binding is still live.
@@ -167,7 +168,9 @@ class Lifter:
                     initial.discard(op.a)
                 if p.templates.get(op.pc):
                     retained.add(names.regs[op.a])
-        self.folder = Folder(ssa, self.volatile, retained, self.targets)
+        self.folder = Folder(
+            ssa, self.volatile, retained, self.targets, stack_version=p.stack_version
+        )
 
     def index_text(self, n: int) -> str:
         return f"{n}.0" if n in self.float_indices else str(n)
@@ -210,7 +213,12 @@ class Lifter:
             self.fail(f"invalid constant K{idx}")
         if idx in self.p.extended_literals:
             return Expr("literal", self.p.extended_literals[idx])
-        return Expr("literal", literal(self.p.constants[idx], self.v, self.variant))
+        value = self.p.constants[idx]
+        if self.p.stack_version and self.p.stack_version < "3.1" and isinstance(value, bytes):
+            from ..stack.source import early_string
+
+            return Expr("literal", early_string(value))
+        return Expr("literal", literal(value, self.v, self.variant))
 
     def rk(self, idx: int, constant: bool = False) -> Expr:
         base = 250 if self.v == "5.0" else 256
@@ -260,6 +268,14 @@ class Lifter:
                 self.fail("unbound upvalue")
             if not u.instack:
                 bound.append(self.up(u.index).text)
+            elif self.p.stack_version:
+                # %name in a pre-5.0 closure copies the current value.
+                # The first operand can share the destination's stack slot.
+                if u.index in self.spilled:
+                    self.fail("stack capture requires an unspilled local")
+                name = self.reg(u.index).text
+                references.append(Expr("capture", name, reg=u.index, pc=i.pc))
+                bound.append("%" + name)
             elif pos in self.p.value_captures.get(i.pc, ()):
                 if u.index == i.a:
                     # VAL of the closure's own destination denotes the new
@@ -418,6 +434,15 @@ class Lifter:
         if base < 0:
             self.fail("negative table index")
         items = self.values(self.p.list_starts.get(i.pc, i.a + 1), i.b or -1)
+        if i.pc in self.p.map_keys:
+            keys = self.p.map_keys[i.pc]
+            pairs = (
+                zip((self.const(idx) for idx in keys), items, strict=True)
+                if keys
+                else zip(items[::2], items[1::2], strict=True)
+            )
+            fields = tuple(Expr("pair", args=pair) for pair in pairs)
+            return Statement("setmap", i.pc, (self.reg(i.a),), fields, last=last)
         return Statement("setlist", i.pc, (self.reg(i.a),), items, base, last=last)
 
     def for_loop(self, i: Instruction) -> Statement | None:
@@ -453,6 +478,10 @@ class Lifter:
                 self.regs(a + 2, a + 3 + call.c, loop=True),
                 self.regs(a, a + 3 + call.c),
                 target,
+            )
+        if self.p.stack_version == "4.0":
+            return Statement(
+                "forin", i.pc, self.regs(a + 1, a + 3, loop=True), (self.reg(a),), target
             )
         first = a + (4 if self.v == "5.4" else 3)
         loop = Statement(
@@ -627,6 +656,8 @@ class Lifter:
             name = global_identifier(label, self.variant)
             if name:
                 value = Expr("name", name)
+            elif self.p.stack_version:
+                self.fail("global has no historical Lua identifier")
             elif isinstance(label, bytes):
                 # A LuaJIT name can include high bytes that are not UTF-8.
                 # Resolve the current function's environment, including a
@@ -816,6 +847,14 @@ class Lifter:
                 # VM SELF saves the receiver before performing the field lookup.
                 stmt.lhs, stmt.rhs = stmt.lhs[::-1], stmt.rhs[::-1]
             if stmt.kind in ("self", "store"):
+                stmt.kind = "assign"
+            if stmt.kind == "setmap":
+                # The VM fills a map from the top of the stack down. A
+                # parallel assignment commits in this same reverse order.
+                stmt.lhs, stmt.rhs = (
+                    tuple(self.field(stmt.lhs[0], pair.args[0]) for pair in stmt.rhs),
+                    tuple(pair.args[1] for pair in stmt.rhs),
+                )
                 stmt.kind = "assign"
             if stmt.kind == "setlist":
                 if stmt.dest is not None and stmt.rhs and not stmt.rhs[-1].expand:

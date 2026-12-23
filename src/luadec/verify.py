@@ -108,12 +108,16 @@ def _program(c: Chunk, explicit: str | Path | None) -> Path:
                 )
             directory = root / ".cache/dialects" / variant
             name, key = ("luajit" if c.is_jit else "luac"), "files"
-        else:
-            directory = (
-                root / ".cache/legacy" / arch / "5.0.3"
-                if version == "5.0"
-                else root / "artifacts" / arch / version
+        elif c.is_stack or version == "5.0":
+            legacy = {"2.5-3.0": "3.0", "3.2": "3.2.2", "4.0": "4.0.1", "5.0": "5.0.3"}.get(
+                version, version
             )
+            if legacy == "2.4" and arch == "x86_64":
+                arch = "x86"
+            directory = root / ".cache/legacy" / arch / legacy
+            name, key = "luac", "sha256"
+        else:
+            directory = root / "artifacts" / arch / version
             name, key = "luac", "sha256"
         receipt = directory / "build.json"
         candidate = directory / name
@@ -156,12 +160,23 @@ def _compile(
     luau: LuauChunk | None = None,
     optimization: int = 1,
     coverage: int = 0,
+    *,
+    stack: Chunk | None = None,
 ) -> Chunk:
     if b"\x00" in source or source.lstrip().startswith((b"\x1b", b"#!", b"\xef\xbb\xbf")):
         raise _Failure(
             "invalid-source", "expected generated Lua text without binary or loader prefixes"
         )
     cmd = [str(program), *(["-joff", "-e", _JIT_DRIVER] if jit else ["-o", "-", "-"])]
+    if stack is not None:
+        # Early luac treats '-' as a literal output filename and several
+        # versions reject the same name for both input and output.
+        flags = []
+        if stack.version == "3.2" and stack.header.number_size:
+            flags.append("-n")
+        if stack.version < "4" and not stack.stripped:
+            flags.append("-d")
+        cmd = [str(program), *flags, "-o", "rebuilt.luac", "-"]
     if luau:
         # The local reference builder uses explicit revision switches. The
         # standalone upstream command uses its own build's default dialect.
@@ -220,7 +235,7 @@ def _compile(
         out.seek(0)
         binary = out.read(_LIMIT + 1)
         # 5.0 treats the argument to -o literally, including a single "-".
-        legacy = Path(cwd) / "-"
+        legacy = Path(cwd) / ("rebuilt.luac" if stack else "-")
         if not binary and not jit and not luau and legacy.is_file() and not legacy.is_symlink():
             with legacy.open("rb") as file:
                 binary = file.read(_LIMIT + 1)
@@ -414,6 +429,39 @@ def compare_chunks(
     if not compatible(original, rebuilt):
         return Verification(
             "incompatible", f"expected {_profile(original)}, got {_profile(rebuilt)}"
+        )
+    if original.is_stack and rebuilt.is_stack:
+        from .inspection.diff import difference
+        from .stack.lower import lower as lower_stack
+
+        if table is not None:
+            raise LuaError("register opcode tables cannot decode stack bytecode")
+        native_diff = difference(original, rebuilt)
+        if native_diff["decoded_equal"] and not generated_functions:
+            count = len(native_diff["functions"])
+            return Verification(
+                "exact",
+                "all decoded stack operations and pools match",
+                details=dict(
+                    original_functions=count, rebuilt_functions=count, differences={}, examples=[]
+                ),
+            )
+        report = compare_chunks(
+            lower_stack(original),
+            lower_stack(rebuilt),
+            generated_functions=generated_functions,
+            rebuilt_paths=rebuilt_paths,
+        )
+        report.details["positions"] = "normalized"
+        report.details["native_functions_changed"] = sum(
+            f["status"] != "equal" for f in native_diff["functions"]
+        )
+        if not report.passed:
+            return report
+        return Verification(
+            "structural",
+            "normalized stack structure matched, native fields differ",
+            details=report.details,
         )
     if original.is_luau and rebuilt.is_luau:
         from .inspection.diff import difference
@@ -650,12 +698,14 @@ def verify(
             raise _Failure("invalid-source", "binary input or loader prefix in recovered source")
         # Probe with known text before handing any generated source to a tool.
         luau = chunk if isinstance(chunk, LuauChunk) else None
-        probe = _compile(program, b"return 1\n", chunk.is_jit, timeout, luau)
+        stack = chunk if chunk.is_stack else None
+        probe_text = b"probe=1\n" if stack else b"return 1\n"
+        probe = _compile(program, probe_text, chunk.is_jit, timeout, luau, stack=stack)
         if not compatible(chunk, probe):
             raise _Failure("incompatible", f"expected {_profile(chunk)}, got {_profile(probe)}")
         compiling = True
         source = (text + "\n").encode()
-        built = _compile(program, source, chunk.is_jit, timeout, luau)
+        built = _compile(program, source, chunk.is_jit, timeout, luau, stack=stack)
         result = _comparison(chunk, built, recovered, table)
         if luau:
             # The wire version does not record optimizer settings. Only

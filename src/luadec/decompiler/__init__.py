@@ -300,6 +300,12 @@ def reconstruct(
                 f"no trusted lines for {len(missing)} functions",
             )
         )
+    if chunk.is_stack:
+        from ..stack.lower import lower as lower_stack
+
+        if table is not None:
+            raise ReconstructionError("register opcode tables cannot decode stack bytecode")
+        chunk = lower_stack(chunk)
     if chunk.is_jit:
         from ..jit.lower import IR_TABLE, lower
 
@@ -386,7 +392,7 @@ def reconstruct(
                     label = f"upvalue_{idx}"
                 name = scope.reserve(label)
                 parameters.append(name)
-                ups.append(name)
+                ups.append("%" + name if original.is_stack else name)
             continue
         if idx == 0 and version > "5.1":
             if _u.name not in (None, b"_ENV", b""):
@@ -426,6 +432,9 @@ def reconstruct(
         # suffix, changing the order of hoisted declarations there.
         inherited = {key: old for key, old in (previous or {}).items() if key in bound_names}
         bound_names.update(inherited.values())
+        if p.stack_version:
+            bound_names.update(name.removeprefix("%") for name in bindings)
+            bound_names.update(occupied)
         names = Names(p, ssa, scope, bound_names, depth)
         proposals = suggestions(p, ssa) if infer_names else {}
         for reg, (suggestion, _, _) in proposals.items():
@@ -474,7 +483,13 @@ def reconstruct(
                         "info",
                     )
                 )
-        struct = Structurer(flat, lift.code, dead, allocate=names.allocate)
+        struct = Structurer(
+            flat,
+            lift.code,
+            dead,
+            allocate=names.allocate,
+            rotated_while=version == "5.0" or p.stack_version in ("3.1", "3.2"),
+        )
         items = struct.run()
         struct.labels = simplify(items, lift.volatile, set(names.scopes))
         _loop_variables(items, lift)
@@ -496,6 +511,19 @@ def reconstruct(
                     mapping.rows.append(Origin(path, "annotation", row["pc"] - 1))
                 lines.append(
                     f"-- {row['pc']:4} [{row['line'] or '-'}] {row['name']} {row['operands']}".rstrip()
+                )
+        elif annotate and original.is_stack:
+            from ..stack.model import StackPrototype
+
+            raw = dict(original.main.walk())[path]
+            if not isinstance(raw, StackPrototype):
+                raise ReconstructionError("expected native stack rows")
+            for index, row in enumerate(raw.rows):
+                if mapping:
+                    mapping.rows.append(Origin(path, "annotation", index))
+                position = raw.lines[index] if raw.lines else 0
+                lines.append(
+                    f"-- {index + 1:4} [{position or '-'}] {row.name} {row.operands}".rstrip()
                 )
         elif annotate and not original.is_jit:
             for i in lift.code:
@@ -523,6 +551,10 @@ def reconstruct(
             mapping.rows.extend(
                 Origin(path, "prelude") for _ in range(len(lines) - len(mapping.rows))
             )
+        if p.stack_version:
+            from ..stack.source import prepare
+
+            prepare(items, p.stack_version, names.allocate)
         lines.extend(render(items, record=mapping.record if mapping else None))
         if mapping:
             frames[path] = mapping.rows
@@ -540,7 +572,16 @@ def reconstruct(
     try:
         result = emit(chunk.main, ups, reserved, int(standalone))
         if standalone:
-            result = "return " + result
+            if original.is_stack and original.version < "3.1":
+                name = scope.reserve("recovered_function")
+                result = "function " + name + result.removeprefix("function")
+                issues.append(
+                    Diagnostic(
+                        "named-export", f"early Lua exports the global {name}", severity="info"
+                    )
+                )
+            else:
+                result = "return " + result
             if source_map:
                 frames["main"] = [
                     Origin("main", "wrapper"),
