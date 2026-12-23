@@ -8,10 +8,13 @@ import base64
 import hashlib
 import json
 import re
+import tempfile
+import urllib.request
 from collections import Counter
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
+from zipfile import ZipFile
 
 from targets import ROOT, digest
 
@@ -41,6 +44,66 @@ NOTES = {
 }
 
 
+def check_archive(entry: dict[str, Any], src: Path) -> None:
+    """Hash the compressed file first, then compare the pinned Git contents."""
+    if (
+        src.is_symlink()
+        or not src.is_file()
+        or src.stat().st_size != entry["bytes"]
+        or digest(src) != entry["sha256"]
+    ):
+        raise ValueError(f"missing or changed research archive {entry['file']}")
+    if "members_sha256" not in entry:
+        return
+    members = []
+    with ZipFile(src) as package:
+        if package.comment.decode("ascii").strip() != entry["revision"]:
+            raise ValueError(f"wrong revision in {entry['file']}")
+        for item in package.infolist():
+            if item.is_dir():
+                continue
+            path = item.filename.partition("/")[2]
+            with package.open(item) as f:
+                state = hashlib.sha256()
+                while block := f.read(1024 * 1024):
+                    state.update(block)
+                h = state.hexdigest()
+            members.append((path, item.file_size, item.external_attr, h))
+    payload = json.dumps(sorted(members), separators=(",", ":")).encode()
+    if (
+        len(members) != entry["verified_members"]
+        or hashlib.sha256(payload).hexdigest() != entry["members_sha256"]
+    ):
+        raise ValueError(f"file inventory changed in {entry['file']}")
+
+
+def download(doc: dict[str, Any], directory: Path) -> None:
+    """Populate a new cache, resuming only from verified archives."""
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for item in doc["archives"]:
+        path = directory / item["file"]
+        if path.exists() or path.is_symlink():
+            check_archive(item, path)
+            continue
+        print(f"Downloading {item['file']}", flush=True)
+        req = urllib.request.Request(
+            item["download"], headers={"User-Agent": "LuaDec research library"}
+        )
+        with tempfile.TemporaryDirectory(dir=directory) as tmp:
+            staged = Path(tmp) / "archive"
+            with urllib.request.urlopen(req, timeout=120) as response, staged.open("xb") as output:
+                if urlsplit(response.url).scheme != "https":
+                    raise ValueError("expected HTTPS archive")
+                received = 0
+                while block := response.read(1024 * 1024):
+                    received += len(block)
+                    if received > item["bytes"]:
+                        raise ValueError(f"unexpected archive size for {item['file']}")
+                    output.write(block)
+            check_archive(item, staged)
+            path.hardlink_to(staged)
+
+
 def inventory(path: Path = CATALOG, archives: Path | None = None) -> dict[str, Any]:
     doc = json.loads(path.read_bytes())
     if doc["schema"] != "luadec.research.v1":
@@ -63,17 +126,19 @@ def inventory(path: Path = CATALOG, archives: Path | None = None) -> dict[str, A
             link = urlsplit(x[key])
             if link.scheme != "https" or not link.hostname or link.username is not None:
                 raise ValueError(f"unexpected link in {file}")
+        if x["host"] in ("GitHub", "GitLab", "OpenPunk") and (
+            not x["revision"]
+            or x["revision"] not in x["download"]
+            or not re.fullmatch(r"[a-f0-9]{64}", x.get("members_sha256", ""))
+        ):
+            raise ValueError(f"expected revision-specific archive for {file}")
         if archives is not None:
-            src = archives / file
-            if (
-                src.is_symlink()
-                or not src.is_file()
-                or src.stat().st_size != x["bytes"]
-                or digest(src) != x["sha256"]
-            ):
-                raise ValueError(f"missing or changed research archive {file}")
+            check_archive(x, archives / file)
     expected = dict(
         archives=len(entries),
+        unique_downloads=len({a["sha256"] for a in entries}),
+        verified_members=sum(a.get("verified_members", 0) for a in entries),
+        revision_archives=sum("members_sha256" in a for a in entries),
         queries=len(doc["github_queries"]),
         providers=dict(Counter(a["host"] for a in entries)),
         signals=dict(Counter(k for a in entries for k in a["signals"])),
@@ -89,7 +154,7 @@ def inventory(path: Path = CATALOG, archives: Path | None = None) -> dict[str, A
 
 
 def render(doc: dict[str, Any]) -> str:
-    html = TEMPLATE.read_text()
+    html = TEMPLATE.read_text(encoding="utf-8")
     script = html.split("<script>")[1].split("</script>")[0]
     code_hash = base64.b64encode(hashlib.sha256(script.encode()).digest()).decode()
     data = json.dumps({**doc, "notes": NOTES}, ensure_ascii=True, separators=(",", ":"))
@@ -99,7 +164,14 @@ def render(doc: dict[str, Any]) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
+    location = parser.add_mutually_exclusive_group()
+    location.add_argument(
+        "--download",
+        type=Path,
+        metavar="DIR",
+        help="download missing public snapshots and verify each archive without unpacking",
+    )
+    location.add_argument(
         "--verify",
         type=Path,
         metavar="DIR",
@@ -110,12 +182,18 @@ def main() -> None:
     )
     args = parser.parse_args()
     doc = inventory(archives=args.verify)
+    if args.download:
+        download(doc, args.download)
     if args.html:
         if args.html.suffix.lower() not in (".htm", ".html"):
             parser.error("use an .html or .htm output")
         args.html.parent.mkdir(parents=True, exist_ok=True)
         args.html.write_text(render(doc), encoding="utf-8")
-    print(json.dumps(dict(doc["summary"], verified_downloads=bool(args.verify)), indent=2))
+    print(
+        json.dumps(
+            dict(doc["summary"], verified_downloads=bool(args.verify or args.download)), indent=2
+        )
+    )
 
 
 if __name__ == "__main__":

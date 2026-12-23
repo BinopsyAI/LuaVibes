@@ -20,7 +20,7 @@ from luadec import assemble, assembly, compare_chunks, load, reconstruct
 
 REVISION = "51c6e775d573d0cffec79a9c69459bec914d6570"
 ARCHIVE = f"https://codeload.github.com/styinx/lua4dec/zip/{REVISION}"
-SHA256 = "e0ebdad74e4818593a05e7ce1f4acef05147d820f5d7a40fd761f5f78b4b9352"
+SHA256 = "27a60dc07a4740e38a2181259ca9884a6b35bcf8b2143ec36c96a4b38ed47be2"
 # Do not retry the two historical compiler/input combinations that stopped
 # during the first screen. Neither is counted in the repeatable gate.
 OMITTED = {(v, "test/examples/complex/mandel.lua") for v in ("2.4", "2.5")}

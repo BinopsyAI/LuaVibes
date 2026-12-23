@@ -225,3 +225,75 @@ def test_research_catalog_and_offline_script(tmp_path: Path) -> None:
     stale.write_text(json.dumps(doc))
     with pytest.raises(ValueError, match="summary"):
         inventory(stale)
+
+
+def test_catalog_matches_the_compiler_corpora() -> None:
+    from check_legacy_sources import ARCHIVE, REVISION, SHA256
+    from research_catalog import inventory
+    from targets import TOOLS
+
+    records = {r["name"]: r for r in inventory()["archives"]}
+    references = json.loads((TOOLS / "community.json").read_bytes())
+    references.append(dict(name="styinx/lua4dec", revision=REVISION, url=ARCHIVE, sha256=SHA256))
+    for pin in references:
+        row = records[pin["name"]]
+        assert (row["revision"], row["download"], row["sha256"]) == (
+            pin["revision"],
+            pin["url"],
+            pin["sha256"],
+        )
+    for row in records.values():
+        if row["host"] == "SourceForge":
+            assert not row["project"].endswith("/download")
+
+
+def test_catalog_download_and_verified_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+    import io
+    import urllib.request
+    import zipfile
+
+    from research_catalog import download
+
+    source = io.BytesIO()
+    data = b"return 1\n"
+    with zipfile.ZipFile(source, "w") as z:
+        z.comment = b"abcdef"
+        z.writestr("snapshot-abcdef/program.lua", data)
+        info = z.infolist()[0]
+    blob = source.getvalue()
+    members = [["program.lua", len(data), info.external_attr, hashlib.sha256(data).hexdigest()]]
+    pin = dict(
+        file="local.zip",
+        download="https://example.org/archive/abcdef",
+        revision="abcdef",
+        bytes=len(blob),
+        sha256=hashlib.sha256(blob).hexdigest(),
+        verified_members=1,
+        members_sha256=hashlib.sha256(
+            json.dumps(members, separators=(",", ":")).encode()
+        ).hexdigest(),
+    )
+
+    class Response(io.BytesIO):
+        url = pin["download"]
+
+    requests = []
+
+    def provide(request, timeout):
+        requests.append(request.full_url)
+        return Response(blob)
+
+    monkeypatch.setattr(urllib.request, "urlopen", provide)
+    doc = dict(archives=[pin])
+    download(doc, tmp_path)
+    download(doc, tmp_path)
+    assert requests == [pin["download"]]
+    assert list(tmp_path.iterdir()) == [tmp_path / "local.zip"]
+    (tmp_path / "local.zip").write_bytes(b"previous")
+    with pytest.raises(ValueError, match="changed"):
+        download(doc, tmp_path)
+    assert (tmp_path / "local.zip").read_bytes() == b"previous"
+    assert requests == [pin["download"]]

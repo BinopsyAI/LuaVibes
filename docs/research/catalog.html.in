@@ -182,7 +182,7 @@ footer{padding-top:20px}.compact{display:none}
   get("unique").textContent=fmt(groups.size);
   get("files").textContent=fmt(summary.source_files);
   get("footer").textContent="Snapshot date "+doc.date_utc+" UTC  ·  "+size(summary.bytes)+" archived  ·  Project and archive links open external sites.";
-  get("scope").textContent="The survey combined web search, project and package indexes and references in source repositories. The "+summary.queries+" GitHub queries returned "+summary.github_candidates+" unique candidates before screening. The download set spans "+Object.keys(summary.providers).length+" hosts. The inventory found recognized source in "+summary.with_source+" snapshots.";
+  get("scope").textContent="The survey combined web search, project and package indexes and references in source repositories. The "+summary.queries+" GitHub queries returned "+summary.github_candidates+" unique candidates before screening. The download set spans "+Object.keys(summary.providers).length+" hosts and "+summary.unique_downloads+" distinct archive digests. For "+summary.revision_archives+" revision-specific ZIPs the review compared "+fmt(summary.verified_members)+" files to the original survey downloads. The inventory found recognized source in "+summary.with_source+" snapshots.";
   get("queriesTitle").textContent=doc.github_queries.length+" GitHub queries";
   get("unavailableTitle").textContent=doc.unavailable_github.length+" unavailable GitHub downloads";
   for(const q of doc.github_queries)create("li",get("queries"),q);
@@ -253,7 +253,7 @@ footer{padding-top:20px}.compact{display:none}
     create("h3",signals,"Matched topics");tags(signals,row);
     create("p",signals,"Matches can include comments, tests and dependencies.","hint");
     const records=create("section",detail);
-    for(const [label,value] of [["Archive filename",row.file],["Revision",row.revision],["SHA-256",row.sha256]]){
+    for(const [label,value] of [["Archive filename",row.file],["Revision",row.revision],["SHA-256",row.sha256],["Member list SHA-256",row.members_sha256]]){
       if(!value)continue;
       create("h3",records,label).style.marginTop="12px";
       create("code",records,value);
