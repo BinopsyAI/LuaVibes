@@ -23,6 +23,7 @@ python tools/check_dialects.py --cross --seeds 150
 python tools/check_recovery.py --dialects --matrix
 python tools/build_legacy.py --all
 python tools/check_legacy.py --all
+python tools/check_legacy_sources.py
 python tools/build_luau.py --test-vm
 python tools/check_luau.py
 python tools/check_luau_behavior.py --seeds 50
@@ -85,6 +86,8 @@ Add `--all` in place of `--portable` after the full matrix, historical, dialect 
 ## Historical and Luau checks
 
 The [version guide](versions.md) describes the separate reference toolchains and historical limits. `tools/check_legacy.py --all` covers 79 compatible reference configurations. For the 2.4 through 4.0.1 stack machines it compares original and recovered text on the matching interpreter, using [local examples](../tools/examples_stack.py) that cover branches, assignments, constructors, copied upvalues and calls. The 5.0 through 5.0.3 checks exercise every opcode on all seven targets. `tools/check_luau.py` compares listings, word boundaries, selected operands, source lines, branch targets and lossless round trips for all 15 Luau profiles. For programs eligible for recovery it also checks the annotated source and native positions. Class-specific programs and revision 100 must decline source recovery.
+
+`tools/check_legacy_sources.py` submits only text to the matching compilers. It checks 240 source entries from the [official releases](https://www.lua.org/ftp/) and [lua4dec tests](https://github.com/styinx/lua4dec/tree/51c6e775d573d0cffec79a9c69459bec914d6570/tests/scripts) under 510 configurations. The first screen included 514 configurations. The 2.4 and 2.5 compilers stopped while recompiling one example in debug mode. Both copies of that file are excluded from the repeatable gate in all modes. The gate records those exclusions in its JSON. No downloaded example or resulting program is executed.
 
 `tools/check_luau_behavior.py` uses fixed examples and six source generators across 14 Luau revisions and four debug and optimization configurations. It compiles both source texts on the same 0.751 test runtime and compares their traces. Original dumps from previous language versions are never loaded into that VM.
 

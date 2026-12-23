@@ -227,6 +227,7 @@ def main() -> None:
         ("stress", ARTIFACTS / "validation/stress.json"),
         ("recovery", ARTIFACTS / "validation/recovery.json"),
         ("legacy", ARTIFACTS / "validation/legacy.json"),
+        ("legacy-sources", ARTIFACTS / "validation/legacy-sources.json"),
         ("luau", ARTIFACTS / "validation/luau.json"),
         ("community", ARTIFACTS / "validation/community.json"),
         ("inspection", ARTIFACTS / "validation/inspection.json"),
