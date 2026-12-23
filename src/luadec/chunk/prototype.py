@@ -72,6 +72,15 @@ class Prototype:
     native_pcs: list[int] = field(default_factory=list)
     native_copies: dict[int, int] = field(default_factory=dict)
 
+    def variadic(self, version: str) -> bool:
+        # 5.3.2 and 5.3.3 split declared-but-unused (...) from a
+        # VARARG that is actually read. 5.5 distinguishes named varargs.
+        if version in ("5.3", "5.5"):
+            return bool(self.flags & 3)
+        if version == "5.1" or version.startswith("LuaJIT"):
+            return bool(self.flags & 2)
+        return bool(self.flags & 1)
+
     def walk(self, path: str = "main") -> Iterator[tuple[str, Prototype]]:
         yield path, self
         for i, child in enumerate(self.children):

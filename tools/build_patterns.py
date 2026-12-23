@@ -51,6 +51,7 @@ class Run:
 # Match an observation only if the pair really collides, or the second
 # program genuinely lacks the distinguishing operand signature.
 CONTROLS = (
+    ("precision", "precision.boundary", "precision.next", "rounded-float", True),
     ("literal", "constant.literal", "constant.product", "fold", True),
     ("literal", "constant.other", "constant.other-sum", "fold", True),
     ("key", "constructor.field", "constructor.key", "field", True),

@@ -18,6 +18,7 @@ from .signatures import profile
 # A statement about a compiler pair does not establish a particular history
 # for the user's file. Keep source alternatives separate from VM semantics.
 NOTES = {
+    "rounded-float": "The 32-bit compiler rounds both 16777216.0 and 16777217.0 to this value.",
     "dotted": "The compiler used its dedicated field lookup form.",
     "indexed": "The compiler looked up a string key separately from the table expression.",
     "fold": "The compiler can produce this numeric load from a literal or a folded expression.",
@@ -45,7 +46,7 @@ DECISIONS = {
     "function-declaration": "Use a function declaration for a single global store.",
     "immutable-capture": "Capture the immutable binding directly without a snapshot wrapper.",
 }
-AMBIGUOUS = frozenset(("fold", "field", "add-negative"))
+AMBIGUOUS = frozenset(("fold", "field", "add-negative", "rounded-float"))
 
 
 def report(c: Chunk, listing: Record, decisions: tuple[Evidence, ...], *, whole: bool) -> Record:

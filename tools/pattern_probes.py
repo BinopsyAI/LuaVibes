@@ -341,6 +341,10 @@ def probes(version: str, *, jit: bool = False, luau: int = 0) -> Iterator[Probe]
         }.items():
             yield Probe("vararg." + name, "arity", src)
     if not (jit or luau):
+        if version >= "5.1":
+            yield Probe("precision.boundary", "precision", "return 16777216.0")
+            yield Probe("precision.next", "precision", "return 16777217.0")
+            yield Probe("precision.int", "precision", "return 16777217")
         if version >= "5.3":
             yield Probe("shift.left", "immediate", "return X << 3")
             yield Probe("shift.negative", "immediate", "return X >> (-3)")

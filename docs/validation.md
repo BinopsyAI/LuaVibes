@@ -13,7 +13,8 @@ python tools/validate.py --arch x86_64 --version 5.5
 python tools/validate.py --cross-architecture
 python tools/validate.py --all
 python tools/check_references.py --offline
-python tools/check_numeric.py
+python tools/build_numeric.py --all
+python tools/check_numeric.py --all
 python tools/check_large_chunks.py
 python tools/stress.py --seeds 1000
 python tools/check_upstream.py
@@ -77,7 +78,7 @@ An output can compile while omitting a function or moving an observable operatio
 
 ## Compiler-derived patterns
 
-`tools/build_patterns.py --check` repeats the controlled compilations and compares all three packaged resources byte for byte. The generator uses locally verified compiler builds. It requires the complete installation, including the patch releases, historical builders, dialects, cross targets and Luau profiles. See the [pattern guide](patterns.md) for the fingerprint contents and treatment of collisions.
+`tools/build_patterns.py --check` repeats the controlled compilations and compares all three packaged resources byte for byte. The generator uses locally verified compiler builds. `tools/check_numeric.py --all` tests floating-point and integer width handling on all seven Linux targets. The default checks ARMv7 and PowerPC64. It requires the complete installation, including the patch releases, historical builders, dialects, cross targets and Luau profiles. See the [pattern guide](patterns.md) for the fingerprint contents and treatment of collisions.
 
 `tools/check_patterns.py --all --training` runs separate comparisons for the calibration examples and independent source cases. It recompiles both baseline and pattern-guided source with the same producer. A lost exact result or an unsuccessful comparison fails the gate. Inspection-only cases are counted separately. The behavior comparisons execute only short local examples from `tools/pattern_cases.py` and their reconstructions. The tool checks that its portable fixtures reproduce the bytes in `tests/fixtures/compiler-patterns.json`. It saves the counts, option profiles and source digests in `artifacts/validation/patterns.json`.
 

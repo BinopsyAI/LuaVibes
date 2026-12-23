@@ -63,6 +63,7 @@ luadec --patterns "$sample"
 luadec --patterns --json "$sample" -o evidence.json
 luadec --pattern-catalog
 luadec --pattern-catalog --html -o patterns.html
+luadec --pattern-catalog precision --html -o precision.html
 luadec --pattern-catalog gt.calls --pattern-profile "Lua 5.4"
 ```
 

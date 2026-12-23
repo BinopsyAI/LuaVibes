@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import operator
+import struct
 
 from ..chunk.header import Header
 from ..chunk.prototype import Constant
@@ -50,6 +51,10 @@ def evaluate(
             header and (header.integral or header.variant.startswith("lnum"))
         ):
             return len(left)
+        if header and header.number_size == 4:
+            # Before Lua 5.3 a string length is stored as lua_Number.
+            # At the 24-bit precision boundary the VM rounds odd lengths.
+            return float(struct.unpack(">f", struct.pack(">f", len(left)))[0])
         return float(len(left))
     if type(left) is not int:
         return None

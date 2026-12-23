@@ -157,3 +157,165 @@ def test_luau_integer_slots_with_different_constructor_layouts(source: str) -> N
     assert compare_chunks(original, optimized.compile(source)).passed
     assert not compare_chunks(original, optimized.compile(changed)).passed
     assert not verify(original, changed).passed
+
+
+@pytest.mark.parametrize("revision", [1, 7, 8, 13, 14])
+def test_captured_table_field_ownership_across_reloads(revision: int) -> None:
+    compiler = next(c for c in PRODUCERS if c.revision == revision)
+    checked(compiler)
+    source = compiler.compile("local item={} item.width=25 item.height=12 return item")
+    reload = "local cell={} cell[1]={} cell[1].width=25 cell[1].height=12 return cell[1]"
+    assert compare_chunks(source, compiler.compile(reload)).passed
+    swapped = reload.replace("width=25", "width=12").replace("height=12", "height=25")
+    assert not compare_chunks(source, compiler.compile(swapped)).passed
+    assert not verify(source, swapped, prefer_exact=True).passed
+
+
+@pytest.mark.parametrize("revision", [1, 7, 8, 13, 14])
+def test_luau_field_writes_with_unresolved_receivers(revision: int) -> None:
+    compiler = next(c for c in PRODUCERS if c.revision == revision)
+    checked(compiler)
+    for prefix in ("local item=...", "local cell={{}} touch(cell) local item=cell[1]"):
+        text = prefix + " item.width=25 item.height=12 return item"
+        source = compiler.compile(text)
+        altered = text.replace("width=25", "width=12").replace("height=12", "height=25")
+        assert verify(source, reconstruct(source)).passed
+        assert not compare_chunks(source, compiler.compile(altered)).passed
+        assert not verify(source, altered, prefer_exact=True).passed
+
+
+@pytest.mark.parametrize("revision", [1, 7, 8, 13, 14])
+def test_luau_field_temporaries_reused_as_capture_slots(revision: int) -> None:
+    plain = next(c for c in native_compilers() if c.revision == revision and c.mode == "O0g0c0")
+    checked(plain)
+    for receiver, update in (("{}", ""), ("...", "b={}")):
+        source = plain.compile(
+            f"local item={receiver} local w,h=25,12 item.width=w item.height=h "
+            f"local b=... local t=function() return b end {update} return item,t"
+        )
+        # At O1 the compiler reuses a previous field-value register for b.
+        assert verify(source, reconstruct(source)).passed
+
+
+@pytest.mark.parametrize("revision", [1, 7, 8, 13, 14])
+def test_luau_literal_and_receiver_reloaded_through_capture_cells(revision: int) -> None:
+    compiler = next(c for c in PRODUCERS if c.revision == revision)
+    checked(compiler)
+    text = (
+        "local f do local a,b=25,12 local item={} item.width=a item.height=b "
+        "f=function() a,b=b,a return item.width,item.height end item=item end print(f())"
+    )
+    source = compiler.compile(text)
+    recovered = reconstruct(source)
+    assert recovered.generated_functions
+    assert verify(source, recovered).passed
+    reload = (
+        "local w,h,t={},{},{} w[1]=25 h[1]=12 t[1]={} local alias=t "
+        "alias[1].width=w[1] t[1].height=h[1] return t[1]"
+    )
+    original = compiler.compile("return {width=25,height=12}")
+    assert compare_chunks(original, compiler.compile(reload)).passed
+    swapped = reload.replace("w[1]=25 h[1]=12", "w[1]=12 h[1]=25")
+    assert not compare_chunks(original, compiler.compile(swapped)).passed
+
+
+@pytest.mark.parametrize("revision", [1, 7, 8, 13, 14])
+def test_luau_mutated_capture_does_not_change_a_saved_copy(revision: int) -> None:
+    compiler = next(c for c in PRODUCERS if c.revision == revision)
+    checked(compiler)
+    source = (
+        "local v=25 local old=v local function swap() v=12 end swap() "
+        "local t={} t.before=old t.after=v return t,v"
+    )
+    changed = source.replace("t.after=v", "t.after=12")
+    assert compare_chunks(compiler.compile(source), compiler.compile(changed)).passed
+    receiver = (
+        "local item={} local old=item local other={} local function swap() item=other end "
+        "swap() item.width=25 old.height=12 return old,other"
+    )
+    equivalent = receiver.replace("item.width", "other.width")
+    assert compare_chunks(compiler.compile(receiver), compiler.compile(equivalent)).passed
+    aliases = "local a={} local b={} local saved=a a=b saved.x=25 a.x=12 return saved,b"
+    swapped = aliases.replace("saved.x=25 a.x=12", "saved.x=12 a.x=25")
+    assert not compare_chunks(compiler.compile(aliases), compiler.compile(swapped)).passed
+
+
+@pytest.mark.parametrize("revision", [1, 7, 8, 13, 14])
+def test_luau_inlined_cell_and_mutable_alias(revision: int) -> None:
+    compiler = next(c for c in PRODUCERS if c.revision == revision)
+    checked(compiler)
+    # An inlined cell is allocated after the enclosing constructor.
+    for initializer in ("local c={} c[1]=25", "local c={25}"):
+        source = compiler.compile(initializer + " local t={} t.width=c[1] t.height=12 return t")
+        assert verify(source, reconstruct(source)).passed
+    prefix = "local c={25} local alias=c alias[1]=12 local t={} "
+    original = compiler.compile(prefix + "t.width=c[1] return t")
+    assert compare_chunks(original, compiler.compile(prefix + "t.width=12 return t")).passed
+    assert not compare_chunks(original, compiler.compile(prefix + "t.width=25 return t")).passed
+    prefix = "local c={} c[1]=25 local function update() c[1]=12 end update() local t={} "
+    original = compiler.compile(prefix + "t.width=c[1] return t")
+    assert compare_chunks(original, compiler.compile(prefix + "t.width=12 return t")).passed
+
+
+@pytest.mark.parametrize("revision", [7, 8, 13, 14])
+def test_luau_vector_field_retry_requires_matching_keys(revision: int) -> None:
+    optimized = next(c for c in native_compilers() if c.revision == revision and c.mode == "O2g0c0")
+    checked(optimized)
+    for receiver in ("{}", "..."):
+        source = optimized.compile(
+            f"local t={receiver} t.left=vector.create(2,0,4) t.right=vector.create(5,1,8) return t"
+        )
+        assert verify(source, reconstruct(source)).passed
+        altered = (
+            f"local t={receiver} t.left=vector.create(5,1,8) t.right=vector.create(2,0,4) return t"
+        )
+        assert not verify(source, altered, prefer_exact=True).passed
+
+
+@pytest.mark.parametrize("build", ["luajit-v2.0", "luajit-fr1", "luajit-v2.1"])
+@pytest.mark.parametrize("debug", ["debug", "strip"])
+def test_dead_tail_in_nested_arm_has_external_target(build: str, debug: str) -> None:
+    c = Compiler("luajit", build, debug)
+    checked(c)
+    for source in (
+        "if flag and false then print(#items) end return flag",
+        "if flag then if nil then return #items end end print(42)",
+        "if flag == 'yes' and false then if x then return end print(#x) end return flag",
+    ):
+        raw = c.compile(source)
+        recovered = reconstruct(raw)
+        assert compare_chunks(raw, c.compile(recovered.source)).passed
+        assert recovered.source_map and len(recovered.source_map["lines"]) == len(
+            recovered.source.splitlines()
+        )
+
+
+@pytest.mark.parametrize("revision", [1, 7, 8, 13, 14])
+def test_luau_capture_cell_recovers_fresh_writes_after_a_join(revision: int) -> None:
+    compiler = next(c for c in PRODUCERS if c.revision == revision)
+    checked(compiler)
+    plain = compiler.compile("local t={} observe() t.width=25 t.height=12 return t")
+    for init in ("local cell={}", "local cell={} if flag then cell={} end"):
+        text = (
+            init + " local t={} observe() cell[1]=25 t.width=cell[1] "
+            "cell[1]=12 t.height=cell[1] return t"
+        )
+        assert compare_chunks(plain, compiler.compile(text)).passed
+        swapped = text.replace("width=", "w=").replace("height=", "width=").replace("w=", "height=")
+        assert not compare_chunks(plain, compiler.compile(swapped)).passed
+
+
+@pytest.mark.parametrize("revision", [7, 13, 14])
+def test_luau_cell_does_not_keep_stale_data_after_a_call(revision: int) -> None:
+    from luadec.luau.lower import IR_TABLE, lower
+    from luadec.verify import _facts
+
+    compiler = next(c for c in PRODUCERS if c.revision == revision)
+    checked(compiler)
+    for prefix in (
+        "local cell={} cell[1]=25 observe(cell)",
+        "local cell={} local other=cell observe(other) cell[1]=25",
+        "local cell={} if flag then cell=External end cell[1]=25",
+    ):
+        c = lower(compiler.compile(prefix + " local t={} t.width=cell[1] return t"))
+        assert not _facts(c, c.main, IR_TABLE).field_writes

@@ -83,7 +83,7 @@ The [historical and Luau builders](versions.md) use pinned release archives. The
 
 ## Compiler evidence
 
-The wheel includes the [compiler database](patterns.md) and both offline viewers. Normal use requires no build toolchain. To regenerate the database, build the seven Linux targets and the optional historical, dialect, Luau and patch-release tools described in [validation](validation.md). Run `python tools/build_patterns.py --check` to reproduce the checked-in data without replacing it.
+The wheel includes the [compiler database](patterns.md) and both offline viewers. Normal use requires no build toolchain. To regenerate the database, build the seven Linux targets and the optional historical, dialect, Luau and patch-release tools described in [validation](validation.md). Run `python tools/build_numeric.py --all` after installing the cross toolchains. This builds 32-bit numeric references for all 30 patch releases on the host and the five maintained releases on the other six targets. Run `python tools/build_patterns.py --check` to reproduce the checked-in data without replacing it.
 
 ## Release files
 

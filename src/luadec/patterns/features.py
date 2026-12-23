@@ -22,6 +22,8 @@ def features(c: Chunk, p: Prototype, rows: list[Record]) -> Iterator[tuple[int, 
         constants = row.get("constants", ())
         k = constants[0] if len(constants) == 1 else -1
         value = p.constants[k] if 0 <= k < len(p.constants) else None
+        if name == "LOADK" and type(value) is float and value == 16777216.0:
+            yield pc, pc, pc, "precision/LOADK.float.2^24"
         if name in ("LOADI", "LOADF", "LOADN", "KSHORT"):
             yield pc, pc, pc, "literal/" + name
         elif name in ("LOADK", "KNUM") and type(value) in (int, float):

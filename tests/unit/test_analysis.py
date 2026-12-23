@@ -100,3 +100,34 @@ def test_length_and_negation_follow_the_number_layout(fixtures: Path) -> None:
         length = result.constants[result.writes[1][1]]
         assert type(length) is number_type and length == 3
         assert result.constants[result.writes[2][2]] is False
+
+
+def test_float32_length_uses_the_stored_number_precision(fixtures: Path) -> None:
+    from dataclasses import replace
+
+    # Model the same string-length boundary without allocating 16 MiB on
+    # each cross-architecture test interpreter.
+    class LongString(bytes):
+        def __len__(self):
+            return length
+
+    for version in ("5.1", "5.2", "5.3"):
+        header = load(fixtures / f"chunks/x86_64-{version}-debug.luac").header
+        narrow = replace(header, number_size=4, integer_size=4 if version == "5.3" else None)
+        opcodes = {n: k for k, (n, _) in TABLES[version].entries.items()}
+        p = Prototype(None, 0, 0, 0, 0, 2, constants=[LongString(b"s")])
+        p.code = [
+            opcodes["LOADK"],
+            opcodes["LEN"] | (1 << 6),
+            opcodes["RETURN"] | (1 << 6) | (2 << 23),
+        ]
+        for length, nearest in ((16777215, 16777215), (16777217, 16777216), (16777219, 16777220)):
+            for layout in (header, narrow):
+                info = analyze(p, version, header=layout)
+                actual = info.constants[info.writes[1][1]]
+                if version == "5.3":
+                    assert type(actual) is int and actual == length
+                else:
+                    assert type(actual) is float and actual == (
+                        nearest if layout.numeric32 else length
+                    )

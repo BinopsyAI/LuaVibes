@@ -24,6 +24,8 @@ def profile(chunk: Chunk) -> str:
     label = "Lua " + version
     if version == "3.2":
         label += " native" if h.number_size else " text"
+    if h.numeric32:
+        return label + " float32" + (" int32" if h.integer_size else "")
     if not chunk.is_stack and h.variant != "standard":
         label += " " + h.variant
     # Do not transfer decisions to different numeric builds. Pointer and

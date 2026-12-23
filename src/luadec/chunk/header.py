@@ -28,6 +28,17 @@ class Header:
     variant: str = "standard"
     dump_flags: int = 0
 
+    @property
+    def numeric32(self) -> bool:
+        """True for a PUC-Lua build using the tested 32-bit numeric layout."""
+        return (
+            self.variant == "standard"
+            and self.version in ("5.1", "5.2", "5.3", "5.4", "5.5")
+            and self.number_size == 4
+            and not self.integral
+            and self.integer_size == (4 if self.version >= "5.3" else None)
+        )
+
 
 def version_name(value: str | int) -> str:
     for name in (*VERSIONS.values(), *STACK_VERSIONS.values(), "2.5", "3.0"):

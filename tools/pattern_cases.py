@@ -12,6 +12,9 @@ FIXTURES = ROOT / "tests/fixtures/compiler-patterns.json"
 
 # These are parse-only examples. No file, including a generated chunk, is ever run.
 SNAPSHOTS = {
+    "number32": ("float32/5.4.9/x86_64/strip", "return 16777217.0"),
+    "numeric32-op": ("float32/5.2.4/x86_64/strip", "return Start()>Finish()"),
+    "number64": ("puc/5.4.9/x86_64/strip", "return 16777217.0"),
     "early": ("legacy/2.4/x86/plain", "local x,y=Unit,17\nTotal=x*y"),
     "shared": ("legacy/2.5/x86_64/plain", "Total=7*9"),
     "stack": ("legacy/3.1/x86_64/plain", 'Total=Amounts["first"]'),
@@ -104,7 +107,7 @@ def independent(c: Compiler) -> Iterator[tuple[str, str]]:
     if c.version >= "5.1" or c.family != "legacy":
         yield "vararg", "local value = ...\nreturn value - 93"
         yield "arity", "local function relay(...) return (...),... end\nreturn relay(Input())"
-    if c.family in ("puc", "target", "compact") and c.version >= "5.3":
+    if c.family in ("puc", "target", "compact", "float32") and c.version >= "5.3":
         yield "large-shift", "return Word << 19"
         yield "opposite-shift", "return Word >> (-19)"
         yield "wide", "local field=Flags\nreturn field & 0x1001"
@@ -221,7 +224,7 @@ local function feed(...) return receive(...),select('#',...),... end
 print(feed(5,nil,31,nil))
 """,
         )
-    if c.family in ("puc", "target", "compact") and c.version >= "5.3":
+    if c.family in ("puc", "target", "compact", "float32") and c.version >= "5.3":
         yield (
             "companion",
             """local t={

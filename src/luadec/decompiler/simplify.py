@@ -154,28 +154,41 @@ def _group(
 
 def _disabled(items: list[Statement], counts: Counter[int], dead: frozenset[int]) -> None:
     """Retain a LuaJIT dead arm behind a literal guard, with no fake live edge."""
-    start = None
-    for n, s in enumerate(items):
-        if s.kind == "goto":
-            start = n if s.dest is not None and counts[s.dest] == 1 else None
-        elif start is not None and s.kind == "label":
-            jump = items[start]
-            if s.dest == jump.dest and n > start + 1:
-                items[start] = Statement(
-                    "if",
-                    jump.pc,
-                    rhs=(Expr("literal", "false"),),
-                    body=items[start + 1 : n],
-                    start=jump.start,
-                )
-                for i in range(start + 1, n + 1):
-                    items[i] = Statement("nop", items[i].pc)
-            start = None
-        elif start is not None and any(
-            q.pc not in dead or q.kind in ("goto", "label") for q in s.walk()
+    out: list[Statement] = []
+    at = 0
+    while at < len(items):
+        jump = items[at]
+        at += 1
+        if jump.kind != "goto" or jump.dest is None:
+            out.append(jump)
+            continue
+        start = at
+        while at < len(items) and all(
+            s.pc in dead and s.kind not in ("goto", "label") for s in items[at].walk()
         ):
-            start = None
-    items[:] = [s for s in items if s.kind != "nop"]
+            at += 1
+        if at == start:
+            out.append(jump)
+            continue
+        disabled = items[start:at]
+        # The target may belong to an outer block. Retain that transfer
+        # and its label, but never turn the dead suffix into a live branch
+        # merely because a synthetic skip flag has an unknown value.
+        if (
+            at < len(items)
+            and items[at].kind == "label"
+            and items[at].dest == jump.dest
+            and counts[jump.dest] == 1
+        ):
+            at += 1
+        else:
+            out.append(jump)
+        out.append(
+            Statement(
+                "if", jump.pc, rhs=(Expr("literal", "false"),), body=disabled, start=jump.start
+            )
+        )
+    items[:] = out
 
 
 def simplify(

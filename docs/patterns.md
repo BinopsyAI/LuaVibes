@@ -35,7 +35,7 @@ Open `patterns.html` locally. The initial comparison shows how Luau 14 compiles 
 
 Use `pattern_browser()` in Python to produce the same offline page. With a probe or topic filter, the page only embeds that selection. `pattern_catalog(include_programs=True)` returns the complete data for a custom tool.
 
-## Three examples
+## Four examples
 
 ### Recovering evaluation order
 
@@ -56,6 +56,17 @@ luadec --pattern-catalog immediate --pattern-profile 'Lua 5.4'
 In the 5.4 reference builds `return 42`, `return 6 * 7` and `return 17 + 25` give identical executable output. The decompiler returns the value `42`. It cannot infer which arithmetic was written.
 
 The 4.0 writer emits the same negative addition immediate for `X - 3` and `X + (-3)`. The 5.4 and 5.5 writers preserve more information. In those versions the companion `MMBINI` distinguishes subtraction from addition. A left shift can likewise use `SHRI` with a negated count and a left-shift tag method. The operands and tag determine the operation even for a count of zero.
+
+### Precision lost in the compiler
+
+```sh
+luadec --pattern-catalog precision --html -o precision.html
+luadec --pattern-catalog precision.next --pattern-profile 'Lua 5.4 float32 int32'
+```
+
+Compare `return 16777217.0` in the standard and 32-bit numeric builds. The standard build preserves the value. The 32-bit build rounds it to `16777216.0`, which also has its own source spelling. An integer literal without the decimal point can still have the exact integer value on Lua 5.3 and later. The database retains that distinction.
+
+A 32-bit processor can use 64-bit floating-point numbers. A 64-bit processor can use 32-bit floating-point numbers. The profile follows the number widths in the chunk. LNUM32 names an integer configuration and has a separate profile.
 
 ### When releases disagree
 
@@ -93,7 +104,7 @@ The source map and verification JSON include applied decisions under `pattern_ev
 
 ## Profiles and limits
 
-- Compiler configurations span the [supported wire formats](versions.md), including early stack programs, Lua 5.0, the pinned 5.1 through 5.5 patch releases, both LNUM widths, LuaJIT FR1 and FR2, and Luau revisions 1 through 14 and experimental 100. Debug, stripped, optimization, coverage, and feedback variants are included where the compiler supports them.
+- Compiler configurations span the [supported wire formats](versions.md), including early stack programs, Lua 5.0, the pinned 5.1 through 5.5 patch releases, 32-bit numeric builds of Lua 5.1 through 5.5, both LNUM widths, LuaJIT FR1 and FR2, and Luau revisions 1 through 14 and experimental 100. Debug, stripped, optimization, coverage, and feedback variants are included where the compiler supports them.
 - Lua 2.5 and 3.0 share a wire profile. Lua 3.2 text and native numbers have separate profiles supplied by 3.2.1 and 3.2.2. The original 3.2 compiler is excluded for the reason in the [version guide](versions.md). The compact Lua 5.4 preamble is modeled using unchanged 5.4 instructions. A standalone chunk cannot uniquely determine its CPU.
 - Generated examples cover folding, instruction selection, allocation, call arity, short circuits, table initializers, branches, loops, captures and scope. Only a subset has active source rewrites. Experimental Luau 100 has observations only. Custom opcode tables and unprofiled numeric builds use the ordinary source recovery path.
 - A complete program fingerprint excludes container offsets and external debug tables. It includes function topology, signatures, frame sizes, executable capture descriptors, instruction operands, typed constants, LuaJIT object pools and extended Luau records. Stack relocations are resolved before comparison. Embedded historical line instructions remain part of the program. Pools distinguish floating-point bit patterns, signed zero, integers, booleans and byte strings.
@@ -105,6 +116,7 @@ The source map and verification JSON include applied decisions under `pattern_ev
 Build the [reference toolchains](build.md) first. The generator works offline using verified local compiler receipts. The generated resources in `src/luadec/patterns` ship in the wheel and source archive.
 
 ```sh
+python tools/build_numeric.py --all --offline -j 6
 python tools/build_patterns.py --check -j 8
 python tools/check_patterns.py --all --training -j 8
 ```

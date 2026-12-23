@@ -177,3 +177,18 @@ print(test(),t.key)"""
         assert (
             execute(engine, result.source.encode()) == execute(engine, source) == (b"13\t91\n", b"")
         )
+
+
+@pytest.mark.parametrize("version", ["5.2", "5.3", "5.4", "5.5"])
+def test_inferred_callee_name_cannot_shadow_global_declaration(version: str, fixtures) -> None:
+    from luadec import difference
+
+    base = ARTIFACTS / "x86_64" / version
+    if not (base / "luac").is_file():
+        pytest.skip("optional compiler")
+    command = [str(base / "luac"), "-s", "-o", "-", "-"]
+    chunk = load(execute(command, (fixtures / "features/open_flush.lua").read_bytes())[0])
+    outputs = [reconstruct(chunk, infer_names=hint) for hint in (False, True)]
+    assert outputs[0].pattern_evidence == outputs[1].pattern_evidence
+    programs = [load(execute(command, r.source.encode())[0]) for r in outputs]
+    assert difference(*programs)["decoded_equal"]

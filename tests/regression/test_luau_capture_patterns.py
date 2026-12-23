@@ -86,3 +86,68 @@ def test_return_all_formals_without_an_extra_slot(body: str, debug: int) -> None
     assert (
         verify(c, reconstruct(c), compiler=TEST_VM.parent / "0.751" / "compile").status == "exact"
     )
+
+
+@pytest.mark.parametrize("mode", [(0, 0, 0), (1, 0, 0), (2, 0, 0), (2, 2, 0), (2, 2, 1)])
+def test_duplicate_template_cache_outlives_the_enclosing_call(mode) -> None:
+    checked()
+    source = b"""local x={}
+local function make()
+    local function wrap() return function() return x end end
+    return wrap(),wrap()
+end
+local t={make}
+local a,b=t[1]()
+local c,d=t[1]()
+print(a==b,a==c,c==d,a()==x)
+"""
+    c = load_luau(compile_program(14, source, mode)[0])
+    command = [str(TEST_VM / "runtime"), *map(str, mode)]
+    expected = execute(command, source)
+    for flag in (True, False):
+        result = reconstruct(c, use_patterns=flag)
+        assert execute(command, result.source.encode()) == expected
+        assert verify(c, result, compiler=TEST_VM.parent / "0.751" / "compile").passed
+
+
+@pytest.mark.parametrize("mode", [(1, 0, 0), (2, 0, 0), (2, 2, 1)])
+@pytest.mark.parametrize("expression", ["rec", "rec,x", "x,rec"])
+def test_recursive_template_reads_its_own_instance(mode, expression: str) -> None:
+    checked()
+    source = f"""local x={{}}
+local function make()
+    local function rec() return {expression} end
+    return rec
+end
+local a,b=make(),make()
+local y,z=a()
+local t,u=b()
+print(a==b, a==y or a==z, b==t or b==u)
+"""
+    c = load_luau(compile_program(14, source.encode(), mode)[0])
+    cmd = [str(TEST_VM / "runtime"), *map(str, mode)]
+    expected = execute(cmd, source.encode())
+    for flag in (True, False):
+        r = reconstruct(c, use_patterns=flag)
+        assert execute(cmd, r.source.encode()) == expected
+        assert verify(c, r, compiler=TEST_VM.parent / "0.751" / "compile").passed
+
+
+@pytest.mark.parametrize("mode", [(0, 0, 0), (1, 0, 0), (1, 2, 0), (2, 0, 0), (2, 2, 1)])
+@pytest.mark.parametrize("assignment", ["x=x", "if false then x={} end"])
+def test_elided_write_still_requires_a_mutable_reference(mode, assignment: str) -> None:
+    checked()
+    text = f"""local x={{}}
+local function make() return function() return x end end
+local a=make()
+{assignment}
+local b=make()
+print(a==b,a()==b())"""
+    cmd = [str(TEST_VM / "runtime"), *map(str, mode)]
+    c = load_luau(compile_program(14, text.encode(), mode)[0])
+    expected = execute(cmd, text.encode())
+    assert expected == (b"false\ttrue\n", b"")
+    for flag in (True, False):
+        r = reconstruct(c, use_patterns=flag)
+        assert execute(cmd, r.source.encode()) == expected
+        assert verify(c, r, compiler=TEST_VM.parent / "0.751" / "compile").passed

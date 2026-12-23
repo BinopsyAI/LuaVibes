@@ -246,3 +246,34 @@ def test_stack_lookup_evidence_identifies_consumer(
         e for e in compiler_patterns(c)["functions"][0]["observations"] if e["kind"] == "indexed"
     )
     assert indexed["pc"] == indexed["last"] == indexed["first"] + 1
+
+
+def test_32bit_rounding_is_distinct_from_integer_and_double(
+    pattern_bytes: dict[str, bytes],
+) -> None:
+    rounded = load(pattern_bytes["number32"])
+    ordinary = load(pattern_bytes["number64"])
+    assert rounded.header.numeric32 and not ordinary.header.numeric32
+    assert profile(rounded) == "Lua 5.4 float32 int32"
+    assert decompile(rounded) == "return 16777216.0"
+    assert decompile(ordinary) == "return 16777217.0"
+    view = compiler_patterns(rounded)
+    assert view["program"]["ambiguous"] and view["program"]["same_build_collision"]
+    assert any(o["kind"] == "rounded-float" for o in view["functions"][0]["observations"])
+    assert not any(
+        o["kind"] == "rounded-float"
+        for o in compiler_patterns(ordinary)["functions"][0]["observations"]
+    )
+    spellings = {a["source"] for a in view["program"]["alternatives"]}
+    assert {"return 16777216.0", "return 16777217.0"} <= spellings
+    assert "return 16777217" not in spellings
+
+
+def test_number_width_selects_its_own_rules(pattern_bytes: dict[str, bytes]) -> None:
+    c = load(pattern_bytes["numeric32-op"])
+    assert profile(c) == "Lua 5.2 float32"
+    assert decompile(c) == "return Start() > Finish()"
+    assert reconstruct(c).pattern_evidence[0].actions == ("restore-comparison",)
+    custom = replace(c, header=replace(c.header, integral=True))
+    assert not custom.header.numeric32
+    assert compiler_patterns(custom)["program"]["status"] == "unknown-profile"

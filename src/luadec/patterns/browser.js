@@ -8,10 +8,15 @@
   const name=key=>probes[key].name;
   const source=key=>probes[key].source;
   const topic=key=>probes[key].topic;
-  const first=Object.keys(probes).find(k=>name(k)==="constant.other-product"&&source(k).startsWith("return"))||Object.keys(probes)[0];
+  const keys=Object.keys(probes);
+  const first=keys.find(k=>name(k)==="constant.other-product"&&source(k).startsWith("return"))||
+    keys.find(k=>name(k)==="precision.next")||keys[0];
+  const numeric=topic(first)==="precision";
   const start=builds.filter(id=>rows(id)[first]);
-  const original=start.find(id=>id.endsWith("/luau-14/x86_64/O0g0c0"))||start[0];
-  const optimized=start.find(id=>id.endsWith("/luau-14/x86_64/O2g0c0"))||
+  const original=(numeric?start.findLast(id=>id.startsWith("puc/5.4.")&&id.endsWith("/strip")):
+    start.find(id=>id.endsWith("/luau-14/x86_64/O0g0c0")))||start[0];
+  const optimized=(numeric?start.findLast(id=>id.startsWith("float32/5.4.")&&id.endsWith("/x86_64/strip")):
+    start.find(id=>id.endsWith("/luau-14/x86_64/O2g0c0")))||
     start.find(id=>rows(id)[first]!==rows(original)[first])||start[start.length-1];
   let sides=[{key:first,id:original},{key:first,id:optimized}];
   const describe=(n,noun)=>n.toLocaleString("en-US")+" "+noun+(n===1?"":"s");
@@ -43,6 +48,7 @@
   };
   const titles={
     "constant.other-product":"Folding a product",
+    "precision.next":"Rounding at the 24-bit precision boundary",
     "constant.product":"Folding a product",
     "constant.sum":"Folding a sum",
     "constant.other-sum":"Folding a sum",
@@ -53,7 +59,7 @@
     "idiom.copy":"Capturing a value",
     "idiom.closure":"Capturing a shared binding",
   };
-  const entries=Object.keys(probes);
+  const entries=keys;
   $("stats").textContent=[describe(entries.length,"probe"),describe(builds.length,"configuration"),
     describe(Object.keys(data.programs).length,"program")].join("   ·   ");
   choices($("topic"),[["","All topics"],...Object.entries(data.topics).map(([key,count])=>[key,key+" ("+count+")"])],"");

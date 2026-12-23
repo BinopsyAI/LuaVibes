@@ -203,10 +203,19 @@ class Lowerer(RegisterBuilder[LuauPrototype]):
                 owner.pc + 1 + n >= len(self.ops)
                 or (capture := self.ops[owner.pc + 1 + n]).name != "CAPTURE"
                 or capture.a not in (0, 2)
-                or (capture.a == 0 and capture.b == owner.a)
                 for owner in uses
                 for n in range(len(child.upvalues))
             ):
+                continue
+            self_slots = {
+                tuple(
+                    n
+                    for n in range(len(child.upvalues))
+                    if (cap := self.ops[owner.pc + 1 + n]).a == 0 and cap.b == owner.a
+                )
+                for owner in uses
+            }
+            if len(self_slots) != 1:
                 continue
             self.shared[key] = len(self.p.children)
             self._append_child(child)

@@ -109,6 +109,9 @@ def _program(c: Chunk, explicit: str | Path | None) -> Path:
                 )
             directory = root / ".cache/dialects" / variant
             name, key = ("luajit" if c.is_jit else "luac"), "files"
+        elif c.header.numeric32:
+            directory = root / ".cache/numeric" / arch / version
+            name, key = "luac", "sha256"
         elif c.is_stack or version == "5.0":
             legacy = {"2.5-3.0": "3.0", "3.2": "3.2.2", "4.0": "4.0.1", "5.0": "5.0.3"}.get(
                 version, version
@@ -262,8 +265,7 @@ def _compile(
 
 
 def _arity(c: Chunk, p: Prototype) -> tuple[int, bool]:
-    flags = 2 if c.is_jit or c.version == "5.1" else (3 if c.version == "5.5" else 1)
-    return p.params, bool(p.flags & flags)
+    return p.params, p.variadic(c.version)
 
 
 @dataclass(slots=True)
@@ -272,6 +274,7 @@ class _Facts:
     returns: set[int] = field(default_factory=set)
     iterator_calls: int = 0
     call_widths: Counter[int] = field(default_factory=Counter)
+    field_writes: Counter[tuple[Key, Key]] = field(default_factory=Counter)
     table_fields: list[Counter[tuple[Key, Key]]] = field(default_factory=list)
     extended_slots: dict[tuple[str, int], set[Key]] = field(default_factory=dict)
     compared_booleans: set[bool] = field(default_factory=set)
@@ -313,15 +316,113 @@ def _open_width(code: list[Instruction], pc: int, start: int) -> int:
     return -1
 
 
+def _plain_until(ssa: SSA, mutable: set[int | None]) -> dict[Value, int]:
+    """Bound the period during which a fresh table cannot have a metatable.
+
+    Value copies and phi inputs form alias groups. Require all their
+    definitions to be fresh tables or copies of such tables. An escaping
+    use ends the proof for the group, including any possible back edge.
+    """
+    cfg = ssa.cfg
+    links: dict[Value, Value] = {}
+
+    def root(v: Value) -> Value:
+        path = []
+        while v in links:
+            path.append(v)
+            v = links[v]
+        for item in path:
+            links[item] = v
+        return v
+
+    def join(left: Value, right: Value) -> None:
+        a, b = root(left), root(right)
+        if a != b:
+            links[a] = b
+
+    tables: set[Value] = set()
+    copies: set[Value] = set()
+    for group in ssa.phis.values():
+        for phi in group.values():
+            copies.add(phi.value)
+            for src in phi.incoming.values():
+                join(phi.value, src)
+    for op in cfg.code:
+        dest = ssa.writes[op.pc].get(op.a)
+        if dest is None:
+            continue
+        if op.name == "NEWTABLE":
+            tables.add(dest)
+        elif op.name == "MOVE":
+            copies.add(dest)
+            join(dest, ssa.reads[op.pc][op.b])
+    # Visit the reverse graph once, in ascending order of possible
+    # destinations. The first visit gives the earliest reachable block.
+    first: dict[int, int] = {}
+    for start in sorted(cfg.blocks):
+        pending = [start]
+        while pending:
+            block = pending.pop()
+            if block not in first:
+                first[block] = start
+                pending.extend(cfg.blocks[block].predecessors)
+    limits = {root(x): len(cfg.code) for x in tables}
+    aliases = copies | tables
+    for item in aliases | set(links) | set(links.values()):
+        if item not in aliases or item[0] in mutable:
+            limits[root(item)] = 0
+    for op in cfg.code:
+        for reg, v in ssa.reads[op.pc].items():
+            if v not in aliases:
+                continue
+            if op.name == "MOVE" and ssa.writes[op.pc].get(op.a) in copies:
+                continue
+            if op.name == "GETTABLE" and op.b == reg and op.c != reg:
+                continue
+            if op.name == "SETTABLE" and op.a == reg and reg not in (op.b, op.c):
+                continue
+            if op.name == "SETLIST" and op.a == reg and cfg.effects[op.pc].reads.count(reg) == 1:
+                continue
+            group_key = root(v)
+            limits[group_key] = min(
+                limits.get(group_key, 0),
+                op.pc,
+                *(first[d] for d in cfg.blocks[cfg.owner[op.pc]].successors),
+            )
+    return {v: limits.get(root(v), 0) for v in aliases}
+
+
 def _luau_literals(p: Prototype, ssa: SSA, facts: _Facts) -> None:
     """Identify literal table fields and fixed argument or return slots across levels.
 
     Luau O0 can load both the key and value into registers. Preserve the association
     through simple copies, without attributing unknown stores to any constructor.
     """
+    from .ir import captures
+
     fields = facts.table_fields
     owners: dict[Value, int] = {}
     known = {slot: scalar(literal) for slot, literal in ssa.constants.items()}
+    cfg = ssa.cfg
+    # SSA conservatively excludes every register ever captured. A VAL capture
+    # copies its value and cannot change the slot. A REF can change it through
+    # a call or metamethod, even when the parent has no further assignments.
+    mutable = {
+        uv.index
+        for op in cfg.code
+        if op.name == "CLOSURE"
+        for n, uv in enumerate(captures(p, cfg.code, op))
+        if uv.instack and n not in p.value_captures.get(op.pc, ())
+    }
+    temporary: set[Value] = set()
+    # Capture helpers store their current value in slot 1 of a fresh table.
+    # Keep its literal or table identity only while accesses are known to be
+    # plain, so a metamethod or a different execution path cannot change it.
+    cells: dict[int, tuple[Key | None, int | None]] = {}
+    indirect: set[int] = set()
+    first = scalar(1.0)
+    until = _plain_until(ssa, mutable)
+    last_write: tuple[Value, Key] | None = None
 
     def constant(k: int) -> Key:
         if k in p.extended_literals:
@@ -333,28 +434,74 @@ def _luau_literals(p: Prototype, ssa: SSA, facts: _Facts) -> None:
             return constant(index - i.rk_base)
         return known.get(ssa.reads[i.pc][index])
 
-    cfg = ssa.cfg
-    captured = {r for i in cfg.code if i.name == "CLOSURE" for r in cfg.effects[i.pc].reads}
     for i in cfg.code:
         pc = i.pc
         if cfg.owner[pc] not in cfg.idom or pc in cfg.bindings:
             continue
+        simple = i.name in ("LOADK", "LOADBOOL", "LOADNIL", "NEWTABLE", "MOVE")
         if i.name == "NEWTABLE":
+            cells[len(fields)] = (None, None)
             owners[ssa.writes[pc][i.a]] = len(fields)
             fields.append(Counter((scalar(k), scalar(v)) for k, v in p.templates.get(pc, ())))
-        elif i.name == "LOADK" and i.bx in p.extended_literals and i.a not in captured:
+            facts.field_writes.update(fields[-1])
+        elif i.name == "LOADK":
             known[ssa.writes[pc][i.a]] = constant(i.bx)
+        elif i.name == "LOADBOOL":
+            known[ssa.writes[pc][i.a]] = scalar(bool(i.b))
+        elif i.name == "LOADNIL":
+            known[ssa.writes[pc][i.a]] = scalar(None)
         elif i.name == "MOVE":
             src, dst = ssa.reads[pc][i.b], ssa.writes[pc][i.a]
             if src in owners:
                 owners[dst] = owners[src]
-            if src in known and known[src][0] is str and i.a not in captured:
+            if src in known:
                 known[dst] = known[src]
+        elif i.name == "SETLIST" and i.b and p.list_offsets.get(pc) == 0:
+            last_write = None
+            owner = owners.get(ssa.reads[pc][i.a])
+            if owner is not None and owner in cells:
+                simple = True
+                source = ssa.reads[pc][p.list_starts[pc]]
+                indirect.add(owner)
+                cells[owner] = known.get(source), owners.get(source)
+        elif i.name == "GETTABLE":
+            receiver = ssa.reads[pc][i.b]
+            owner = owners.get(receiver)
+            if pc < until.get(receiver, 0):
+                simple = True
+                if operand(i, i.c) == first and last_write and last_write[0] == receiver:
+                    known[ssa.writes[pc][i.a]] = last_write[1]
+            if owner is not None and owner in cells:
+                simple = True
+                if operand(i, i.c) == first:
+                    value, stored = cells[owner]
+                    if value is not None:
+                        known[ssa.writes[pc][i.a]] = value
+                    if stored is not None:
+                        indirect.add(stored)
+                        owners[ssa.writes[pc][i.a]] = stored
         elif i.name == "SETTABLE":
             owner = owners.get(ssa.reads[pc][i.a])
             key, value = operand(i, i.b), operand(i, i.c)
-            if owner is not None and key is not None and key[0] is bytes and value is not None:
-                fields[owner][key, value] += 1
+            receiver = ssa.reads[pc][i.a]
+            last_write = None
+            if pc < until.get(receiver, 0) and key == first and value is not None:
+                # This is a fresh fact in the *current* block, even when
+                # the receiver is a phi of several earlier private cells.
+                last_write = receiver, value
+                simple = True
+            if owner is not None and owner in cells:
+                simple = True
+                if key is None:
+                    cells[owner] = (None, None)
+                elif key == first:
+                    indirect.add(owner)
+                    stored = owners.get(ssa.reads[pc][i.c]) if i.c < i.rk_base else None
+                    cells[owner] = value, stored
+            if key is not None and key[0] is bytes and value is not None:
+                facts.field_writes[key, value] += 1
+                if owner is not None:
+                    fields[owner][key, value] += 1
         elif p.extended_literals and i.name in ("CALL", "RETURN") and i.b > 1:
             start = i.a + int(i.name == "CALL")
             for index in range(i.b - 1):
@@ -362,19 +509,42 @@ def _luau_literals(p: Prototype, ssa: SSA, facts: _Facts) -> None:
                 if literal is not None and literal[0] is str:
                     facts.extended_slots.setdefault((i.name, index), set()).add(literal)
 
+        # A mutable slot is reliable only along a straight line of simple
+        # assignments. A copy into an unrelated register keeps its own value.
+        if i.a in mutable and i.a in ssa.writes[pc]:
+            temporary.add(ssa.writes[pc][i.a])
+        if not simple or pc + 1 == cfg.blocks[cfg.owner[pc]].stop:
+            cells.clear()
+            last_write = None
+            for slot in temporary:
+                known.pop(slot, None)
+                owners.pop(slot, None)
+            temporary.clear()
+
+    # Folding a temporary into a constructor can reverse their allocation
+    # order. Move slot-only intermediates after the ordinary constructors,
+    # retaining the total count to recognize extra capture tables.
+    if indirect:
+        direct = [f for n, f in enumerate(fields) if f or n not in indirect]
+        fields[:] = direct + [fields[n] for n in indirect if not fields[n]]
+
 
 def _lost_fields(before: _Facts, after: _Facts) -> bool:
+    def lost(original: Counter[tuple[Key, Key]], rebuilt: Counter[tuple[Key, Key]]) -> bool:
+        # O1 can compile an O2 vector constant as a call. An absent extended
+        # literal already fails the constant check, which permits an O2 retry.
+        # A retained literal under the wrong key is a field conflict.
+        return any(
+            count > rebuilt[key, value] and (value[0] is not str or value in after.items)
+            for (key, value), count in original.items()
+        )
+
+    # A receiver reloaded through a capture cell can be unknown on either
+    # side, even with equal constructor counts. Retain all known writes.
+    if lost(before.field_writes, after.field_writes):
+        return True
     left, right = before.table_fields, after.table_fields
-    if len(left) == len(right):
-        return any(not a <= b for a, b in zip(left, right, strict=True))
-    # A helper can add a table. When the allocation order cannot be aligned,
-    # still require all known key/value pairs in the same function.
-    missing: Counter[tuple[Key, Key]] = Counter()
-    for fields in left:
-        missing.update(fields)
-    for fields in right:
-        missing.subtract(fields)
-    return any(n > 0 for n in missing.values())
+    return len(left) == len(right) and any(lost(a, b) for a, b in zip(left, right, strict=True))
 
 
 def _facts(c: Chunk, p: Prototype, table: OpcodeTable | None) -> _Facts:

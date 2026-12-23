@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import asdict, replace
 
 from ..analysis import analyze
@@ -140,6 +141,7 @@ def _declare(
     declared: set[str],
     jumps: bool,
     order: dict[str, str],
+    separate: set[str] | frozenset[str] = frozenset(),
 ) -> list[str]:
     used: set[str] = set()
     for s in items:
@@ -151,7 +153,7 @@ def _declare(
             and s.kind == "assign"
             and len(left) == len(s.lhs)
             and left <= allowed
-            and not left & (used | declared)
+            and not left & (used | declared | separate)
             and (not left & reads or self_function)
         ):
             s.local = True
@@ -170,7 +172,9 @@ def _nested_names(items: list[Statement]) -> set[str]:
     return refs
 
 
-def _declare_loops(items: list[Statement], jumps: bool, order: dict[str, str]) -> None:
+def _declare_loops(
+    items: list[Statement], jumps: bool, order: dict[str, str], separate: set[str]
+) -> None:
     for s in items:
         if s.locals:
             declared = {x.text for x in s.lhs}
@@ -179,13 +183,13 @@ def _declare_loops(items: list[Statement], jumps: bool, order: dict[str, str]) -
             if s.body and s.body[0].local and s.body[0].pc == s.pc:
                 declared.update(x.text for x in s.body[0].lhs)
                 pos = 1
-            local = _declare(s.body, s.locals, declared, jumps, order)
+            local = _declare(s.body, s.locals, declared, jumps, order, separate)
             if local:
                 s.body.insert(
                     pos, Statement("raw", s.pc, rhs=(Expr("raw", "local " + ", ".join(local)),))
                 )
-        _declare_loops(s.body, jumps, order)
-        _declare_loops(s.other, jumps, order)
+        _declare_loops(s.body, jumps, order, separate)
+        _declare_loops(s.other, jumps, order, separate)
 
 
 def _declarations(
@@ -252,13 +256,20 @@ def _declarations(
                 "end",
             ]
         )
-    _declare_loops(items, jumps, lift.names.declaration_order)
+    separate: set[str] = set()
+    if lift.reference_bindings:
+        writes = Counter(
+            t.text for outer in items for s in outer.walk() for t in s.lhs if t.kind == "reg"
+        )
+        separate = {name for name in lift.reference_bindings if writes[name] == 1}
+    _declare_loops(items, jumps, lift.names.declaration_order, separate)
     top = _declare(
         items,
         set(lift.names.regs) | set(lift.names.scopes),
         declared,
         jumps,
         lift.names.declaration_order,
+        separate,
     )
     if top:
         prelude.append("local " + ", ".join(top))
@@ -454,12 +465,42 @@ def reconstruct(
                     key = proto.constants[inst.bx]
                     if name := global_identifier(key, chunk.header.variant):
                         reserved.add(name)
+    # Suggested labels must not turn a future bare global into an
+    # explicit _ENV access. That would change which expression and
+    # declaration patterns apply, including inside nested functions.
+    global_keys: set[str] = set()
+    if infer_names and version > "5.1":
+        for _, proto in chunk.main.walk():
+            for ins in instructions(proto, version, table):
+                if ins.name not in ("GETTABUP", "SETTABUP"):
+                    continue
+                key = ins.c if ins.name == "GETTABUP" else ins.b
+                index = key if ins.modern else key - ins.rk_base
+                if 0 <= index < len(proto.constants):
+                    value = proto.constants[index]
+                    if isinstance(value, bytes) and (label := identifier(value)):
+                        global_keys.add(label)
     scope = ChunkNames(reserved, version)
     if original.is_luau:
         scope.aliases["rawequal"] = scope.reserve("same_value")
         scope.aliases["table.pack"] = scope.reserve("pack_results")
         scope.aliases["table.unpack"] = scope.reserve("unpack_results")
     initial = []
+    if original.is_luau:
+        # A DUPCLOSURE template belongs to its native parent prototype,
+        # across calls of that parent and all its expanded lexical sites.
+        # A per-call cache would change equality of captured functions.
+        cache = ""
+        for _, owner in chunk.main.walk():
+            for slot in owner.shared_closures:
+                if not owner.children[slot].upvalues:
+                    continue
+                if not cache:
+                    cache = scope.reserve("closure_instances")
+                    initial.append(f"local {cache} = {{}}")
+                scope.closure_cache.setdefault(
+                    (owner.native_id, slot), f"{cache}[{len(scope.closure_cache) + 1}]"
+                )
     ups = []
     parameters: list[str] = []
     # A selected child has no enclosing function. Make its external bindings
@@ -529,7 +570,7 @@ def reconstruct(
         names = Names(p, ssa, scope, bound_names, depth)
         proposals = suggestions(p, ssa) if infer_names else {}
         for reg, (suggestion, _, _) in proposals.items():
-            proposed = names.allocate(suggestion)
+            proposed = names.allocate(suggestion, avoid=global_keys)
             names.declaration_order[proposed] = names.regs[reg]
             names.regs[reg] = proposed
         lift = Lifter(
@@ -607,7 +648,7 @@ def reconstruct(
                 if label in used:
                     hints.append(NameHint(origin, reg, label, native(p, pc) + 1, reason))
         params = names.params[: p.params]
-        if p.flags & (3 if version == "5.5" else 2 if version == "5.1" else 1):
+        if p.variadic(version):
             params.append("..." + (names.params[p.params] if lift.vararg_name else ""))
         lines: list[str] = []
         mapping = LineMap(path, lift, frames) if source_map else None

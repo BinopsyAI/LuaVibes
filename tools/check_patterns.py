@@ -13,6 +13,7 @@ from typing import Any
 import build_dialects
 import build_legacy
 import build_luau
+import build_numeric
 import check_releases
 from pattern_cases import FIXTURES, behaviors, independent, snapshots
 from pattern_compilers import Compiler, cross, native_compilers
@@ -38,6 +39,9 @@ def runtime(c: Compiler) -> list[str]:
     if c.family == "puc":
         base = check_releases.OUT / c.release
         sha = json.loads((base / "receipt.json").read_text())["lua"]
+    elif c.family == "float32":
+        base = build_numeric.directory(c.release, target)
+        sha = json.loads((base / "build.json").read_text())["sha256"]["lua"]
     elif c.family == "lnum":
         base = build_dialects.OUT / c.release
         sha = json.loads((base / "build.json").read_text())["files"]["lua"]

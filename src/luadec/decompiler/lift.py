@@ -67,6 +67,7 @@ class Lifter:
         self.child = child
         self.code = ssa.cfg.code
         self.captured: set[int] = set()
+        self.reference_bindings: set[str] = set()
         self.cells: dict[int, str] = {}
         capture_names: dict[int, set[str]] = {}
         self.targets = set()
@@ -144,6 +145,17 @@ class Lifter:
             ):
                 self.skip.add(i.pc)
             if i.name == "CLOSURE":
+                # An optimized self-assignment or dead store can disappear
+                # while its REF capture remains. Nested functions must not
+                # silently become eligible for constant closure sharing.
+                if variant == "luau-ir" and p.children[i.bx].children:
+                    for pos, uv in enumerate(captures(p, self.code, i)):
+                        if (
+                            uv.instack
+                            and uv.index is not None
+                            and pos not in p.value_captures.get(i.pc, ())
+                        ):
+                            self.reference_bindings.add(names.capture(i.pc, uv.index))
                 for reg in ssa.cfg.effects[i.pc].reads:
                     self.captured.add(reg)
                     source = names.at(i.pc, reg) if p.stack_version else names.capture(i.pc, reg)
@@ -362,12 +374,18 @@ class Lifter:
 
     def _shared_factory(self, i: Instruction, factory: Expr) -> None:
         """Match Luau's first-use closure cache, including raw capture equality."""
-        cache = self.auxiliary("cached_closure")
+        cache = self.names.chunk.closure_cache[self.p.native_id, i.bx]
         values = self.names.allocate("captured_values")
         result = self.names.allocate("instance")
-        same = self.names.chunk.builtin("rawequal")
         child = self.p.children[i.bx]
-        bound = [f"{values}[{n + 1}]" for n in range(len(child.upvalues))]
+        recursive = {
+            n
+            for n, uv in enumerate(captures(self.p, self.code, i))
+            if uv.instack and uv.index == i.a
+        }
+        # A self-reference is bound after creation. Read it from slot
+        # zero, never from the previous value of the destination register.
+        bound = [f"{values}[{0 if n in recursive else n + 1}]" for n in range(len(child.upvalues))]
         function = self.child(child, bound, self.names.used)
         self.wrapped_children.add(i.bx)
 
@@ -375,19 +393,21 @@ class Lifter:
             value = Expr(kind, text, pc=i.pc)
             self.shared_definitions.append(Statement("raw", i.pc, rhs=(value,)))
 
-        if not self.compact:
-            line(f"local {cache}")
         local = "" if self.compact else "local "
         line(f"{local}function {factory.text}({values})")
         # rawequal keeps identity comparisons independent of __eq. A
         # NaN is unequal even to itself. A mismatch must not replace the
         # original cached instance.
-        tests = " and ".join(f"{same}({cache}[{j + 1}], {arg})" for j, arg in enumerate(bound))
-        line(f"  if {cache} and {tests} then return {cache}[0] end")
+        checks = [cache]
+        for j, arg in enumerate(bound):
+            if j not in recursive:
+                same = self.names.chunk.builtin("rawequal")
+                checks.append(f"{same}({cache}[{j + 1}], {arg})")
+        line(f"  if {' and '.join(checks)} then return {cache}[0] end")
         nested = function.replace("\n", "\n  ")
         line(f"  local {result} = {nested}", "function")
+        line(f"  {values}[0] = {result}")
         line(f"  if not {cache} then")
-        line(f"    {values}[0] = {result}")
         line(f"    {cache} = {values}")
         line("  end")
         line(f"  return {result}")
@@ -401,6 +421,8 @@ class Lifter:
         for n, uv in enumerate(captures(self.p, self.code, i)):
             if uv.index is None:
                 self.fail("unbound constant capture")
+            if uv.instack and uv.index == i.a:
+                continue
             if uv.instack:
                 ref = Expr("capture", self.reg(uv.index).text, reg=uv.index, pc=i.pc)
             else:

@@ -10,6 +10,7 @@ from typing import Any
 import build_dialects
 import build_legacy
 import build_luau
+import build_numeric
 import check_releases
 from check_legacy import compile_source, modes
 from check_luau import compile_program
@@ -64,6 +65,21 @@ class Compiler:
             if receipt["archive"] != sha or digest(root / "luac") != receipt["luac"]:
                 raise ValueError(f"unverified patch compiler {self.name}")
             return record | dict(source=sha)
+        if self.family == "float32":
+            target = TARGETS[self.arch]
+            if not build_numeric.matches(self.release, target):
+                raise ValueError(
+                    f"build the numeric32 reference for {self.name} with tools/build_numeric.py --all"
+                )
+            stamp = json.loads(
+                (build_numeric.directory(self.release, target) / "build.json").read_text()
+            )
+            return record | dict(
+                source=stamp["source"],
+                flags=stamp["flags"],
+                number_bits=32,
+                integer_bits=32 if self.version >= "5.3" else None,
+            )
         if self.family in ("compact", "target"):
             base = ARTIFACTS / self.arch / self.version
             manifest = json.loads((base / "build.json").read_text())
@@ -129,6 +145,8 @@ class Compiler:
         else:
             if self.family == "lnum":
                 base = build_dialects.OUT / self.release
+            elif self.family == "float32":
+                base = build_numeric.directory(self.release, abi)
             elif self.family == "puc":
                 base = check_releases.OUT / self.release
             else:
@@ -156,6 +174,7 @@ def native_compilers() -> Iterator[Compiler]:
     for mode in ("debug", "strip"):
         for release in json.loads((TOOLS / "official.json").read_text()):
             yield Compiler("puc", release, mode)
+            yield Compiler("float32", release, mode)
         for name in build_dialects.LNUM:
             yield Compiler("lnum", name, mode)
         yield Compiler("compact", RELEASES["5.4"][0], mode)
@@ -180,6 +199,8 @@ def cross() -> Iterator[Compiler]:
         for arch in TARGETS:
             for release, _ in RELEASES.values():
                 yield Compiler("target", release, mode, arch)
+                if arch != "x86_64":
+                    yield Compiler("float32", release, mode, arch)
         for name, target in build_dialects.CROSS_JIT.items():
             yield Compiler("luajit", name, mode, target.name)
 

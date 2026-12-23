@@ -107,3 +107,42 @@ def test_query_carries_release_provenance(capsys):
     key = next(iter(doc["probes"]))
     query = pattern_catalog(key, profile="Lua 5.4")
     assert query["probes"] == doc["probes"]
+
+
+def test_numeric_profiles_include_reference_abis(data):
+    from targets import RELEASES, TARGETS
+
+    catalog, rules = data
+    for version, (release, _) in RELEASES.items():
+        label = "Lua " + version + " float32" + (" int32" if version >= "5.3" else "")
+        assert rules["profiles"][label]["count"] > 0
+        assert {
+            b["target"]
+            for b in catalog["producers"].values()
+            if b["release"] == release and b["profile"] == label
+        } == set(TARGETS)
+
+
+@pytest.mark.parametrize("version", ["5.1", "5.2", "5.3", "5.4", "5.5"])
+def test_automatic_numeric_verification_uses_the_correct_compiler(version):
+    from build_numeric import directory, matches
+    from targets import RELEASES, TARGETS
+
+    from luadec import reconstruct, verify
+
+    release = RELEASES[version][0]
+    target = TARGETS["x86_64"]
+    if not matches(release, target):
+        pytest.skip("optional numeric toolchain")
+    c = next(
+        c
+        for c in compilers()
+        if c.release == release
+        and c.family == "float32"
+        and c.arch == target.name
+        and c.mode == "strip"
+    )
+    src = c.compile("return Left() > Right()")
+    outcome = verify(src, reconstruct(src))
+    assert outcome.status == "exact"
+    assert outcome.compiler == str((directory(release, target) / "luac").resolve())

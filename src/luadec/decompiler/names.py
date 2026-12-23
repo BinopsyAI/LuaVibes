@@ -17,6 +17,7 @@ class ChunkNames:
         self.reserved = reserved
         self.bare_globals: set[str] = set()
         self.builtins: dict[str, str] = {}
+        self.closure_cache: dict[tuple[int | None, int], str] = {}
         self.aliases = {"select": self.reserve("select_values")}
         if version <= "5.1":
             self.aliases["getfenv"] = self.reserve("current_environment")
@@ -145,12 +146,12 @@ class Names:
             return self.at(pc, reg, True)
         return self.at(pc, reg)
 
-    def allocate(self, preferred: str) -> str:
+    def allocate(self, preferred: str, *, avoid: set[str] | None = None) -> str:
         name = preferred
         suffix = 1
         # A helper can be allocated after a bare global reference was
         # already emitted, including in a nested closure.
-        while name in self.used or name in self.chunk.bare_globals:
+        while name in self.used or name in self.chunk.bare_globals or (avoid and name in avoid):
             suffix += 1
             name = f"{preferred}_{suffix}"
         self.used.add(name)
