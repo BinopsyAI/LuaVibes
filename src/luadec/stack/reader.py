@@ -62,6 +62,8 @@ class StackReader(Parser):
             args: list[int | float] = []
             if name in op.EARLY_BYTE:
                 args = [code.byte()]
+                if name == "ADJUST" and parent is not None and not p.rows:
+                    p.params = int(args[0])
                 if name == "VARARGS":
                     p.flags = 1
                     p.params = int(args[0])
@@ -173,6 +175,10 @@ class StackReader(Parser):
             row.semantic = base
             row.implicit = implicit
             arg = implicit if implicit is not None else args[0] if args else 0
+            if base == "CLOSURE":
+                row.captures = args[1]
+            if base == "PUSHUPVALUE":
+                row.upvalue = arg
             if base in op.POOL3:
                 row.constants = (arg,)
             elif base in op.RELATIVE:
@@ -307,8 +313,11 @@ class StackReader(Parser):
                 row.constants = (u,)
             elif name in op.NUM4:
                 row.constants = (nstrings + u,)
+            elif name == "PUSHUPVALUE":
+                row.upvalue = u
             elif name == "CLOSURE":
                 row.child = a
+                row.captures = b
             elif branch:
                 row.target = pc + 1 + signed
             elif name == "PUSHNILJMP":

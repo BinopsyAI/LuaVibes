@@ -53,3 +53,17 @@ def test_luau_behavior(program: str, settings: tuple[int, int, int]) -> None:
     assert execute([str(TEST_VM / "runtime")], s) == execute(
         [str(TEST_VM / "runtime")], r.source.encode()
     )
+
+
+def test_protected_call_register_effects() -> None:
+    from luadec import calls, listing
+
+    if not matches("0.751"):
+        pytest.skip("optional Luau compiler")
+    c = load_luau(compile_program(14, b"local f,x=...;return pcall(f,x)", (1, 2, 0))[0])
+    rows = listing(c)["functions"][0]["instructions"]
+    fast = next(op for op in rows if op["name"] == "FASTPCALL")
+    assert fast["reads"] == (3, 4) and fast["writes"] == (2, 3, 4)
+    assert fast["fallback_pc"] == 8
+    site = calls(c)["functions"][0]["sites"][0]
+    assert site["kind"] == "protected" and site["register"] == 3

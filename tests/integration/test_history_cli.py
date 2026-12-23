@@ -43,3 +43,13 @@ def test_historical_cli(fixtures: Path, tmp_path: Path, capsys) -> None:
     assert "for i =" in output.read_text()
     doc = json.loads((tmp_path / "code.lua.map.json").read_text())
     assert any(r["line_origin"] == "symbols" for r in doc["lines"])
+
+
+@pytest.mark.parametrize(
+    "version,filename", [("2.5", "armv7-2.5-plain"), ("3.0", "ppc64-3.0-debug")]
+)
+def test_compare_shared_25_override(version: str, filename: str, fixtures: Path, capsys) -> None:
+    path = str(fixtures / "legacy" / (filename + ".luac"))
+    assert main(["--lua-version", version, "--compare", path, path, "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["same_input_bytes"] and result["compatible"] and result["decoded_equal"]

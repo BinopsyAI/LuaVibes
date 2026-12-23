@@ -133,3 +133,23 @@ def test_diff_distinguishes_code_debug_and_representation(fixtures: Path) -> Non
         c.main.constants[0] = v
         d.main.constants[0] = w
         assert not difference(c, d)["decoded_equal"]
+
+
+def test_historical_capture_references(fixtures: Path) -> None:
+    c = load(fixtures / "legacy/x86_64-4.0.1-debug.luac")
+    doc = listing(c)
+    assert len(doc["functions"][2]["upvalues"]) == 1
+    r = references(c, target="U0")["functions"][2]["references"]
+    assert [(i["op"], i["pc"], i["role"]) for i in r] == [("PUSHUPVALUE", 1, "read")]
+
+
+def test_luau_fast_return_registers(fixtures: Path) -> None:
+    c = load_luau(fixtures / "luau/v11-calls.luac")
+    rows = listing(c)["functions"][0]["instructions"]
+    fast = next(op for op in rows if op["name"] == "FASTCALL1")
+    assert fast["writes"] == (4,) and fast["reads"] == (0,)
+    fall = rows[fast["fallback_pc"] - 1]
+    assert fall["name"] == "CALL" and fall["writes"] == fast["writes"]
+    sites = calls(c)["functions"][0]["sites"]
+    assert any(site["builtin_id"] == 2 and site["fallback_pc"] == 14 for site in sites)
+    assert references(c, target="B2")["functions"][0]["references"][0]["pc"] == 10

@@ -18,7 +18,13 @@ def scalar(value: Constant) -> tuple[type, object]:
 def compatible(left: Chunk, right: Chunk) -> bool:
     a, b = left.header, right.header
     return (
-        a.version == b.version
+        (
+            a.version == b.version
+            or (
+                a.variant == b.variant == "stack-25"
+                and {a.version, b.version} <= {"2.5", "3.0", "2.5-3.0"}
+            )
+        )
         and a.integer_size == b.integer_size
         and a.number_size == b.number_size
         and a.integral == b.integral

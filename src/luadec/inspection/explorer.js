@@ -305,11 +305,12 @@
       pick(tr,c.pc);
       pcCell(tr,c.pc);
       cell(tr,c.op,"mn call");
-      cell(tr,c.register===null?"stack":"R"+c.register);
+      cell(tr,c.kind==="builtin"?"fast":c.register===null?"stack":"R"+c.register);
       const td=cell(tr,"");
       if(c.target && functions.has(c.target)) button(td,c.target,()=>open(c.target),"inline");
-      else td.textContent=c.target||"Dynamic";
-      cell(tr,c.reachable?(c.definition ? "Created at PC "+c.definition:"Unresolved"):"Unreachable","comment");
+      else td.textContent=c.kind==="builtin"?"Builtin "+c.builtin_id:c.target||"Dynamic";
+      if(c.fallback_pc)button(cell(tr,""),"Fallback at "+c.fallback_pc,()=>open(frame.path,c.fallback_pc),"inline");
+      else cell(tr,c.reachable?(c.definition ? "Created at PC "+c.definition:"Unresolved"):"Unreachable","comment");
     }
   }
   function locals(items){

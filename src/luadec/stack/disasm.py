@@ -25,6 +25,10 @@ def _comment(p: StackPrototype, row: Row) -> str:
         notes.append(f"to {row.target + 1} (byte {p.rows[row.target].offset - p.code_offset})")
     if row.child is not None:
         notes.append(f"prototype {row.child}")
+    if row.upvalue is not None:
+        notes.append(f"read U{row.upvalue}")
+    if row.captures is not None:
+        notes.append(f"{row.captures} captures")
     for k in row.constants:
         value = p.constants[k]
         if isinstance(value, bytes) and len(value) > 128:
@@ -67,6 +71,8 @@ def listing(chunk: Chunk, *, function: str | None = None, children: bool = True)
                     implicit=row.implicit,
                     flow=row.flow,
                     constants=row.constants,
+                    upvalues=() if row.upvalue is None else (row.upvalue,),
+                    capture_count=row.captures,
                     child=row.child,
                     target=row.target + 1 if row.target is not None else None,
                     comment=_comment(p, row),
@@ -83,7 +89,7 @@ def listing(chunk: Chunk, *, function: str | None = None, children: bool = True)
                 stack=p.stack,
                 instructions=rows,
                 constants=constants,
-                upvalues=[],
+                upvalues=[asdict(u) for u in p.upvalues],
                 locals=[dict(asdict(x), name=_text(x.name)) for x in p.locals],
                 local_events=[dict(line=line, name=_text(name)) for line, name in p.local_events],
             )

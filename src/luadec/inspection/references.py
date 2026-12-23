@@ -114,6 +114,10 @@ def constant_text(data: Record) -> str:
 
 def _call_register(row: Record, version: str) -> tuple[str, int | None] | None:
     n = row["name"]
+    if row.get("fallback_pc"):
+        if n == "FASTPCALL":
+            return "protected", row["fastcall_base"] + 1
+        return "builtin", None
     if n in (
         "CALL",
         "CALLM",
@@ -176,11 +180,13 @@ def _references(f: Record, version: str) -> Iterator[Record]:
         if call := _call_register(r, version):
             if call[1] is not None:
                 yield ref("call", f"R{call[1]}")
+            elif call[0] == "builtin":
+                yield ref("call", f"B{r['a']}")
 
 
 def reference_view(data: Record, target: str | None = None) -> Record:
     if target is not None and not re.fullmatch(
-        r"(?:R|K|GC|U|PC)\d+|(?:main|proto\d+)(?:\.\d+)*", target
+        r"(?:R|K|GC|U|B|PC)\d+|(?:main|proto\d+)(?:\.\d+)*", target
     ):
         raise LuaError("expected a reference such as K0, GC1, U0, R3, PC4 or main.0")
     output = []
@@ -252,6 +258,8 @@ def call_view(data: Record) -> Record:
                             line=row["line"],
                             op=n,
                             kind=kind,
+                            builtin_id=row["a"] if kind in ("builtin", "protected") else None,
+                            fallback_pc=row.get("fallback_pc"),
                             register=reg,
                             reachable=block["reachable"],
                             target=fact[0] if fact else None,
@@ -292,6 +300,11 @@ def call_text(doc: Record) -> str:
         for site in f["sites"]:
             via = "stack" if site["register"] is None else "R" + str(site["register"])
             label = site["target"] or "dynamic"
+            if site["kind"] == "builtin":
+                via = "fast"
+                label = f"B{site['builtin_id']}"
+            if site["fallback_pc"]:
+                label += f" (fallback at PC {site['fallback_pc']})"
             if not site["reachable"]:
                 label += " (unreachable)"
             lines.append(f"  {site['pc']:6}  {site['op']:12} {via} -> {label}")
@@ -306,6 +319,8 @@ def call_graph(doc: Record) -> str:
         unknown = 0
         for site in f["sites"]:
             target = site["target"]
+            if site["kind"] == "builtin":
+                target = f"builtin {site['builtin_id']}"
             if not site["reachable"]:
                 continue
             if target is None:

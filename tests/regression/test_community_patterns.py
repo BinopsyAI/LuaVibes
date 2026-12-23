@@ -101,3 +101,37 @@ def test_missing_observable_number_is_a_mismatch() -> None:
     a = compile_luau(b"local x=23;print(x)", True)
     b = compile_luau(b"local x=42;print(x)", True)
     assert compare_chunks(a, b).status == "mismatch"
+
+
+@pytest.mark.parametrize("version", ["2.4", "2.5", "3.0"])
+@pytest.mark.parametrize("debug", [False, True])
+def test_old_adjust_arity(version: str, debug: bool) -> None:
+    from build_legacy import TARGETS
+    from build_legacy import matches as legacy_built
+    from check_legacy import compile_source
+
+    from luadec import functions
+
+    target = TARGETS["x86" if version == "2.4" else "x86_64"]
+    if not legacy_built(version, target):
+        pytest.skip("historical tool not built")
+    source = b"function f(a,b) return a+b end\nfunction obj:m(a,b) return a,b end"
+    raw, _ = compile_source(version, target, source, ["-d"] if debug else [])
+    assert [f["params"] for f in functions(load(raw))["functions"]] == [0, 2, 3]
+
+
+@pytest.mark.parametrize("version", ["3.1", "3.2.1", "3.2.2", "4.0", "4.0.1"])
+def test_old_capture_slots(version: str) -> None:
+    from build_legacy import TARGETS
+    from build_legacy import matches as legacy_built
+    from check_legacy import compile_source
+
+    from luadec import functions, references
+
+    target = TARGETS["x86_64"]
+    if not legacy_built(version, target):
+        pytest.skip("historical tool not built")
+    src = b"function f(x,y) return function() return %x+%y end end"
+    c = load(compile_source(version, target, src, [])[0])
+    assert functions(c)["functions"][2]["upvalues"] == 2
+    assert [x["target"] for x in references(c)["functions"][2]["references"]] == ["U0", "U1"]

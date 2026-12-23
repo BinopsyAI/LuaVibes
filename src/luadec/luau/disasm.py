@@ -64,6 +64,10 @@ def instruction(p: LuauPrototype, i: Op) -> dict[str, Any]:
             notes.append("true" if (i.aux or 0) & 1 else "false")
     elif i.name in ("GETTABLEN", "SETTABLEN"):
         notes.append(f"index {i.c + 1}")
+    fallback = i.fallback(p)
+    if fallback:
+        label = "protected" if i.name == "FASTPCALL" else "builtin"
+        notes.append(f"{label} {i.a}, fallback at pc {fallback.pc + 1}")
     if effects.writes:
         notes.append("write " + _registers(effects.writes))
     if effects.reads:
@@ -110,6 +114,8 @@ def instruction(p: LuauPrototype, i: Op) -> dict[str, Any]:
         d=i.d,
         e=i.e,
         aux=i.aux,
+        fallback_pc=fallback.pc + 1 if fallback else None,
+        fastcall_base=fallback.a if fallback else None,
         **asdict(effects),
         comment=", ".join(notes),
     )

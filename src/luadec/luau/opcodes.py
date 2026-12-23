@@ -156,6 +156,15 @@ class Op:
             return str(self.e)
         return f"{self.a} {self.b} {self.c}"
 
+    def fallback(self, p: LuauPrototype) -> Op | None:
+        """The CALL following the slow path supplies both arities and the output base."""
+        if not self.name.startswith(("FASTCALL", "FASTPCALL")):
+            return None
+        pc = self.pc + 1 + self.c
+        if pc >= len(p.code) or (p.code[pc] & 255) != NAMES.index("CALL"):
+            raise ChunkError(f"pc {self.pc + 1}: missing Luau fallback CALL")
+        return Op(pc, p.code[pc], "CALL")
+
     def effects(self, p: LuauPrototype) -> Effects:
         n, a, b, c, d, aux = self.name, self.a, self.b, self.c, self.d, self.aux or 0
         reads: list[int] = []
@@ -256,6 +265,10 @@ class Op:
             reads.append(a)
         elif n == "NEWCLASSMEMBER":
             reads.extend((a, c))
+        if call := self.fallback(p):
+            if n in ("FASTCALL", "FASTPCALL"):
+                reads.extend(range(call.a + 1, call.a + call.b if call.b else p.stack))
+            writes.extend(range(call.a, call.a + call.c - 1 if call.c else p.stack))
         return Effects(
             tuple(dict.fromkeys(reads)), tuple(writes), tuple(dict.fromkeys(constants)), tuple(up)
         )
