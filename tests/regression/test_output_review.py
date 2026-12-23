@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from itertools import pairwise
+
 import pytest
 from build_dialects import NATIVE_JIT
 from check_patterns import runtime
@@ -560,3 +562,325 @@ def test_long_declaration_groups_preserve_variable_order() -> None:
     lines = _local_lines(names)
     assert len(lines) > 1 and all(len(s) <= 96 for s in lines)
     assert [v for line in lines for v in line.removeprefix("local ").split(", ")] == names
+
+
+def test_debug_result_placeholders_remain_distinct_when_observed(compiler: Compiler) -> None:
+    debug = Compiler(compiler.family, compiler.release, "debug")
+    original = debug.compile("local a,_,_,_,b,c,_,d=values() return a,b,c,d")
+    result = reconstruct(original)
+    assert "local a, _, _, _, b, c, _, d = values()" in result.source
+    assert compare_chunks(original, debug.compile(result.source)).status == "exact"
+    observed = debug.compile("local a,_,_,b=values() return _,a,b")
+    active = reconstruct(observed)
+    assert "local a, _, __2, b" in active.source
+    assert compare_chunks(observed, debug.compile(active.source)).status == "exact"
+    ordinary = debug.compile("local _,__2=values() return __2")
+    assert "local _, __2" in reconstruct(ordinary).source
+
+
+@pytest.mark.parametrize("call", ["obj:accept", "obj.accept"])
+def test_wrapped_argument_spans_and_open_tail(compiler: Compiler, call: str) -> None:
+    src = f'{call}({"X" * 79}, "{"s" * 83}", check and 1 or 0, trailing, ...)'
+    chunk = compiler.compile(src)
+    result = reconstruct(chunk)
+    assert result.source_map and result.source == reconstruct(chunk, source_map=False).source
+    code = listing(chunk)["functions"][0]["instructions"]
+    rows = [r for r in result.source_map["lines"] if r["kind"] == "argument"]
+    if compiler.family == "luajit":
+        # LuaJIT keeps the conditional in a separate statement.
+        assert not rows and any(r["kind"] == "call" for r in result.source_map["lines"])
+        assert compare_chunks(chunk, compiler.compile(result.source)).passed
+        return
+    assert len(rows) == 5
+    for r in rows:
+        assert r["offset"] == code[r["pc"] - 1]["offset"]
+    assert all(a["end_pc"] + 1 == b["start_pc"] for a, b in pairwise(rows))
+    assert code[rows[1]["pc"] - 1]["name"] == "LOADK"
+    assert rows[2]["end_pc"] - rows[2]["start_pc"] == 6
+    assert code[rows[-1]["pc"] - 1]["name"] == "VARARG"
+    assert compare_chunks(chunk, compiler.compile(result.source)).status == "exact"
+
+
+def test_split_mixed_list_origins(compiler: Compiler) -> None:
+    source = 'return {First,"' + "s" * 128 + '",key=static,other,finish()}'
+    chunk = compiler.compile(source)
+    result = reconstruct(chunk)
+    assert result.source_map
+    assert compare_chunks(chunk, compiler.compile(result.source)).status == "exact"
+    if compiler.family != "luajit":
+        code = listing(chunk)["functions"][0]["instructions"]
+        fields = [r for r in result.source_map["lines"] if r["kind"] == "field"]
+        assert fields[0]["pc"] + 1 == fields[1]["pc"]
+        assert code[fields[0]["pc"] - 1]["name"] in ("GETGLOBAL", "GETTABUP")
+        assert code[fields[1]["pc"] - 1]["name"] == "LOADK"
+
+
+def test_falsy_alternative_in_first_field(compiler: Compiler) -> None:
+    source = """
+local function note(x) print('value',x) return x end
+local function build(x,y)
+  return {first=x and false or note(y),follow=2}
+end
+print(build(1,23).first,build(false,9).first,build(nil,false).first)
+"""
+    first = compiler.compile(source)
+    second = compiler.compile(source.replace("and false", "and nil"))
+    assert compare_chunks(first, second).status == "exact"
+    r = reconstruct(first)
+    messages = [d for d in r.diagnostics if d.code == "falsy-alternative"]
+    if compiler.family == "luajit":
+        assert not messages
+    else:
+        assert len(messages) == 1 and messages[0].severity == "info"
+        assert "and nil" in r.source and "follow = 2" in r.source
+    assert compare_chunks(first, compiler.compile(r.source)).passed
+    vm = runtime(compiler)
+    assert execute(vm, source.encode()) == execute(vm, r.source.encode())
+    # A generic empty if or a guard around an actual write is unrelated.
+    for native in (
+        "return function(x) local t={} if x then end t.first=1 return t end",
+        "return function(x) return {first=x and 5 or 1} end",
+    ):
+        assert all(
+            d.code != "falsy-alternative" for d in reconstruct(compiler.compile(native)).diagnostics
+        )
+
+
+def test_nonrepeating_closure_can_own_one_binding(compiler: Compiler) -> None:
+    source = """
+local function run(row, recursive)
+  local saved
+  if recursive then
+    local function rec(n) if n<=1 then return n end return n*rec(n-1) end
+    saved=rec
+  else
+    local x=row.value
+    if x then saved=function(v) x=x+v return x end end
+  end
+  local later=row.value*5
+  if saved then print(later,saved(2),saved(4)) end
+end
+run({value=3},true)
+run({value=6},false)
+"""
+    vm = runtime(compiler)
+    r = reconstruct(compiler.compile(source))
+    assert execute(vm, source.encode()) == execute(vm, r.source.encode())
+    for body in (
+        "local x=row.value if x then saved=function(v) x=x+v return x end end",
+        "local function rec(n) if n<1 then return 1 end return n*rec(n-1) end saved=rec",
+    ):
+        original = compiler.compile(
+            "return function(row) local saved do "
+            + body
+            + " end local later=row.value*5 return saved,later end"
+        )
+        result = reconstruct(original)
+        assert result.generated_functions == 0 and "_cell" not in result.source
+        assert compare_chunks(original, compiler.compile(result.source)).passed
+
+
+def test_open_binding_write_remains_visible_to_child(compiler: Compiler) -> None:
+    source = """
+local function run(row)
+  local old
+  do
+    local x=row.value
+    old=function() return x end
+    x=x+2
+  end
+  local y=row.value*10
+  print(y,old())
+end
+run({value=7})
+"""
+    vm = runtime(compiler)
+    result = reconstruct(compiler.compile(source))
+    assert execute(vm, source.encode()) == execute(vm, result.source.encode())
+
+
+def test_wide_calls_cannot_alias_closed_bindings(compiler: Compiler) -> None:
+    # Reusing one spill-table field for two lexical lifetimes can change
+    # a saved closure, including its recursive self-reference.
+    def names(n: int) -> str:
+        return ",".join(f"t{i + 1}" for i in range(n))
+
+    args = ",".join(map(str, range(1, 121)))
+    pad = f"local {names(115)}"
+    reuse = f"local function copy(...) return ... end local {names(120)} = copy({args}) print(t115)"
+    snippets = [
+        f"local f do {pad} local x='before' f=function() return x end end {reuse} print(f())",
+        f"""local f do {pad} local function rec(k)
+            if k==0 then return 'before' end return rec(k-1)
+            end f=rec end {reuse} print(f(1))""",
+        f"""local f,g do {pad} local x='first' f=function() return x end end
+             do {reuse} end {pad} local z='second' g=function() return z end print(f(),g())""",
+        f"""local a={{}} do {pad} for i,v in ipairs({{'first','second'}}) do
+            a[i]=function() return v end end end local function use(...) end
+            use({args}) print(a[1](),a[2]())""",
+    ]
+    vm = runtime(compiler)
+    for text in snippets:
+        result = reconstruct(compiler.compile(text))
+        assert execute(vm, text.encode()) == execute(vm, result.source.encode())
+
+
+def test_wide_debug_aliases_leave_space_for_call(compiler: Compiler) -> None:
+    debug = Compiler(compiler.family, compiler.release, "debug")
+    names = ",".join(f"v{i + 1}" for i in range(115))
+    args = ",".join(map(str, range(1, 116)))
+    source = f"""
+local f
+do
+    local {names.rsplit(",", 5)[0]}
+    local x='first'
+    f=function() return x end
+end
+local function copy(...) return ... end
+local {names}=copy({args})
+print(v110,f())
+"""
+    vm = runtime(compiler)
+    out = reconstruct(debug.compile(source))
+    assert execute(vm, source.encode()) == execute(vm, out.source.encode())
+
+
+def test_nested_open_calls_keep_each_argument_origin(compiler: Compiler) -> None:
+    source = (
+        "return top(Alpha,Beta,mid(First,Second,inner(Data.name,Key,"
+        '"X" .. "Y","before",function() return 3 end,Last,nil,"' + "v" * 120 + '")))'
+    )
+    raw = compiler.compile(source)
+    result = reconstruct(raw)
+    assert result.source_map
+    code = listing(raw)["functions"][0]["instructions"]
+    rows = [r for r in result.source_map["lines"] if r["kind"] == "argument"]
+    assert len(rows) == 11
+    outer, inner = rows[1], rows[3]
+    for call in outer, inner:
+        assert code[call["start_pc"] - 1]["name"] in ("GETGLOBAL", "GETTABUP", "GGET")
+        assert code[call["pc"] - 1]["name"] in ("CALL", "CALLM")
+        assert call["end_pc"] == call["pc"]
+    assert outer["start_pc"] < inner["start_pc"] < inner["end_pc"] < outer["end_pc"]
+    assert inner["start_pc"] + 1 == rows[4]["start_pc"]
+    assert rows[-1]["end_pc"] + 1 == inner["end_pc"]
+    assert all(a["end_pc"] + 1 == b["start_pc"] for a, b in pairwise(rows[4:]))
+    assert rows[6]["end_pc"] - rows[6]["start_pc"] == 2
+    assert code[rows[8]["pc"] - 1]["name"] in ("CLOSURE", "FNEW")
+    assert compare_chunks(raw, compiler.compile(result.source)).status == "exact"
+
+
+def test_field_ranges_include_register_keys_in_a_large_constructor(compiler: Compiler) -> None:
+    fields = [f"entry{i}={1000 + i}" for i in range(150)]
+    original = compiler.compile("return {" + ",".join(fields) + "}")
+    result = reconstruct(original)
+    rebuilt = compiler.compile(result.source)
+    assert result.source_map
+    if compiler.family == "luajit":
+        from luadec.jit.reader import JitPrototype, Table
+
+        # TDUP is one instruction for the entire template. LuaJIT 2.0 can
+        # reorder its serialized hash entries when rebuilding the table.
+        assert compare_chunks(original, rebuilt).passed
+        for chunk in (original, rebuilt):
+            assert isinstance(chunk.main, JitPrototype)
+            table = chunk.main.objects[0]
+            assert isinstance(table, Table)
+            assert not table.array and len(table.pairs) == len(fields)
+            assert dict(table.pairs) == {f"entry{i}".encode(): 1000 + i for i in range(150)}
+        return
+    assert compare_chunks(original, rebuilt).status == "exact"
+    code = listing(original)["functions"][0]["instructions"]
+    rows = [r for r in result.source_map["lines"] if r["kind"] == "field"]
+    assert len(rows) == len(fields)
+    assert all(a["end_pc"] + 1 == b["start_pc"] for a, b in pairwise(rows))
+    for row in rows[-10:]:
+        start, end = row["start_pc"], row["end_pc"]
+        assert code[start - 1]["name"] == "LOADK"
+        assert code[end - 1]["name"] == "SETTABLE"
+        assert end - start == 2
+
+
+@pytest.mark.parametrize(
+    "compiler",
+    [c for c in PROFILES if c.family != "luajit" and c.version == "5.1"],
+    indirect=True,
+    ids=lambda c: c.name,
+)
+def test_global_functions_reuse_the_slot_after_inline_captures(compiler: Compiler) -> None:
+    source = (
+        "local a=GetA() local b=GetB() function First(x) return a(x,b) end function Second() end"
+    )
+    original = compiler.compile(source)
+    for enabled in (False, True):
+        result = reconstruct(original, use_patterns=enabled)
+        assert "First = function(" in result.source
+        assert result.source_map and result.source_map["lines"][2]["end_pc"] == 8
+        assert compare_chunks(original, compiler.compile(result.source)).status == "exact"
+    observed = (
+        "local first local calls=0 "
+        "local function read() calls=calls+1 return calls end "
+        "first=read function Next() return first() end print(Next(),read())"
+    )
+    vm = runtime(compiler)
+    text = reconstruct(compiler.compile(observed)).source
+    assert execute(vm, observed.encode()) == execute(vm, text.encode())
+    # A global field write between both declarations must leave the
+    # original destination register available for the following closure.
+    for body in ("b()", "return 1"):
+        source = (
+            "local a=GetA() local b=GetB() function First(x) return a(x,b) end "
+            f"Box.tag=a.tag function Second() {body} end"
+        )
+        original = compiler.compile(source)
+        assert (
+            compare_chunks(original, compiler.compile(reconstruct(original).source)).status
+            == "exact"
+        )
+    # A folded call has no persistent binding in the destination slot.
+    reused = compiler.compile(
+        "local a=GetA() local b=GetB() Load('scratch') "
+        "function First(x) return a(x,b) end function Second() return b() end"
+    )
+    translated = reconstruct(reused)
+    assert "First = function(" in translated.source and "Second = function(" in translated.source
+    assert compare_chunks(reused, compiler.compile(translated.source)).status == "exact"
+
+
+@pytest.mark.parametrize(
+    "compiler",
+    [c for c in PROFILES if c.family != "luajit" and c.version == "5.1"],
+    indirect=True,
+    ids=lambda c: c.name,
+)
+def test_global_tables_and_fields_preserve_evaluation_order(compiler: Compiler) -> None:
+    direct = (
+        "Rows={{a=1,b=2},{a=3,b=4}} Settings={rows=Rows,count=2} "
+        "function First() return Settings.count end function Second() return Rows[2] end"
+    )
+    original = compiler.compile(direct)
+    result = reconstruct(original)
+    assert "Rows = {" in result.source and "Settings = {" in result.source
+    assert "function First(" in result.source and "function Second(" in result.source
+    assert compare_chunks(original, compiler.compile(result.source)).status == "exact"
+    # Both the address and the RHS can run user code. A rebind during
+    # evaluation of the RHS must leave the original field target in place.
+    source = """
+local first,second = {},{}
+local function change() Box=second print("change") return 12 end
+local lazy=setmetatable({}, {__index=function() return change() end})
+Box=first
+Box.one=change()
+Box=first
+Box.two=lazy.read
+Box=first
+Box.three={key=change()}
+Box=first
+Box.four=function() return first.one end
+print(first.one,first.two,first.three.key,first.four(),next(second))
+"""
+    vm = runtime(compiler)
+    for mode in ("debug", "strip"):
+        c = Compiler(compiler.family, compiler.release, mode)
+        value = reconstruct(c.compile(source))
+        assert execute(vm, source.encode()) == execute(vm, value.source.encode())

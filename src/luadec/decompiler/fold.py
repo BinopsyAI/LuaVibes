@@ -8,7 +8,7 @@ from ..analysis import SSA
 from ..chunk.prototype import Prototype
 from ..literals import global_identifier, identifier, literal
 from ..patterns.policy import Guidance
-from .ast import Expr, Statement
+from .ast import Expr, Statement, invert
 from .jit_tables import empty_arguments, place_constants, positional
 
 
@@ -30,6 +30,15 @@ def _before(expr: Expr, target: Expr, volatile: set[str], delayed_method: bool) 
         if part.kind != "literal" and not (part.kind == "reg" and part.text not in volatile):
             return False
     return True
+
+
+def _single_value(producer: Statement) -> Expr:
+    """Preserve the origin of one inlined argument or list item when it wraps."""
+    value = producer.rhs[0].single()
+    pc = value.pc if value.pc >= 0 else producer.pc
+    if producer.start != producer.last:
+        return replace(value, pc=pc, span=(producer.start, producer.last))
+    return value if value.pc >= 0 else replace(value, pc=pc)
 
 
 def _key(expr: Expr) -> str | None:
@@ -80,10 +89,13 @@ class Folder:
         self.local_names = local_names
         self.targets = targets
         self.output: list[Statement] = []
+        self.earlier_locals: set[str] = set()
+        self.global_prefix = 0
         self.consumed: set[tuple[int, int]] = set()
         self.table_keys: dict[int, set[str | None]] = {}
         self.delayed_tables: dict[int, tuple[int, ...]] = {}
         self.list_sizes: dict[int, int] = {}
+        self.falsy_tests: list[int] = []
 
     def observed(self, ref: Expr, pc: int) -> bool:
         """Could a closure already see writes to this named slot?"""
@@ -164,6 +176,15 @@ class Folder:
             return False
         target = matches[0]
         edge = (prev.pc, target.pc)
+        if value.kind == "function" and s.kind == "store" and s.lhs[0].kind == "name":
+            # A global store ends the folding window. Only earlier
+            # assignments still present here can reserve a local slot.
+            # Count the finished prefix once, excluding this closure.
+            while self.global_prefix < len(self.output) - 1:
+                item = self.output[self.global_prefix]
+                if item.kind == "assign":
+                    self.earlier_locals.update(v.text for v in item.lhs if v.kind == "reg")
+                self.global_prefix += 1
         if (
             edge in self.guidance.declarations
             and value.kind == "function"
@@ -317,12 +338,39 @@ class Folder:
                     )
                 )
                 exprs = s.rhs if direct_closure else (*address, *s.rhs)
+            elif (
+                s.kind == "store"
+                and s.lhs[0].kind == "name"
+                and s.rhs == (target,)
+                and target.text not in self.captured
+                and target.text not in self.earlier_locals
+                and self.ssa.cfg.code[s.pc].name == "SETGLOBAL"
+                and self.ssa.cfg.code[s.pc].version == "5.1"
+                and not self.jit
+                and not self.delayed_method
+                and (
+                    value.kind == "table"
+                    or (
+                        value.kind == "function"
+                        and self.ssa.cfg.code[prev.pc].name == "CLOSURE"
+                        and prev.pc < prev.last == s.pc - 1
+                    )
+                )
+            ):
+                # Lua 5.1 inline capture words belong to CLOSURE. Keeping a
+                # scratch local for this single store shifts the register of
+                # the next declaration. A global store has no evaluated key.
+                exprs = s.rhs
             elif self.stack_version and s.kind == "store" and s.lhs[0].kind == "name":
                 exprs = s.rhs
             if not _before(Expr("list", args=exprs), target, self.captured, self.delayed_method):
                 return False
         if len(prev.lhs) == 1 and value.expand:
             value = value.single()
+        # The same producer can become a constructor key, value or
+        # nested argument. Carry its origin on either side of the store.
+        if value.pc < 0 or prev.start != prev.last:
+            value = replace(value, span=(prev.start, prev.last))
         if s.kind in ("store", "setlist", "setmap"):
             # Lua may defer reading a local or upvalue used as an assignment
             # base/key until after evaluating the RHS. A preceding MOVE can
@@ -340,17 +388,21 @@ class Folder:
                     and s.lhs[0].args[0] is target
                     and s.lhs[0].args[1].kind == "literal"
                 )
-                if mutable and not direct_method:
+                # A bare global prefix of a fixed field is read before
+                # the RHS on 5.1. Do not extend this to locals or upvalues,
+                # whose values may change before the actual field write.
+                global_prefix = (
+                    value.kind == "name"
+                    and self.ssa.cfg.code[prev.pc].name == "GETGLOBAL"
+                    and self.ssa.cfg.code[prev.pc].version == "5.1"
+                    and not self.jit
+                    and not self.delayed_method
+                    and s.lhs[0].kind == "field"
+                    and s.lhs[0].args[0] is target
+                )
+                if mutable and not (direct_method or global_prefix):
                     return False
             s.lhs = tuple(e.substitute(target, value) for e in s.lhs)
-        if value.pc < 0 and (
-            s.kind == "setlist"
-            or any(
-                e.kind in ("call", "method") and any(arg is target for arg in e.args) for e in s.rhs
-            )
-        ):
-            # A wide list or argument sequence can span several lines.
-            value = replace(value, pc=prev.pc)
         if self.jit and value.kind == "table":
             value = self.complete_table(prev.pc, value)
         s.rhs = tuple(e.substitute(target, value) for e in s.rhs)
@@ -683,7 +735,7 @@ class Folder:
                     or (stmt.pc, flush.pc) in self.guidance.retain
                 ):
                     return False
-                fields.append(value.single())
+                fields.append(_single_value(stmt))
                 pending += 1
         rest = flush.rhs[pending:]
         if any(e.reg == reg for expr in rest for e in expr.walk()):
@@ -778,8 +830,7 @@ class Folder:
                 or not self._single_use(item, ref.reg, ref)
             ):
                 return False
-            value = item.rhs[0].single()
-            entries.append(value if value.pc >= 0 else replace(value, pc=item.pc))
+            entries.append(_single_value(item))
             next_pc = item.last + 1
         if next_pc != flush.start:
             return False
@@ -882,7 +933,7 @@ class Folder:
                 merged = True
             elif after in self.targets or not self._single_use(part, arg.reg, arg):
                 return
-            values.append(value.single())
+            values.append(_single_value(part))
         if not merged:
             return
         stmt.start = parts[0].start
@@ -951,7 +1002,7 @@ class Folder:
                 or not self._single_use(part, ref.reg, ref)
             ):
                 return
-            prefix.append(part.rhs[0].single())
+            prefix.append(_single_value(part))
             after = part.last + 1
         if after != guard.start:
             return
@@ -985,7 +1036,9 @@ class Folder:
         call = stmt.rhs[0]
         stmt.start = start
         stmt.rhs = (
-            replace(call, args=(call.args[0], *prefix, guard.rhs[0], *call.args[position:])),
+            replace(
+                call, args=(call.args[0], *prefix, _single_value(guard), *call.args[position:])
+            ),
         )
         if (
             output
@@ -998,6 +1051,67 @@ class Folder:
         ):
             stmt.start = output.pop().start
 
+    def _tested_field(self, stmt: Statement) -> bool:
+        """Recover a field whose falsy alternative left a zero-distance jump.
+
+        The compiler can give 'x and nil or y' and 'x and false or y' the
+        same instructions. Keep the test, and document the choice of nil.
+        """
+        if (
+            self.jit
+            or self.delayed_method
+            or self.stack_version
+            or len(self.output) < 2
+            or stmt.kind != "store"
+            or len(stmt.rhs) != 1
+            or stmt.lhs[0].kind != "field"
+        ):
+            return False
+        init, gate = self.output[-2:]
+        if (
+            gate.kind != "branch"
+            or gate.body
+            or gate.start != gate.pc
+            or gate.pc in self.targets
+            or gate.dest != gate.pc + 2
+            or stmt.start != gate.dest
+            or init.kind != "assign"
+            or len(init.lhs) != 1
+            or len(init.rhs) != 1
+            or init.rhs[0].kind != "table"
+            or init.rhs[0].args
+        ):
+            return False
+        cfg = self.ssa.cfg
+        op = cfg.code[gate.pc]
+        jump = cfg.code[gate.pc + 1]
+        if (
+            op.name != "TEST"
+            or op.version < "5.1"
+            or (op.version in ("5.2", "5.3") and jump.a != 0)
+            or gate.pc + 1 in self.targets
+            or set(cfg.blocks[cfg.owner[stmt.start]].predecessors)
+            != {cfg.owner[gate.pc], cfg.owner[gate.pc + 1]}
+            or cfg.code[init.pc].name != "NEWTABLE"
+            or not (cfg.code[init.pc].b or cfg.code[init.pc].c)
+        ):
+            return False
+        # Only a simple register test and a named key can move here.
+        # Preserve evaluation order and never skip an edge assignment.
+        test = invert(gate.rhs[0])
+        if test.kind != "reg":
+            return False
+        left = Expr("bin", "and", (test, Expr("literal", "nil")))
+        old = stmt.rhs
+        stmt.rhs = (Expr("bin", "or", (left, old[0].single())),)
+        if not self._table(init, stmt):
+            stmt.rhs = old
+            return False
+        self.falsy_tests.append(gate.pc)
+        stmt.start = init.start
+        del self.output[-2:]
+        return True
+
     def add(self, stmt: Statement) -> None:
         depth = 0
         # Wide returns and calls have many siblings but need not be deeply
@@ -1006,7 +1120,12 @@ class Folder:
             len(node.args) for e in stmt.rhs for node in e.walk() if node.kind in ("call", "method")
         )
         limit = max(100, width + len(stmt.rhs) + 1)
-        while self.output and stmt.start not in self.targets and depth < limit:
+        while self.output and depth < limit:
+            if stmt.start in self.targets:
+                if self._tested_field(stmt):
+                    depth += 1
+                    continue
+                break
             prev = self.output[-1]
             if (self.jit or self.ssa.cfg.code[prev.pc].version == "5.5") and (
                 count := self._saved_method(self.output, len(self.output), stmt)

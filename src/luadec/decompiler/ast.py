@@ -24,6 +24,9 @@ class Expr:
     reg: int = -1
     pc: int = -1
     expand: bool = False
+    # A wrapped argument can absorb a complete short-circuit diamond.
+    # Origin metadata does not affect expression equality or rendering.
+    span: tuple[int, int] | None = field(default=None, compare=False, repr=False)
 
     def walk(self) -> Iterator[Expr]:
         pending = [self]
@@ -293,11 +296,15 @@ def _field_lines(
             and len(line) + len(args[index + 1].text) < 95
         ):
             continue
-        parts = [node for arg in group for node in arg.walk() if node.pc >= 0]
-        pcs = [part.pc for part in parts]
+        parts = [node for arg in group for node in arg.walk()]
+        pcs = [part.pc for part in parts if part.pc >= 0]
+        pcs.extend(pc for part in parts if part.span for pc in part.span)
         first = min(pcs, default=owner.start)
         last_pc = max(pcs, default=first)
-        pc = next((node.pc for node in parts if node.kind in ("function", "wrapped")), first)
+        if len(group) == 1 and group[0].kind in ("call", "method") and group[0].pc >= 0:
+            pc = group[0].pc
+        else:
+            pc = next((node.pc for node in parts if node.kind in ("function", "wrapped")), first)
         yield line, Statement(role, pc, rhs=tuple(group), start=first, last=last_pc)
         group, line = [], ""
 

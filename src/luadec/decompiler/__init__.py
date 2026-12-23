@@ -203,6 +203,45 @@ def _declare_loops(
         _declare_loops(s.other, jumps, order, separate)
 
 
+def _restore_placeholders(items: list[Statement], lift: Lifter) -> None:
+    """Reuse recorded underscores only for unused results of one declaration."""
+    placeholders = lift.names.placeholders
+    if len(placeholders) < 2 or "_" not in placeholders:
+        return
+    # '_' is an ordinary variable. A read, assignment, capture or shadowed
+    # global can make a repeated name observable. Require the first '_' to
+    # be present already, and each renamed binding to occur only once.
+    counts = Counter(
+        part.text
+        for outer in items
+        for stmt in outer.walk()
+        for expr in (*stmt.lhs, *stmt.rhs)
+        for part in expr.walk()
+        if part.kind in ("reg", "capture") and part.text in placeholders
+    )
+    for stmt in items:
+        if not stmt.local or stmt.kind != "assign" or len(stmt.lhs) < 2:
+            continue
+        group = [x for x in stmt.lhs if x.kind == "reg" and x.text in placeholders]
+        if (
+            len(group) >= 2
+            and any(x.text == "_" for x in group)
+            and 0 <= stmt.pc < len(lift.code)
+            and lift.code[stmt.pc].name in ("CALL", "VARARG")
+            and all(
+                counts[x.text] == 1
+                and x.reg not in lift.captured
+                and (value := lift.ssa.writes[stmt.pc].get(x.reg)) is not None
+                and not lift.ssa.uses.get(value)
+                for x in group
+            )
+        ):
+            stmt.lhs = tuple(
+                replace(x, text="_") if x.kind == "reg" and x.text in placeholders else x
+                for x in stmt.lhs
+            )
+
+
 def _declarations(
     items: list[Statement], lift: Lifter, jumps: bool, *, fixed: int = 0
 ) -> list[str]:
@@ -286,6 +325,7 @@ def _declarations(
     )
     if top:
         prelude.extend(_local_lines(top))
+    _restore_placeholders(items, lift)
     return prelude
 
 
@@ -647,6 +687,17 @@ def _reconstruct(
         if lift.helper:
             helpers.add(path)
         wrapped.update(f"{path}.{n}" for n in lift.wrapped_children)
+        for pc in lift.folder.falsy_tests:
+            issues.append(
+                Diagnostic(
+                    "falsy-alternative",
+                    "both branches reach the same field value, so nil represents a falsy "
+                    "alternative that the compiler cannot distinguish from false",
+                    path,
+                    native(p, pc) + 1,
+                    "info",
+                )
+            )
         for risky in lift.excess_iterators:
             issues.append(
                 Diagnostic(

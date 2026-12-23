@@ -22,6 +22,8 @@ The emitter checks the packaged [compiler patterns](patterns.md) by default. `--
 
 A source map can include `compiler_profile`, `pattern_evidence` and `pattern_conflicts`. A decision records the original function and native PC range, a normalized operand signature, an action, and the identifiers of two compiler examples. A conflict records incompatible observations for the same layout. It cannot activate a rewrite. The verifier uses the matching rendering when restoring helper information from raw source text.
 
+A zero-distance jump after a register test can leave both paths evaluating the same table field. For example, the tested PUC-Lua compilers emit identical code for `{first = flag and nil or value, follow = 2}` and the form with `false` in place of `nil`. In this case LuaDec uses `nil` and reports `falsy-alternative` in the diagnostics. The test and evaluation of `value` survive recompilation. The original choice of falsy operand cannot be recovered.
+
 ## Importing symbols
 
 `--symbols PATH` accepts a matching unstripped dump, a JSON map or a directory of maps. It works with source recovery, `-d` and `--ssa-dump`. The original bytecode and its stripped status are preserved. Names may be sanitized, renamed to avoid collisions or replaced by temporaries.
@@ -68,7 +70,7 @@ The array `lines` has one entry per physical output line, including annotations,
 | `line_origin` | `input`, `symbols` or `null` |
 | `related_pcs` | Additional native locations such as a relocated LuaJIT return |
 
-Long tables and argument lists can include additional `field` or `argument` rows. Each inline closure keeps its own child map. A `guard` row represents generated control flow, so it carries no native PC. A table allocated before a short-circuit argument can be emitted later at its list fill. In that case `related_pcs` records the earlier allocation.
+Long tables and argument lists can include additional `field` or `argument` rows. When an argument spans a short-circuit expression, follow its full instruction range to see the alternatives. For a nested call, that range can include the callee lookup, individual argument loads and the call itself. A table field can start at the instruction loading its key. Each inline closure keeps its own child map. A `guard` row represents generated control flow, so it carries no native PC. A table allocated before a short-circuit argument can be emitted later at its list fill. In that case `related_pcs` records the earlier allocation.
 
 A statement can combine multiple operations. The anchor and span aid navigation. They do not assign each output token to a unique instruction. Purely generated lines have no instruction offset. LuaJIT maps refer to the native dump, including when a single native instruction expanded into several internal operations.
 
@@ -83,6 +85,12 @@ doc = json.loads(Path("recovered.map.json").read_text(encoding="utf-8"))
 assert hashlib.sha256(Path("recovered.lua").read_bytes()).hexdigest() == doc["source_sha256"]
 print(doc["lines"][4 - 1])
 ```
+
+## Interpreting recovered locals
+
+Lua treats `_` as an ordinary variable. If a debug table identifies several unused results of the same call or vararg assignment as `_`, LuaDec can preserve their spelling. When one of those values is read, written or captured, separate names protect the binding. A missing result still occupies its original position.
+
+One register can hold several locals at different times. The decompiler can give a captured value its own local if all paths preserve that binding. When a loop or a wide call reuses a closed slot, the output may use a wrapper and an indexed cell to keep a previous closure bound to its own value. Those extra functions count toward the structural comparison.
 
 ## Strict mode and errors
 
@@ -104,7 +112,7 @@ Use `--compiler PATH` for a trusted, matching `luac`, `luau-compile` or LuaJIT e
 
 The probe checks the Lua version, integer and number representation, and LuaJIT call frame. The chunk header generally identifies a minor release. If patch-level behavior matters, select the exact patch release yourself. A compact Lua 5.4 header can be checked with a stock 5.4 writer. LNUM32 and LNUM64 need their matching builds. LuaJIT needs the corresponding dump revision and FR1 or FR2 call layout. See [dialect builds](dialects.md).
 
-Each invocation uses a temporary working directory and a minimal environment. The default timeout is 10 seconds per invocation. `--verify-timeout SECONDS` accepts a positive value up to 600. On Linux with `/usr/bin/prlimit`, CPU time, address space, output file size and core dumps are also bounded. This contains ordinary compiler failures. The executable itself must be trusted.
+Each invocation uses a temporary working directory and a minimal environment. The default timeout is 10 seconds per invocation. `--verify-timeout SECONDS` accepts a positive value up to 600. On Linux with `/usr/bin/prlimit`, CPU time, address space, output file size and core dumps are also bounded. The compiler inherits any stricter soft or hard limits. If a parent process sets a tighter budget, the compiler may stop before the requested timeout or output size. The executable itself must be trusted.
 
 ## Comparison results
 

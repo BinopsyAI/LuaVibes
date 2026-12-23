@@ -12,6 +12,7 @@ FIXTURES = ROOT / "tests/fixtures/compiler-patterns.json"
 
 # These are parse-only examples. No file, including a generated chunk, is ever run.
 SNAPSHOTS = {
+    "jit-helper": ("luajit/luajit-v2.1/x86_64/strip", "return {First(), [key]=Second(), Last()}"),
     **{
         f"method-{kind}": (
             f"luajit/{kind}/x86_64/strip",

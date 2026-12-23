@@ -44,6 +44,7 @@ class Names:
         self.used = chunk.reserved | bound | RESERVED | {"global", "_ENV", "error", "select"}
         self.spill = self.allocate(f"slots_{depth}")
         self.scopes: dict[str, tuple[int, int]] = {}
+        self.placeholders: set[str] = set()
         self.starts: dict[tuple[int, int], str] = {}
         self.ssa = ssa
         # Preserve the original declaration ordering when a register gets
@@ -98,6 +99,9 @@ class Names:
                 for i in ssa.cfg.code
             )
         )
+        # A reused register can introduce several simultaneous locals once
+        # debug bindings are hoisted. Leave room for them at wide call sites.
+        self.extra_slots = 0
         spare = max(0, (196 if self.module_frame else 145) - p.stack)
         end = len(p.code)
         # Lua 5.1 often ends every local before the implicit empty return.
@@ -121,7 +125,10 @@ class Names:
                 if not spare:
                     continue
                 spare -= 1
+                self.extra_slots += 1
             name = self.allocate(original)
+            if original == "_":
+                self.placeholders.add(name)
             self.starts[var.start, reg] = name
             self.scopes[name] = var.start, var.end
             # The reaching value is usually defined *before* a variable's first

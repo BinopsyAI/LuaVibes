@@ -280,3 +280,46 @@ def test_auto_compiler_is_protected_from_report(
     src.write_bytes(execute([str(ARTIFACTS / "x86_64/5.2/luac"), "-o", "-", "-"], b"return 1")[0])
     assert main([str(src), "--verify-report", str(path)]) == 1
     assert path.read_bytes() == b"unchanged"
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux compiler limits")
+def test_compiler_obeys_inherited_process_limits(tmp_path: Path) -> None:
+    # The portable validation worker runs with a 32 MiB output limit.
+    # Exercise the real compiler invocation inside an even smaller envelope.
+    import resource
+    import subprocess
+
+    if not Path("/usr/bin/prlimit").is_file():
+        pytest.skip("optional prlimit")
+    program = tmp_path / "compile"
+    program.write_text(
+        f"#!{sys.executable}\nimport os,resource,sys\n"
+        "assert resource.getrlimit(resource.RLIMIT_FSIZE)==(8388608,8388608)\n"
+        "assert resource.getrlimit(resource.RLIMIT_CPU)==(5,5)\n"
+        "assert resource.getrlimit(resource.RLIMIT_AS)==(536870912,536870912)\n"
+        f"cc={str(ARTIFACTS / 'x86_64/5.4/luac')!r}\n"
+        "os.execv(cc,[cc,*sys.argv[1:]])\n"
+    )
+    program.chmod(0o700)
+    src = ARTIFACTS.parent / "tests/fixtures/chunks/x86_64-5.4-strip.luac"
+    before = resource.getrlimit(resource.RLIMIT_FSIZE)
+    command = [
+        "/usr/bin/prlimit",
+        "--cpu=5:6",
+        "--as=536870912:805306368",
+        "--fsize=8388608:16777216",
+        "--",
+        sys.executable,
+        "-B",
+        "-m",
+        "luadec",
+        "--compiler",
+        str(program),
+        "--verify",
+        "--json",
+        str(src),
+    ]
+    proc = subprocess.run(command, capture_output=True, check=True, timeout=15)
+    receipt = json.loads(proc.stdout)
+    assert receipt["passed"] and receipt["executed"] is False
+    assert before == resource.getrlimit(resource.RLIMIT_FSIZE)

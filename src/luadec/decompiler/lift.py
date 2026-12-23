@@ -182,18 +182,32 @@ class Lifter:
         if self.reset_slots is not None:
             for mask in self.reset_slots.values():
                 closed_mask |= mask
-        iteration_vars = (
-            bindings.iterator_captures(ssa, self.reset_slots, visible)
-            if closed_mask and self.reset_slots is not None and version >= "5.1" and not p.locals
-            else set()
+        # Expressions with many results or arguments need a contiguous
+        # temporary range at the top of the compiler's register frame.
+        width = max((i.b for i in self.code if i.name in ("CALL", "TAILCALL", "RETURN")), default=0)
+        threshold = (
+            p.stack if names.module_frame else min(155, max(0, 225 - width - names.extra_slots))
         )
-        separate = (
-            bindings.separate_captures(ssa, names, self.reset_slots, visible, capture_names)
-            if closed_mask and self.reset_slots is not None and not p.locals and not self.compact
-            else set()
-        )
-        for reg in sorted(self.captured - iteration_vars - separate):
-            explicit = all(
+        # After a spill, distinct names for a reused slot would both emit
+        # slots[reg]. Only split lifetimes when each binding gets a local.
+        separate: set[int] = set()
+        if (
+            closed_mask
+            and self.reset_slots is not None
+            and not p.locals
+            and not self.compact
+            and p.stack <= threshold
+        ):
+            separate = bindings.separate_captures(
+                ssa, names, self.reset_slots, visible, capture_names
+            )
+            if version >= "5.1":
+                separate.update(bindings.iterator_captures(ssa, self.reset_slots, visible))
+                separate.update(
+                    bindings.isolated_captures(ssa, names, self.reset_slots, visible, capture_names)
+                )
+        for reg in sorted(self.captured - separate):
+            explicit = reg < threshold and all(
                 n in names.scopes and not any(a <= names.scopes[n][0] <= b for a, b in jumps_back)
                 for n in capture_names[reg]
             )
@@ -231,10 +245,6 @@ class Lifter:
             for n in bindings
         }
         self.volatile.update(f"{c}[{self.index_text(1)}]" for c in self.cells.values())
-        # Expressions with many results or arguments need a contiguous
-        # temporary range at the top of the compiler's register frame.
-        width = max((i.b for i in self.code if i.name in ("CALL", "TAILCALL", "RETURN")), default=0)
-        threshold = p.stack if names.module_frame else min(155, max(0, 225 - width))
         self.spilled = {
             r
             for r in range(max(p.params + int(self.vararg_name), threshold), p.stack)
@@ -691,10 +701,10 @@ class Lifter:
         if n == "VARARG":
             if not self.p.flags:
                 self.fail("vararg instruction in a fixed-arity function")
-            expr = Expr("vararg", expand=count != 2)
+            expr = Expr("vararg", pc=pc, expand=count != 2)
         else:
             args = (self.reg(a), *self.values(a + 1 + self.p.call_gap, i.b - 1))
-            expr = Expr("call", args=args, expand=count != 2 or n == "TAILCALL")
+            expr = Expr("call", args=args, pc=pc, expand=count != 2 or n == "TAILCALL")
         if n == "TAILCALL":
             last = pc
             if (
@@ -847,7 +857,7 @@ class Lifter:
         if first_write != reg + count:
             return
         if varargs:
-            extras = (*self.regs(first, last), Expr("vararg", expand=True))
+            extras = (*self.regs(first, last), Expr("vararg", pc=before.pc, expand=True))
         elif pc in self.targets or before.name in ("SETTABLE", "SETLIST"):
             # Keep conditional values and table updates in their original blocks.
             extras = self.regs(first, last + 1)

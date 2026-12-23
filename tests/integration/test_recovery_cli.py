@@ -86,15 +86,19 @@ def test_partial_symbol_directory_for_batch(fixtures: Path, tmp_path: Path) -> N
 
 
 def test_strict_and_missing_compiler_preserve_source(
-    fixtures: Path, tmp_path: Path, capsys
+    pattern_bytes: dict[str, bytes], tmp_path: Path, capsys
 ) -> None:
-    path = fixtures / "dialects/luajit-v2.1-strip.luac"
+    # This computed key prevents the open constructor fold, so strict
+    # reconstruction must decline even without an installed compiler.
+    path = tmp_path / "needs-helper.luac"
+    path.write_bytes(pattern_bytes["jit-helper"])
     dest = tmp_path / "existing.lua"
     dest.write_text("preserve")
     report = tmp_path / "report.json"
     assert main([str(path), "--strict", "--verify-report", str(report), "-o", str(dest)]) == 1
     result = json.loads(report.read_text())
     assert result["status"] == "refused" and result["executed"] is False
+    assert any(d["code"] == "standard-helper" for d in result["diagnostics"])
     assert (
         main(
             [

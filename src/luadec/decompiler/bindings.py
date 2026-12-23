@@ -119,6 +119,73 @@ def iterator_captures(ssa: SSA, masks: dict[int, int], visible: list[int]) -> se
     return result
 
 
+def isolated_captures(
+    ssa: SSA, names: Names, masks: dict[int, int], visible: list[int], slots: dict[int, set[str]]
+) -> set[int]:
+    """Separate a single nonrepeating capture from other uses of a stripped slot.
+
+    A definition and its closure can lie in different arms of a conditional.
+    A private local can replace the cell if there is one reaching definition,
+    it never flows into a merge and no write can affect the open binding.
+    """
+    cfg = ssa.cfg
+    if any(dst <= block.start for block in cfg.blocks.values() for dst in block.successors):
+        return set()
+    sites: dict[int, list[int]] = {}
+    updates: dict[int, set[int]] = {}
+    for ins in cfg.code:
+        if ins.name == "CLOSURE":
+            for reg in cfg.effects[ins.pc].reads:
+                sites.setdefault(reg, []).append(ins.pc)
+        for reg in cfg.effects[ins.pc].writes:
+            if visible[ins.pc] & (1 << reg):
+                updates.setdefault(reg, set()).add(ins.pc)
+    merged = {
+        v for group in ssa.phis.values() for phi in group.values() for v in phi.incoming.values()
+    }
+    result = set()
+    for reg, captures in sites.items():
+        if len(captures) != 1 or len(names.scopes) + len(names.regs) > 145:
+            continue
+        pc = captures[0]
+        ends = [at for at, mask in masks.items() if mask & (1 << reg)]
+        if len(ends) != 1 or ends[0] <= pc or close_level(cfg.code[ends[0]]) < 0:
+            continue
+        # Self-recursion binds the destination, not the value it replaced.
+        recursive = cfg.code[pc].a == reg
+        if updates.get(reg, set()) != ({pc} if recursive else set()):
+            continue
+        value = (ssa.writes if recursive else ssa.reads)[pc].get(reg)
+        if value is None or value in merged or not value[1]:
+            continue
+        start = ssa.lifetimes[value][0]
+        if (
+            ssa.writes[start] != {reg: value}
+            or start > pc
+            or (
+                not recursive
+                and cfg.code[start].name
+                not in (
+                    "GETTABLE",
+                    "GETTABUP",
+                    "GETFIELD",
+                    "GETUPVAL",
+                    "GETGLOBAL",
+                    "MOVE",
+                    "LOADK",
+                )
+            )
+            or not all(start <= use < ends[0] for use in ssa.uses.get(value, ()))
+        ):
+            continue
+        name = names.allocate(f"captured_{reg}")
+        names.values[value] = name
+        names.scopes[name] = start + 1, ends[0]
+        slots[reg] = {name}
+        result.add(reg)
+    return result
+
+
 def separate_captures(
     ssa: SSA, names: Names, masks: dict[int, int], visible: list[int], slots: dict[int, set[str]]
 ) -> set[int]:

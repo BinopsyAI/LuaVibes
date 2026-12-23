@@ -269,7 +269,12 @@ def test_string_verification_recognizes_generated_helpers(
     exe = OUT / kind / "luajit" if kind.startswith("lua") else ARTIFACTS / "x86_64" / kind / "luac"
     if not exe.is_file():
         pytest.skip("optional compiler")
-    s = b'local f;do local x=3; f=function()return x end end;local y=require("example");print(f(),y,y)'
+    # The write after capture forces a shared cell even if one static
+    # definition could otherwise be emitted as a private local.
+    s = (
+        b"local f;do local x=3; f=function()return x end x=x+1 end;"
+        b'local y=require("example");print(f(),y,y)'
+    )
     c = load(execute(compiler(exe, True), s)[0])
     r = reconstruct(c, annotate=annotated, infer_names=hints)
     assert r.generated_functions > 0
@@ -289,7 +294,7 @@ def test_text_verification_tracks_capture_helpers_and_comparison(kind: str, enab
     if not exe.is_file():
         pytest.skip("optional compiler")
     src = b"""local action
-do local term=Value action=function() return term end end
+do local term=Value action=function() return term end term=Replacement end
 local u=Modifier
 return action, u, First() > Second()"""
     c = load(execute(compiler(exe, True), src)[0])

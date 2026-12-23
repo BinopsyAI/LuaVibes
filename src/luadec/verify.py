@@ -202,11 +202,19 @@ def _compile(
             cmd = [str(program), "--binary", f"-O{optimization}", "-g" + debug, "-"]
     limited = sys.platform.startswith("linux") and os.path.isfile("/usr/bin/prlimit")
     if limited:
+        import resource
+
+        def ceiling(kind: int, requested: int) -> int:
+            # Never try to raise inherited limits. A surrounding job can
+            # have a smaller soft or hard limit than the compiler default.
+            soft, hard = resource.getrlimit(kind)
+            return min(x for x in (requested, soft, hard) if x != resource.RLIM_INFINITY)
+
         cmd = [
             "/usr/bin/prlimit",
-            f"--cpu={max(1, math.ceil(timeout))}",
-            "--as=1073741824",
-            f"--fsize={_LIMIT}",
+            f"--cpu={ceiling(resource.RLIMIT_CPU, max(1, math.ceil(timeout)))}",
+            f"--as={ceiling(resource.RLIMIT_AS, 1024**3)}",
+            f"--fsize={ceiling(resource.RLIMIT_FSIZE, _LIMIT)}",
             "--core=0",
             "--",
             *cmd,
