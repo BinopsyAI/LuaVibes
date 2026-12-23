@@ -280,3 +280,20 @@ def test_class_can_retry_exact_when_normalization_is_unavailable(settings) -> No
     assert not verify(
         c, text.replace("value=7", "value=8"), compiler=TEST_VM.parent / tag / "compile"
     ).passed
+
+
+@pytest.mark.parametrize("version", [7, 14])
+@pytest.mark.parametrize("optimization", [1, 2])
+@pytest.mark.parametrize("guard", ["A and false", "A or true", "A and nil", "A or 17"])
+def test_boolean_materialization_before_guard(version: int, optimization: int, guard: str) -> None:
+    from luadec import compare_chunks
+
+    if not matches(PROFILES[version][0]):
+        pytest.skip("optional Luau compiler")
+    src = f"local z = {guard}\nif z then return 1 end"
+    settings = (optimization, 0, 0)
+    c = load_luau(compile_program(version, src.encode(), settings)[0])
+    r = reconstruct(c)
+    b = load_luau(compile_program(version, r.source.encode(), settings)[0])
+    check = compare_chunks(c, b)
+    assert check.passed, (r.source, check)

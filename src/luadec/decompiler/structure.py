@@ -281,6 +281,16 @@ class Structurer:
         ):
             if all(self.flat[j].pc in self.unreachable for j in range(first, guard)):
                 dead = self._body(first, guard, {guard}, guard)
+                # No execution enters this region. A syntactic transfer
+                # from it must not guard a later live return or exit.
+                for item in dead:
+                    for s in item.walk():
+                        if s.kind == "goto" and s.dest is not None and s.dest >= guard:
+                            s.kind = "raw"
+                            s.rhs = (
+                                Expr("raw", f"-- Unreachable transfer at instruction {s.pc + 1}"),
+                            )
+                            s.dest = None
                 return Statement(
                     "while",
                     self.flat[entry].pc,

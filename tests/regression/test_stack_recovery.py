@@ -195,3 +195,8 @@ while (n or 0)<4 do
 end
 print(n)""",
     )
+
+
+@pytest.mark.parametrize("version", ["5.0", "5.0.1", "5.0.2", "5.0.3"])
+def test_dead_transfer_does_not_wrap_live_return(version: str) -> None:
+    check(version, "if false then if false then return 3 end else return end return 5")

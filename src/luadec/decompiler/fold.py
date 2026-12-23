@@ -157,6 +157,16 @@ class Folder:
                 for node in expr.walk()
             ):
                 return False
+        if (
+            s.kind == "branch"
+            and self.ssa.cfg.code[prev.pc].name in ("AND", "OR")
+            and value.kind == "bin"
+            and value.args[1].kind == "literal"
+        ):
+            # Luau may eliminate an entire constant-valued condition,
+            # including the observable lookup on its left. Preserve the
+            # materialization performed by ANDK or ORK before the test.
+            return False
         if value.kind not in ("reg", "literal") and any(
             part.kind == "bin"
             and part.text in ("and", "or")
