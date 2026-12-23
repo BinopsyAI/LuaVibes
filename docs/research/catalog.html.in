@@ -1,0 +1,340 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-@@HASH@@'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>Lua bytecode projects · LuaDec</title>
+<style>
+:root{--ink:#152f38;--teal:#106355;--muted:#5d6e72;--rule:#d9e1df;--paper:#f5f7f5;--tint:#def3eb;--gold:#9d4b1b;--mono:ui-monospace,"SFMono-Regular",Consolas,"Liberation Mono",monospace}
+*{box-sizing:border-box}body{margin:0;color:var(--ink);background:var(--paper);font:15px/1.45 system-ui,sans-serif}
+button,select,input{font:inherit;color:inherit}a,button{cursor:pointer}button,select,.action{border:1px solid #cdd8d5;background:white;border-radius:8px;padding:9px 13px;font-size:13px;font-weight:600}
+button:hover:not(:disabled),select:hover,.action:hover{background:#ecf6f1;border-color:#80b6a9}
+button:disabled{opacity:.42;cursor:default}button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid #df863c;outline-offset:2px}
+a{color:var(--teal);text-underline-offset:3px}.action{text-decoration:none}.primary{background:var(--teal);color:white;border-color:var(--teal)}.primary:hover{background:#11483d}
+h1,h2,h3,p{margin:0}h1{font-size:clamp(30px,3.35vw,48px);font-weight:630;line-height:1.1;letter-spacing:-.048em}
+h2{font-size:21px;letter-spacing:-.6px;line-height:1.26;overflow-wrap:anywhere}
+h3,.eyebrow{font:600 11px/1.4 var(--mono);text-transform:uppercase;letter-spacing:1.28px;color:var(--muted)}
+header{color:#f8faf9;background:#15343d;border-bottom:4px solid #8bddbc}
+.wrap{width:min(1400px,92%);margin:auto}
+nav,.row,.between,.filters,.tags{display:flex;align-items:center;gap:10px}.between,nav{justify-content:space-between}
+nav{padding:20px 0 12px}.brand{font-weight:700;letter-spacing:-.4px;font-size:21px;gap:9px}
+.brand small{font-weight:450;letter-spacing:0;font-size:13px;padding-left:15px;margin-left:6px;border-left:1px solid #6f9093;color:#c1d9d7}
+nav button{background:transparent;border-color:#507078;color:white}nav button:hover:not(:disabled){background:#214650;color:white}
+.hero{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:24px;align-items:end;padding:20px 0 33px}
+.hero p{color:#c3d9d9;max-width:680px;margin-top:10px;font-size:15px}
+.metrics{display:flex;gap:26px;padding:0 0 3px}
+.metrics div{border-left:1px solid #41636b;padding-left:18px}
+.metrics span{display:block;color:#bfd9d9;font-size:12px;white-space:nowrap}
+.metrics b{display:block;color:#a3ebcd;font-size:30px;font-weight:620;letter-spacing:-.9px;line-height:1.3;font-variant-numeric:tabular-nums}
+main{padding:23px 0 36px}
+.filters{display:grid;grid-template-columns:minmax(220px,1.7fr) minmax(120px,.65fr) minmax(135px,.8fr) minmax(135px,.65fr) auto;gap:10px}
+.search{display:flex;align-items:center;gap:10px;padding:0 13px;border:1px solid #bbc9c6;background:white;border-radius:8px}
+.search:focus-within{outline:2px solid var(--teal)}.search input{height:43px;min-width:0;border:0;outline:0;width:100%;background:transparent;font-size:14px}
+kbd{font:13px var(--mono);background:#f4f6f5;border:1px solid var(--rule);border-radius:4px;color:var(--muted);padding:3px 7px}
+select{min-width:0;width:100%;height:45px}.filters button{height:45px}
+.options{flex-wrap:wrap;gap:7px;padding:13px 0 20px}
+.options button{padding:6px 12px;color:#475f63;font-weight:540;border-radius:18px}
+.options button[aria-pressed=true]{color:var(--teal);background:var(--tint);border-color:#97c5b6}
+#summary{margin-left:auto;font-size:13px;color:var(--muted)}
+.workspace{display:grid;grid-template-columns:minmax(0,1fr) minmax(310px,32%);align-items:start;gap:18px}
+.box{border:1px solid var(--rule);border-radius:13px;background:#fff;overflow:hidden;box-shadow:0 3px 6px #193e3504}
+.head{border-bottom:1px solid var(--rule);padding:13px 17px}.head strong{font-size:14px}.head select{height:32px;width:auto;padding:4px 10px;font-size:12px}
+.entry,.titles{display:grid;grid-template-columns:minmax(0,1.65fr) minmax(0,1.18fr) minmax(86px,.65fr) 60px;align-items:center;gap:12px;text-align:left;width:100%}
+.titles{padding:12px 19px;background:#f5f7f6;border-bottom:1px solid var(--rule);font:600 11px var(--mono);color:#556b70;text-transform:uppercase;letter-spacing:.7px}.titles span:last-child{text-align:right}
+.entry{padding:13px 18px 13px 15px;background:white;border:none;border-bottom:1px solid #e7eceb;border-left:4px solid transparent;border-radius:0;font-size:13px;font-weight:400}
+.entry[aria-pressed=true]{background:#e9f7f1;border-left-color:var(--teal)}
+.entry:hover:not(:disabled){border-bottom-color:var(--rule);border-left-color:#7cb5a5}
+.entry:focus-visible{outline-offset:-4px}
+.entry strong{display:block;font-size:14px;font-weight:650;overflow-wrap:anywhere;line-height:1.35}
+.entry small,.muted,.hint,footer{color:var(--muted);font-size:12px}
+.entry small{display:block;margin-top:4px}.entry em{color:var(--teal);font-weight:650;font-style:normal;margin-left:7px}
+.tag{font-size:11.5px;line-height:1.3;background:#edf1f3;color:#405d66;border-radius:5px;padding:4px 7px;font-weight:540}
+.tag[data-k=decompilation],.tag[data-k=disassembly],.tag[data-k=ssa]{background:#e0f2eb;color:#215d51}
+.tag[data-k=luau],.tag[data-k=jit]{background:#f9ede0;color:#8b491c}
+.tags{flex-wrap:wrap;gap:5px}.lic{overflow-wrap:anywhere;font-size:12.5px}
+.files{text-align:right;font:13px var(--mono)}.paging{padding:14px 17px;flex-wrap:wrap;font-size:13px}
+.paging button{padding:6px 12px}.paging span{color:var(--muted)}
+aside{position:sticky;top:14px;max-height:calc(100vh - 28px);overflow:auto!important}.detail{padding:21px;overflow-wrap:anywhere}
+.detail .eyebrow{margin-bottom:9px}.detail h2{margin-bottom:9px}.detail h3{margin-bottom:8px}
+.detail section{border-top:1px solid var(--rule);padding-top:16px;margin-top:16px}
+.detail .tags{margin:12px 0 4px}
+.note{background:#ebf7f2;margin-top:16px;padding:14px;border-radius:8px;font-size:13.5px;line-height:1.55;color:#1b443d}
+.note h3{color:var(--teal);margin-bottom:5px}
+.detail .links{margin-top:15px;flex-wrap:wrap}
+dl{display:grid;grid-template-columns:auto 1fr;gap:7px 15px;font-size:13px;margin:0}
+dt{color:var(--muted)}dd{margin:0;text-align:right;font-weight:550}
+.hint{margin-top:8px}code{font:12px/1.6 var(--mono);overflow-wrap:anywhere}
+.detail code{display:block;background:#f3f6f5;padding:9px 11px;border-radius:6px;user-select:all}
+.tiny{padding:0;color:var(--teal);font-size:12px;border:0;background:transparent;text-decoration:underline;text-underline-offset:3px}
+.empty{padding:52px 20px;text-align:center;color:var(--muted)}
+[hidden]{display:none!important}
+dialog{width:min(630px,95%);max-height:88vh;padding:0;background:white;color:var(--ink);border:1px solid #dbe4e2;border-radius:13px;box-shadow:0 24px 120px #102d4340}
+dialog::backdrop{background:#10293188}
+dialog .head{position:sticky;top:0;background:#fff;z-index:2}
+.article{padding:22px;font-size:14px;line-height:1.65}.article p{margin-bottom:14px}
+.article summary{cursor:pointer;font-weight:650}.article ol{columns:2;column-gap:35px;padding-left:20px;font-family:var(--mono);font-size:12px;overflow-wrap:anywhere}
+footer{padding-top:20px}.compact{display:none}
+@media(max-width:1100px){.hero{grid-template-columns:1fr;gap:22px}.metrics div:first-child{border:none;padding:0}.metrics b{font-size:24px}.titles,.entry{grid-template-columns:minmax(0,1.6fr) minmax(0,1.1fr) 85px}.files,.titles span:last-child{display:none}.detail{padding:16px}}
+@media(max-width:850px){.wrap{width:94%}.workspace{grid-template-columns:100%}aside{display:none}.compact{display:block}.filters{grid-template-columns:repeat(3,minmax(0,1fr)) auto}.search{grid-column:1/-1}.entry,.titles{grid-template-columns:minmax(0,1.6fr) minmax(0,1.2fr) minmax(85px,.7fr) 58px}.files,.titles span:last-child{display:block}#summary{margin-left:0}}
+@media(max-width:560px){.wrap{width:92%}.hero{padding:10px 0 20px}.brand small{display:none}.metrics{gap:14px}.metrics div{padding-left:12px;flex:1}.metrics span{font-size:11px;white-space:normal}.metrics b{font-size:22px}.hero p{font-size:13px}.filters{grid-template-columns:1fr 1fr}.filters select,.filters button{font-size:12px;height:39px;padding:6px}#summary{width:100%;padding-top:4px}.options button{font-size:12px;padding:6px 9px}.titles{display:none}.entry{grid-template-columns:minmax(0,1fr) 68px;gap:7px}.entry .tags{grid-column:1/-1;grid-row:2}.entry .lic{text-align:right;color:var(--muted)}.files{display:none}.head{padding:11px}.head select{max-width:150px}.article ol{columns:1}.paging{gap:10px}.detail{padding:16px}.detail h2{font-size:20px}}
+</style>
+</head>
+<body>
+<header>
+<div class="wrap">
+  <nav>
+    <div class="brand row"><svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true"><circle cx="14" cy="18" r="12" fill="#8addbd"/><circle cx="20" cy="11" r="9" fill="#15343d"/><circle cx="24" cy="6" r="4" fill="#ffbf85"/><path d="M15 2Q3 3 1 15M30 15Q31 26 21 30" fill="none" stroke="#cde7de" stroke-linecap="round"/></svg>LuaDec<small>Research library</small></div>
+    <button id="about">Search methods</button>
+  </nav>
+  <div class="hero">
+    <div><h1>Lua bytecode projects</h1><p>Explore the tools, source archives and compiler references behind LuaDec. Select a snapshot for its archive record. Review notes explain how selected projects informed the implementation.</p></div>
+    <div class="metrics">
+      <div><b id="total"></b><span>Snapshots</span></div>
+      <div><b id="unique"></b><span>Source groups</span></div>
+      <div><b id="files"></b><span>Source files</span></div>
+    </div>
+  </div>
+</div>
+</header>
+<main class="wrap">
+<div class="filters">
+  <label class="search">
+    <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="m13 13 5 5"/></svg>
+    <input id="query" type="search" placeholder="Find a project, revision or file extension" aria-label="Search snapshots"><kbd>/</kbd>
+  </label>
+  <select id="host" aria-label="Source host"><option value="">All hosts</option></select>
+  <select id="signal" aria-label="Topic"><option value="">All topics</option></select>
+  <select id="license" aria-label="License hint"><option value="">All licenses</option></select>
+  <button id="clear">Reset</button>
+</div>
+<div class="row options">
+  <button id="notes" aria-pressed="false">With review notes</button>
+  <button id="source" aria-pressed="false">Source found</button>
+  <button id="groups" aria-pressed="false">One per source group</button>
+  <button id="related" hidden></button>
+  <span id="summary" aria-live="polite"></span>
+</div>
+<div class="workspace">
+  <div class="box">
+    <div class="head between"><strong>Project index</strong><select id="sort" aria-label="Sort projects"><option value="featured">Review notes first</option><option value="name">Name A–Z</option><option value="size">Largest archives</option><option value="files">Most source files</option></select></div>
+    <div class="titles"><span>Snapshot</span><span>Topics</span><span>License hint</span><span>Files</span></div>
+    <div id="entries"></div>
+    <div class="between paging"><span id="position"></span><div class="row"><button id="prev">Previous</button><button id="next">Next</button></div></div>
+  </div>
+  <aside id="side" class="box"><div id="detail" class="detail"></div></aside>
+</div>
+<footer id="footer"></footer>
+</main>
+<dialog id="method">
+  <div class="head between"><h2>How the survey worked</h2><button id="closeMethod">Close</button></div>
+  <div class="article">
+    <p id="scope"></p>
+    <p>Each archive was inventoried without running its software. Source groups match the paths and hashes of the inspected files. A mirror can have different documentation or other files. Grouping hides entries without recognized source.</p>
+    <p>Topics are keyword and path matches. They can come from a comment, dependency or test. Review notes describe selected implementations that received closer reading. License hints come from the host and need confirmation against the project notices.</p>
+    <p>The search covers publicly discoverable work. Private, removed, restricted and unindexed projects can be missing. The full research report with sources is in <code>docs/research.md</code>.</p>
+    <details><summary id="queriesTitle"></summary><ol id="queries"></ol></details>
+    <details><summary id="unavailableTitle"></summary><ul id="unavailable"></ul></details>
+  </div>
+</dialog>
+<dialog id="mobile"><div class="head between"><strong>Snapshot details</strong><button id="closeDetail">Close</button></div></dialog>
+<noscript>Enable JavaScript to filter the offline index or open docs/research/catalog.json directly.</noscript>
+<script id="data" type="application/json">@@DATA@@</script>
+<script>
+"use strict";
+(() => {
+  const get = id => document.getElementById(id);
+  const doc = JSON.parse(get("data").textContent);
+  const rows = doc.archives, summary = doc.summary, notes = Object.keys(doc.notes);
+  const fmt = n => n.toLocaleString("en-US");
+  const size = n => n>=1048576?(n/1048576).toFixed(1)+" MiB":n>=1024?(n/1024).toFixed(1)+" KiB":n+" bytes";
+  const license = r => r.license_hint==="NOASSERTION"?"Unresolved":r.license_hint||"Unknown";
+  const topics = {jit:"LuaJIT",luau:"Luau",flow:"Control flow",lifetimes:"Lifetimes",ssa:"SSA",graph:"Graphs",debug:"Debug data"};
+  const title = k => topics[k] || k[0].toUpperCase()+k.slice(1);
+  const rank = r => doc.notes[r.name]?notes.indexOf(r.name):notes.length;
+  const mobile = matchMedia("(max-width:850px)");
+  const groups=new Map(), search=new Map();
+  const controls=["host","signal","license","query"];
+  const toggles=["notes","source","groups"];
+  const active = k => get(k).getAttribute("aria-pressed")==="true";
+  const create = (tag,parent,txt,cls)=>{
+    const item = document.createElement(tag);
+    if(txt!==undefined)item.textContent=txt;
+    if(cls)item.className=cls;
+    parent.append(item);
+    return item;
+  };
+  const options=(k,values)=>{
+    for(const [key,label] of values)create("option",get(k),label).value=key;
+  };
+  for(const row of rows){
+    if(row.tree!==null){
+      if(!groups.has(row.tree))groups.set(row.tree,[]);
+      groups.get(row.tree).push(row);
+    }
+    search.set(row,[row.name,row.host,row.file,row.sha256,row.revision,license(row),...row.extensions,
+      ...row.signals.map(title),...row.signals,...row.license_files,doc.notes[row.name]||""].join(" ").toLowerCase());
+  }
+  options("host",Object.entries(summary.providers).map(([k,n])=>[k,k+" ("+n+")"]));
+  options("signal",Object.entries(summary.signals).map(([k,n])=>[k,title(k)+" ("+n+")"]).sort((a,b)=>a[1].localeCompare(b[1])));
+  options("license",[...new Set(rows.map(license))].sort().map(k=>[k,k]));
+  get("total").textContent=fmt(rows.length);
+  get("unique").textContent=fmt(groups.size);
+  get("files").textContent=fmt(summary.source_files);
+  get("footer").textContent="Snapshot date "+doc.date_utc+" UTC  ·  "+size(summary.bytes)+" archived  ·  Project and archive links open external sites.";
+  get("scope").textContent="The survey combined web search, project and package indexes and references in source repositories. The "+summary.queries+" GitHub queries returned "+summary.github_candidates+" unique candidates before screening. The download set spans "+Object.keys(summary.providers).length+" hosts. The inventory found recognized source in "+summary.with_source+" snapshots.";
+  get("queriesTitle").textContent=doc.github_queries.length+" GitHub queries";
+  get("unavailableTitle").textContent=doc.unavailable_github.length+" unavailable GitHub downloads";
+  for(const q of doc.github_queries)create("li",get("queries"),q);
+  for(const q of doc.unavailable_github)create("li",get("unavailable"),q);
+  get("about").onclick=()=>get("method").showModal();
+  get("closeMethod").onclick=()=>get("method").close();
+  get("closeDetail").onclick=()=>get("mobile").close();
+  const detail=get("detail");
+  function relocate(){
+    if(!mobile.matches)get("mobile").close();
+    get(mobile.matches?"mobile":"side").append(detail);
+  }
+  mobile.addEventListener("change",relocate);
+  relocate();
+  const pageSize=20;
+  let shown=[],page=0,selected=null,group=null;
+  function tags(parent,row,limit=99){
+    const wrap=create("span",parent,undefined,"tags");
+    const keys=[...row.signals].sort((a,b)=>{
+      const order=["decompilation","disassembly","luau","jit","ssa","assembly","flow","comparison","captures","lifetimes","constants","graph","debug"];
+      if(a===get("signal").value)return -1;
+      if(b===get("signal").value)return 1;
+      return order.indexOf(a)-order.indexOf(b);
+    });
+    for(const key of keys.slice(0,limit))create("span",wrap,title(key),"tag").dataset.k=key;
+    if(keys.length>limit)create("span",wrap,"+"+(keys.length-limit),"muted");
+    if(!keys.length)create("span",wrap,"No matched terms","muted");
+  }
+  function show(row){
+    selected=row;
+    detail.replaceChildren();
+    for(const item of get("entries").querySelectorAll(".entry"))
+      item.setAttribute("aria-pressed",String(row?.file===item.dataset.file));
+    if(!row){
+      create("p",detail,"Try another filter to find a project.","muted");
+      return;
+    }
+    const others=groups.get(row.tree)||[];
+    create("div",detail,row.host+"  /  "+size(row.bytes),"eyebrow");
+    create("h2",detail,row.name);
+    const links=create("div",detail,undefined,"row links");
+    for(const [label,k,cls] of [["Project ↗","project","action primary"],["Archive ↗","download","action"]]){
+      const a=create("a",links,label,cls);
+      a.href=row[k];a.target="_blank";a.rel="noopener noreferrer";
+    }
+    if(doc.notes[row.name]){
+      const note=create("div",detail,undefined,"note");
+      create("h3",note,"Review note");
+      create("p",note,doc.notes[row.name]);
+    }
+    const info=create("section",detail);
+    const list=create("dl",info);
+    for(const [k,v]of [["Inspected files",fmt(row.source_files)],["Source group",row.tree===null?"Unassigned":"#"+row.tree],
+        ["Extensions",row.extensions.join("  ")||"None found"],["License hint",license(row)]]){
+      create("dt",list,k);create("dd",list,v);
+    }
+    if(others.length>1){
+      const b=create("button",info,"Show "+others.length+" snapshots with matching source","tiny");
+      b.id="sameGroup";
+      b.onclick=()=>{
+        group=row.tree;
+        reset(false);
+        if(mobile.matches)get("mobile").close();
+      };
+    }
+    create("p",info,row.license_files.length?"Check "+row.license_files.join(", ")+" for terms.":"Confirm licensing with the project author.","hint");
+    const signals=create("section",detail);
+    create("h3",signals,"Matched topics");tags(signals,row);
+    create("p",signals,"Matches can include comments, tests and dependencies.","hint");
+    const records=create("section",detail);
+    for(const [label,value] of [["Archive filename",row.file],["Revision",row.revision],["SHA-256",row.sha256]]){
+      if(!value)continue;
+      create("h3",records,label).style.marginTop="12px";
+      create("code",records,value);
+    }
+    get("mobile").scrollTop=0;get("side").scrollTop=0;
+  }
+  function draw(){
+    const dest=get("entries");
+    dest.replaceChildren();
+    const start=page*pageSize;
+    const items=shown.slice(start,start+pageSize);
+    for(const row of items){
+      const b=create("button",dest,undefined,"entry");
+      b.dataset.file=row.file;
+      const ident=create("span",b);
+      create("strong",ident,row.name);
+      const sub=create("small",ident,row.host+" · "+size(row.bytes));
+      if(doc.notes[row.name])create("em",sub,"Review");
+      tags(b,row,2);
+      create("span",b,license(row),"lic");
+      create("span",b,fmt(row.source_files),"files");
+      b.onclick=()=>{
+        show(row);
+        if(mobile.matches)get("mobile").showModal();
+      };
+    }
+    if(!shown.length)create("div",dest,"No matching snapshots. Try resetting the filters.","empty");
+    get("related").hidden=group===null;
+    get("related").textContent="Group #"+group+"  ×";
+    get("summary").textContent=fmt(shown.length)+(active("groups")?" source groups":" of "+fmt(rows.length)+" snapshots");
+    get("prev").disabled=page===0;
+    get("next").disabled=start+pageSize>=shown.length;
+    get("position").textContent=(items.length?start+1:0)+"–"+(start+items.length)+" of "+fmt(shown.length);
+    show(items.includes(selected)?selected:items[0]);
+  }
+  function filter(){
+    const terms=get("query").value.toLowerCase().trim().split(/\s+/).filter(Boolean);
+    const among=new Set();
+    const host=get("host").value,tag=get("signal").value,hint=get("license").value,sort=get("sort").value;
+    shown=rows.filter(r=>
+      (!host||host===r.host)&&(!tag||r.signals.includes(tag))&&(!hint||hint===license(r))&&
+      (!active("notes")||doc.notes[r.name])&&(!active("source")||r.source_files>0)&&
+      (group===null||group===r.tree)&&terms.every(t=>search.get(r).includes(t)));
+    shown.sort((a,b)=>{
+      const n=sort==="size"?b.bytes-a.bytes:sort==="files"?b.source_files-a.source_files:
+              sort==="featured"?rank(a)-rank(b):0;
+      return n||a.name.localeCompare(b.name,"en");
+    });
+    if(active("groups"))shown=shown.filter(r=>{
+      if(r.tree===null||among.has(r.tree))return false;
+      among.add(r.tree);return true;
+    });
+    page=0;
+    draw();
+  }
+  function reset(clearGroup=true){
+    if(clearGroup){group=null;selected=null}
+    for(const k of controls)get(k).value="";
+    for(const k of toggles)get(k).setAttribute("aria-pressed","false");
+    get("sort").value="featured";
+    filter();
+  }
+  for(const k of controls)get(k).addEventListener(k==="query"?"input":"change",filter);
+  get("sort").onchange=filter;
+  for(const k of toggles)get(k).onclick=()=>{get(k).setAttribute("aria-pressed",String(!active(k)));filter()};
+  get("clear").onclick=()=>reset();
+  get("related").onclick=()=>{group=null;filter()};
+  function turn(by){
+    page+=by;draw();
+    document.querySelector("main").scrollIntoView({block:"start"});
+    get("entries").firstElementChild?.focus({preventScroll:true});
+  }
+  get("next").onclick=()=>turn(1);
+  get("prev").onclick=()=>turn(-1);
+  document.addEventListener("keydown",e=>{
+    if(e.key==="/" && e.target.tagName!=="INPUT" && !document.querySelector("dialog[open]")){
+      e.preventDefault();get("query").focus();
+    }
+  });
+  filter();
+})();
+</script>
+</body>
+</html>

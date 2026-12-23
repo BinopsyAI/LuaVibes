@@ -52,7 +52,7 @@ Use `--function main.0` on its own to recover a child. A function with captures 
 luadec --assembly "$sample" | luadec --assemble - -o - | cmp "$sample" -
 ```
 
-The [research report](docs/research.md) and [catalog](docs/research/catalog.json) record the surveyed implementations, format references and integration decisions for 0.4.0.
+The [research report](docs/research.md) and [catalog](docs/research/catalog.json) record the surveyed implementations, format references and integration decisions for 0.4.0. Run `python tools/research_catalog.py --html research.html` to browse the catalog offline.
 
 ## Recovery checks
 

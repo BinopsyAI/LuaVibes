@@ -221,6 +221,8 @@ def source_hashes() -> dict[str, str]:
     files.extend(
         ROOT / name
         for name in (
+            "docs/research/catalog.json",
+            "docs/research/catalog.html.in",
             "src/luadec/py.typed",
             "src/luadec/inspection/explorer.html",
             "src/luadec/inspection/explorer.css",

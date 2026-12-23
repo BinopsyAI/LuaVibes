@@ -12,6 +12,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from zipfile import ZipFile, ZipInfo
 
+from research_catalog import inventory, render
 from targets import ARTIFACTS, RELEASES, ROOT, TARGETS, digest
 from validate import check_installation, runtime_digest, runtime_files, source_hashes, trusted
 
@@ -105,7 +106,9 @@ source distribution. Run the example disassembly from that directory.
 Open example.html in a browser for the offline explorer. See docs/inspection.md
 for graphs, references, symbol export and function selection, docs/assembly.md
 for byte-preserving listings and docs/versions.md for historical and Luau formats.
-The reference archives and private inputs are excluded from this distribution.
+Open {PREFIX}-research.html to search the project survey offline. Its external
+links lead to source hosts when selected. The reference archives and private
+inputs are excluded from this distribution.
 
 The optional Linux bundles add 35 builds of Lua and seven Python test
 environments. Extract them from inside the source directory.
@@ -206,7 +209,9 @@ def main() -> None:
     if not wheel.is_file() or not sdist.is_file():
         sys.exit("run python -m build first")
     check_packages(wheel, sdist, revision)
-    products = [wheel, sdist, pack("lua", False), pack("python", True)]
+    library = DIST / f"{PREFIX}-research.html"
+    library.write_text(render(inventory()), encoding="utf-8")
+    products = [wheel, sdist, pack("lua", False), pack("python", True), library]
     samples = DIST / f"{PREFIX}-edge-cases.zip"
     if samples.exists():
         if samples.with_suffix(".zip.sha256").read_text().split()[0] != digest(samples):

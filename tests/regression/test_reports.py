@@ -17,6 +17,9 @@ def test_validation_report_pins_executable_inputs() -> None:
         "src/luadec/inspection/explorer.js",
         "src/luadec/inspection/explorer.html",
         "src/luadec/inspection/explorer.css",
+        "docs/research/catalog.json",
+        "docs/research/catalog.html.in",
+        "tools/research_catalog.py",
         "tools/validate.py",
         "tools/validation_worker.py",
         "tools/stress.py",
@@ -35,7 +38,13 @@ def test_validation_report_pins_executable_inputs() -> None:
         assert path in names
     assert all(
         name.startswith(("src/luadec/", "tests/", "tools/", "toolchains/"))
-        or name in {"pyproject.toml", "MANIFEST.in"}
+        or name
+        in {
+            "pyproject.toml",
+            "MANIFEST.in",
+            "docs/research/catalog.json",
+            "docs/research/catalog.html.in",
+        }
         for name in names
     )
 
@@ -190,3 +199,29 @@ def test_cached_toolchain_repair_and_rollback(
     with pytest.raises(OSError, match="installation failure"):
         target.install(True)
     assert compiler.read_bytes() == payload and stamp.read_text() == "different"
+
+
+def test_research_catalog_and_offline_script(tmp_path: Path) -> None:
+    from base64 import b64encode
+    from hashlib import sha256
+
+    from research_catalog import NOTES, inventory, render
+
+    doc = inventory()
+    assert set(NOTES) <= {r["name"] for r in doc["archives"]}
+    assert doc["summary"]["archives"] == 445 and doc["summary"]["source_trees"] == 372
+    html = render(doc)
+    assert "<script src=" not in html and "connect-src 'none'" in html
+    embedded = json.loads(
+        html.split('<script id="data" type="application/json">')[1].split("</script>")[0]
+    )
+    assert embedded.pop("notes") == NOTES and embedded == doc
+    js = html.split("<script>")[1].split("</script>")[0]
+    assert "sha256-" + b64encode(sha256(js.encode()).digest()).decode() in html
+    with pytest.raises(ValueError, match="missing or changed"):
+        inventory(archives=tmp_path)
+    doc["archives"].pop()
+    stale = tmp_path / "catalog.json"
+    stale.write_text(json.dumps(doc))
+    with pytest.raises(ValueError, match="summary"):
+        inventory(stale)

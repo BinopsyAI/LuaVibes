@@ -2,6 +2,17 @@
 
 The [snapshot catalog](research/catalog.json) records 445 public downloads from 6 archives and source hosts. 419 contained recognized source files. Their 77,339 files yielded 372 distinct sets of inspected source paths and bytes. These are counts of snapshots and content sets. A mirror can have additional documentation, and a port can contain an independent implementation of the same algorithm.
 
+## Search the local catalog
+
+Open `luadec-0.4.0-research.html` from the release bundle or build it from the source tree.
+
+```sh
+python tools/research_catalog.py --html research.html
+python tools/research_catalog.py --verify .cache/research4/archives
+```
+
+The first command reads the versioned manifest and needs no downloads. Search for a project name, revision, file extension, digest or topic. Select **With review notes** to see examples that influenced the implementation. Select **One per source group** to collapse mirrors in the current results. The second command checks the size and digest of every file if the original research cache is available. It does not open or run any of the projects.
+
 ## How the search worked
 
 The search covered the web, the GitHub and GitLab public project indexes, SourceForge, Internet Archive, Gitea, Google Code Archive, Gitee, LuaRocks, crates.io and npm. Follow-up searches covered Go, Python, JVM and .NET package listings, the Lua workshop proceedings, papers and citations, and links inside the projects. The catalog includes 101 GitHub queries and 780 unique GitHub results before screening. The queries include alternate spellings, older releases, LuaJIT and Luau, a sample of forks with independent activity, and queries in several languages.
