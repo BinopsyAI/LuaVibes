@@ -82,3 +82,7 @@ Use `--offline` on the two builders after the archives are cached. The historica
 The historical build set includes the published compiler sources in [legacy.json](../toolchains/legacy.json). Lua 2.4 has a fixed four-byte pointer field in its writer. It is built for x86 and ARMv7. Other historical releases are built for all seven targets. The 3.1 reference uses the documented native number mode on LP64 because its portable double writer assumes 32-bit longs. The original 3.2 compiler stopped on an ordinary example during listing. That attempt is excluded from successful results. The 3.2 format is compared against the 3.2.1 and 3.2.2 maintenance releases.
 
 Ten [pinned Luau compilers](../toolchains/luau.json) produce 15 formats including the experimental one. The listing gate checks emitted words, printed mnemonics, selected operands, line numbers and labeled jumps. The behavior test compiles the original and reconstructed text with the same 0.751 test runtime. Its inputs include reconstructions from older compilers. It does not claim to execute historical Luau runtimes.
+
+### Recursive Luau selection
+
+Use `--luau --recursive` for a directory of Luau dumps. The revision byte alone can resemble a tab, a newline or the letter `d` in text. For revisions 4 and later, the batch reader checks the type version too. Files named `.luac` or `.luauc` with a recognized revision still report an invalid type tag. Standalone `--luau` input receives the full format checks regardless of filename.

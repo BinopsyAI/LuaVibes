@@ -116,3 +116,16 @@ def test_luau_ssa_cli_by_id(fixtures: Path, capsys) -> None:
     assert main([*args, "--json"]) == 0
     (f,) = json.loads(capsys.readouterr().out)["functions"]
     assert f["path"] == "main.0.0" and f["blocks"]
+
+
+def test_export_one_donor(fixtures: Path, tmp_path: Path, capsys) -> None:
+    stripped = fixtures / "chunks/armv7-5.4-strip.luac"
+    data = (fixtures / "chunks/ppc64-5.4-debug.luac").read_bytes()
+    donor = tmp_path / "donor"
+    donor.write_bytes(data * 2)
+    args = ["--export-symbols", str(donor), str(stripped)]
+    assert main(args) == 1
+    assert "one complete donor" in capsys.readouterr().err
+    donor.write_bytes(b"#!/usr/bin/lua\n" + data)
+    assert main(args) == 0
+    assert apply_symbols(load(stripped), json.loads(capsys.readouterr().out)).symbols

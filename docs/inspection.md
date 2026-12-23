@@ -9,9 +9,9 @@ luadec --functions "$sample"
 luadec -d --raw -f main.0 "$sample"
 ```
 
-Open `program.html` locally. The left panel selects a function. Select an instruction to see its file bytes, branch destinations, register and constant references, and matching source line. Use `J` and `K` for adjacent instructions, `/` to filter the current tab and the back button to revisit a location. On a phone, open **Functions** or **Inspect** above the title.
+Open `program.html` locally. The left panel selects a function. Select an instruction to see its file bytes, branch destinations, register and constant references, and matching source line. Use `J` and `K` for adjacent instructions, `/` to filter the current tab and the back button to revisit a location with its filter, page, reference and scroll position. On a phone, open **Functions** or **Inspect** above the title.
 
-The **Source** tab shows the complete reconstruction of the selected input, including nested bodies. Follow a PC to the owning function. The **Flow** tab links blocks to their first instruction. Orange edges return to a dominating block. An edge leading off the filtered page is still visible in the inspector. Each graph page contains at most 48 blocks. Use DOT for a complete unpaginated graph. The **Constants** tab searches displayed values and their raw string hex data. **Calls** distinguishes a known closure from a dynamic target. **Locals** separates recorded names from inferred value spans.
+The **Source** tab shows the complete reconstruction of the selected input, including nested bodies. Follow a PC to the owning function. Click a generated line to inspect that specific occurrence when a Luau function was inlined multiple times. The **Flow** tab links blocks to their first instruction. Orange edges return to a dominating block. An edge leading off the filtered page is still visible in the inspector. Each graph page contains at most 48 blocks. Use DOT for a complete unpaginated graph. The **Constants** tab searches displayed values and their raw string hex data. **Calls** distinguishes a known closure from a dynamic target. **Locals** separates recorded names from inferred value spans.
 
 The viewer embeds the listing, constants, metadata and any recovered source. It loads no remote resources and sends no data to a service. Treat an HTML result as private when its input is private. The **Save Lua** button saves an untrusted text file. It does not run the source.
 
@@ -83,7 +83,7 @@ luadec --export-symbols "$debug" "$target" -o names.json
 luadec --symbols names.json "$target" -o assisted.lua
 ```
 
-The exporter checks that the new map can be applied. An existing output directory receives `<chunk-sha256>.json`. The [recovery guide](recovery.md) explains how to assess matching donors and the trust limits of a candidate name.
+The exporter requires a single complete donor, permits a leading shebang and checks that the new map can be applied. An existing output directory receives `<chunk-sha256>.json`. The [recovery guide](recovery.md) explains how to assess matching donors and the trust limits of a candidate name.
 
 ## Compare existing chunks
 

@@ -53,3 +53,21 @@ def test_compare_shared_25_override(version: str, filename: str, fixtures: Path,
     assert main(["--lua-version", version, "--compare", path, path, "--json"]) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["same_input_bytes"] and result["compatible"] and result["decoded_equal"]
+
+
+def test_luau_recursive_mixed_text(fixtures: Path, tmp_path: Path, capsys) -> None:
+    src = tmp_path / "mixed"
+    out = tmp_path / "out"
+    src.mkdir()
+    (src / "program").write_bytes((fixtures / "luau/v14-shared.luac").read_bytes())
+    for n, text in enumerate(
+        ["\nlocal x=1", "do local a=2 end", "\r\nreturn nil", "\treturn true"]
+    ):
+        (src / f"example{n}.luau").write_text(text)
+    args = ["--luau", "--recursive", "-d", str(src), "-o", str(out)]
+    assert main(args) == 0
+    assert len(list(out.glob("*.txt"))) == 1
+    capsys.readouterr()
+    (src / "declared.luac").write_bytes(b"\ntext")
+    assert main(args) == 1
+    assert "declared.luac" in capsys.readouterr().err

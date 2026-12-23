@@ -77,20 +77,33 @@
   }
   function remember(){
     if(history.length>=200)history.shift();
-    history.push({path:frame.path,pc,tab});
+    history.push({
+      path:frame.path,pc,tab,page,selected,sourceLine,query:get("query").value,
+      top:view.scrollTop,left:view.scrollLeft,detailTop:get("details").scrollTop,
+      treeQuery:get("filter").value,treeTop:get("tree").scrollTop,
+    });
     get("back").disabled=false;
   }
-  function open(path,number=1,view="Bytecode",save=true){
+  function open(path,number=1,mode="Bytecode",restore=null,line=null){
     const f=functions.get(path);
     if(!f||!Number.isSafeInteger(number)||number<1||number>f.rows.length){
       status("Select a PC from 1 to "+frame.rows.length+".");
       return;
     }
-    if(save && (path!==frame.path||pc!==number||tab!==view))remember();
+    if(!restore && (path!==frame.path||pc!==number||tab!==mode||(line&&line!==sourceLine)))remember();
+    if(restore)get("filter").value=restore.treeQuery;
     if(path!==frame.path)resetFrame(path);
-    pc=number;tab=view;page=0;selected=null;sourceLine=null;
-    get("query").value="";
-    status("");drawer();draw(true);
+    else if(restore)drawTree();
+    pc=number;tab=mode;page=restore?.page??0;selected=restore?.selected??null;
+    sourceLine=restore?restore.sourceLine:line||sourceLine;
+    get("query").value=restore?.query??"";
+    status("");drawer();draw(!restore);
+    if(restore){
+      view.scrollTop=restore.top;
+      view.scrollLeft=restore.left;
+      get("details").scrollTop=restore.detailTop;
+      get("tree").scrollTop=restore.treeTop;
+    }
   }
   function drawTree(){
     const tree=get("tree"), query=lo(get("filter").value.trim());
@@ -102,7 +115,10 @@
       if(start>0)button(tree,"Previous functions",()=>{start=Math.max(0,start-150);fill()});
       const end=Math.min(start+150,matches.length);
       for(const f of matches.slice(start,end)){
-        const b=button(tree,"",()=>open(f.path,1,tab),"fn");
+        const b=button(tree,"",()=>{
+          const start=tab==="Source" ? f.sourceRows.find(r=>r.pc!==null)?.pc : 1;
+          open(f.path,start??1,tab);
+        },"fn");
         b.style.paddingLeft=Math.min(6+f.path.split(".").length*7,54)+"px";
         b.setAttribute("aria-current",String(f===frame));
         b.title=f.path+(f.name?" · "+f.name:"")+" · "+plural(f.rows.length,"word");
@@ -117,6 +133,8 @@
     if(active)tree.scrollTop=Math.max(0,active.offsetTop-tree.offsetTop-tree.clientHeight/2);
   }
   function getSource(number){
+    // A single native PC can occur in several inlined lexical contexts.
+    if(sourceLine?.function===frame.path && sourceLine.pc===number)return sourceLine;
     return lines.get(number)?.[0] || frame.sourceRows.find(l=>
       l.pc!==null && ((l.start_pc<=number && number<=l.end_pc)||l.related_pcs.includes(number)));
   }
@@ -213,6 +231,7 @@
   function choose(n){
     if(n!==pc)remember();
     pc=n;
+    sourceLine=getSource(pc);
     selected=null;
     inspect();
     get("details").scrollTop=0;
@@ -244,10 +263,10 @@
       if(e.target===row && e.key==="Enter")choose(n);
     };
   }
-  function pcCell(tr,n,path=frame.path){
+  function pcCell(tr,n,path=frame.path,line=null){
     const td=cell(tr,"","num");
     if(n===null){td.textContent="–";return}
-    button(td,n,()=>open(path,n),"inline");
+    button(td,n,()=>open(path,n,"Bytecode",null,line),"inline");
   }
   function instructions(items){
     const t=table("instr",["PC","Line","Operation","Operands","Details"]);
@@ -267,17 +286,26 @@
     const t=table("src",["Line","PC","Function","Recovered Lua"]);
     for(const r of items){
       const tr=t.insertRow();
-      if(r.pc!==null && r.function===frame.path)pick(tr,r.pc);
-      else if(r.pc!==null){
-        tr.setAttribute("aria-selected","false");
-        tr.onclick=()=>open(r.function,r.pc,"Source");
+      if(r.pc!==null){
+        tr.tabIndex=0;
+        tr.setAttribute("aria-selected",String(r===sourceLine));
+        tr.onclick=()=>{
+          if(sourceLine!==r||pc!==r.pc)remember();
+          if(frame.path!==r.function)resetFrame(r.function);
+          sourceLine=r;pc=r.pc;selected=null;
+          for(const row of t.querySelectorAll("[aria-selected=true]"))row.setAttribute("aria-selected","false");
+          tr.setAttribute("aria-selected","true");
+          inspect();
+          get("details").scrollTop=0;
+          if(small())drawer("detail");
+        };
+        tr.onkeydown=e=>{if(e.target===tr&&e.key==="Enter")tr.click()};
       }
       cell(tr,r.generated_line,"num");
-      pcCell(tr,r.pc,r.function);
+      pcCell(tr,r.pc,r.function,r);
       cell(tr,r.function,"pathCell");
       cell(tr,source[r.generated_line-1],"lua sourceLine");
       tr.title=r.kind+(r.source_line ? " · original line "+r.source_line:"");
-      if(r===sourceLine)tr.setAttribute("aria-selected","true");
     }
   }
   function constants(items){
@@ -292,11 +320,19 @@
       if(x.uses.length){
         jumpList(uses,x.uses);
         button(uses,"Inspect",()=>{
-          pc=x.uses[0];showRef(x.id);if(small())drawer("detail");
+          if(pc!==x.uses[0]||selected!==x.id)remember();
+          pc=x.uses[0];sourceLine=getSource(pc);showRef(x.id);if(small())drawer("detail");
         },"inline");
       } else if(x.via.length)uses.textContent="via "+x.via.map(n=>"K"+n).join(", ");
       else uses.textContent="Unused";
     }
+  }
+  function callFields(c){
+    const input=c.kind==="builtin"?"fast":c.register===null?"stack":"R"+c.register;
+    const target=c.kind==="builtin"?"Builtin "+c.builtin_id:c.target||"Dynamic";
+    const state=c.fallback_pc?"Fallback at "+c.fallback_pc:!c.reachable?"Unreachable":
+      c.definition?"Created at PC "+c.definition:"Unresolved";
+    return [input,target,state];
   }
   function calls(items){
     const t=table("",["PC","Operation","Input","Target","Status"]);
@@ -305,30 +341,33 @@
       pick(tr,c.pc);
       pcCell(tr,c.pc);
       cell(tr,c.op,"mn call");
-      cell(tr,c.kind==="builtin"?"fast":c.register===null?"stack":"R"+c.register);
+      const [input,target,state]=callFields(c);
+      cell(tr,input);
       const td=cell(tr,"");
       if(c.target && functions.has(c.target)) button(td,c.target,()=>open(c.target),"inline");
-      else td.textContent=c.kind==="builtin"?"Builtin "+c.builtin_id:c.target||"Dynamic";
-      if(c.fallback_pc)button(cell(tr,""),"Fallback at "+c.fallback_pc,()=>open(frame.path,c.fallback_pc),"inline");
-      else cell(tr,c.reachable?(c.definition ? "Created at PC "+c.definition:"Unresolved"):"Unreachable","comment");
+      else td.textContent=target;
+      if(c.fallback_pc)button(cell(tr,""),state,()=>open(frame.path,c.fallback_pc),"inline");
+      else cell(tr,state,"comment");
     }
   }
+  const localOrigin=item=>item.reason?"Inferred":item.id?"SSA":doc.symbols?"Metadata¹":"Recorded";
+  const localSlot=item=>item.register!=null?"R"+item.register:"–";
   function locals(items){
     const t=table("",["Origin","Slot","Identifier","PC span","Used at"]);
     for(const item of items){
       const tr=t.insertRow();
       if(item.reason){
         pick(tr,item.pc);
-        cell(tr,"Inferred","comment");
-        cell(tr,"R"+item.register,"mn");
+        cell(tr,localOrigin(item),"comment");
+        cell(tr,localSlot(item),"mn");
         cell(tr,item.name,"value");
         pcCell(tr,item.pc);
         cell(tr,item.reason,"comment");
         continue;
       }
       if(item.start_pc && item.start_pc<=frame.rows.length)pick(tr,item.start_pc);
-      cell(tr,item.id?"SSA":doc.symbols?"Metadata¹":"Recorded","comment");
-      cell(tr,item.register!=null?"R"+item.register:"–","mn");
+      cell(tr,localOrigin(item),"comment");
+      cell(tr,localSlot(item),"mn");
       cell(tr,item.id ? item.id+" · "+item.kind : item.name||"(end)","value");
       if(item.line!==undefined)cell(tr,"line "+item.line);
       else cell(tr,"["+item.start_pc+", "+(item.id?item.end_pc+"]":item.end_pc_exclusive+")"),"arg");
@@ -405,7 +444,7 @@
     sourceLine=getSource(pc);
     const sets={
       Bytecode:[frame.rows,instructions,"instructions",frame.rows[pc-1]],
-      Source:[allSource,sourceView,"lines",sourceLine],
+      Source:[allSource,sourceView,"lines",sourceLine||frame.sourceRows[0]],
       Flow:[frame.flow?.blocks||[],flow,"blocks",block[pc]],
       Constants:[frame.pool,constants,"constants"],
       Calls:[frame.calls,calls,"calls",frame.calls.find(x=>x.pc===pc)],
@@ -419,7 +458,14 @@
       if(tab==="Source")return lo(source[item.generated_line-1]).includes(q);
       if(tab==="Bytecode")return lo([item.pc,item.name,item.operands,item.comment,item.raw].join(" ")).includes(q);
       if(tab==="Flow")return frame.rows.slice(item.start_pc-1,item.end_pc).some(r=>lo(r.name+" "+r.operands).includes(q));
-      return lo(Object.values(item).join(" ")).includes(q);
+      const fields=Object.values(item);
+      if(tab==="Calls")fields.push(...callFields(item));
+      if(tab==="Locals")fields.push(localOrigin(item),localSlot(item));
+      if(tab==="Constants"){
+        if(item.uses.length)fields.push(...item.uses.slice(0,36).map(pc=>"PC "+pc));
+        else fields.push(item.via.length?"via "+item.via.map(n=>"K"+n).join(", "):"Unused");
+      }
+      return lo(fields.join(" ")).includes(q);
     };
     shown=q?all.filter(matches):all;
     if(locate && anchor)page=Math.max(0,Math.floor(shown.indexOf(anchor)/perPage));
@@ -496,7 +542,7 @@
   get("pc").onkeydown=e=>{if(e.key==="Enter")get("go").click()};
   get("back").onclick=()=>{
     const loc=history.pop();
-    if(loc)open(loc.path,loc.pc,loc.tab,false);
+    if(loc)open(loc.path,loc.pc,loc.tab,loc);
     get("back").disabled=!history.length;
   };
   document.addEventListener("keydown",e=>{

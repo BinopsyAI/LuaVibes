@@ -209,11 +209,23 @@ def parser() -> argparse.ArgumentParser:
     return p
 
 
-def _chunks(data: Buffer, args: argparse.Namespace, table: OpcodeTable | None) -> list[Embedded]:
+def _chunks(
+    data: Buffer, args: argparse.Namespace, table: OpcodeTable | None, path: Path
+) -> list[Embedded]:
     if args.luau:
         offset = args.offset if args.offset is not None else 0
-        if args.recursive and (not data or (not 1 <= data[0] <= 14 and data[0] != 100)):
-            return []
+        if args.recursive:
+            if not data or (not 1 <= data[0] <= 14 and data[0] != 100):
+                return []
+            # A leading tab, newline, CR or 'd' can look like a revision.
+            # Check the type tag too, except on explicit bytecode files where
+            # the caller should see any decoding error.
+            if (
+                data[0] >= 4
+                and path.suffix.lower() not in (".luac", ".luauc")
+                and (len(data) < 2 or data[1] not in (1, 2, 3))
+            ):
+                return []
         chunk = parse(data, offset, version="luau")
         if args.offset is None and chunk.length != len(data):
             raise LuaError(
@@ -583,7 +595,7 @@ def _process(
             run.check(path, dest, None, batch, None)
             _output(dest, assemble(bytes(data)), path)
             return 1
-        items = _chunks(data, args, table)
+        items = _chunks(data, args, table, path)
         if args.debug:
             print(f"{path}: {len(data)} bytes, {len(items)} chunks", file=sys.stderr)
             for item in items:
@@ -718,6 +730,8 @@ def _process(
                     )
                 elif mode == "export":
                     donor = load(args.export_symbols)
+                    if donor.offset + donor.length != args.export_symbols.stat().st_size:
+                        raise LuaError("--export-symbols expects one complete donor chunk")
                     mapping = symbol_map(chunk, donor)
                     apply_symbols(chunk, mapping, table=table)
                     result = json.dumps(mapping, indent=2, allow_nan=False)
