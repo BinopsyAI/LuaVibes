@@ -91,3 +91,69 @@ def test_dead_arms_and_forward_skips(build: str, text: str) -> None:
     raw = c.compile(text)
     recovered = reconstruct(raw)
     assert compare_chunks(raw, c.compile(recovered.source)).passed
+
+
+@pytest.mark.parametrize("c", PRODUCERS, ids=lambda c: c.name)
+def test_aligned_function_calls_and_argument_counts(c: Compiler) -> None:
+    checked(c)
+    pairs = [
+        ("return F(nil)", "return F()"),
+        ("return F(G())", "return F((G()))"),
+        ("return F(nil,G())", "return F(G())"),
+        (
+            "local a=f; local function g() f() end return g",
+            "f(); local function g() local a=f end return g",
+        ),
+    ]
+    if c.version != "5.0":
+        pairs.append(("return F(...)", "return F((...))"))
+    for source, altered in pairs:
+        original = c.compile(source)
+        result = compare_chunks(original, c.compile(altered))
+        assert result.status == "mismatch", (c.name, source, result)
+        assert "call" in result.message
+        assert compare_chunks(original, c.compile(reconstruct(original).source)).passed
+
+
+@pytest.mark.parametrize("revision", [7, 8, 13, 14])
+def test_luau_initialized_fields_survive_optimization_changes(revision: int) -> None:
+    compiler = next(c for c in PRODUCERS if c.revision == revision)
+    checked(compiler)
+    plain = next(c for c in native_compilers() if c.revision == revision and c.mode == "O0g0c0")
+    examples = [
+        ("return {a=3,b=9}", "return {a=9,b=3}"),
+        ('return {a="yes"},"yes"', 'return {a="no"},"yes"'),
+        ("return {a=true,b=false}", "return {a=false,b=true}"),
+        ("return {a=3},{a=9}", "return {a=9},{a=3}"),
+        ("return {a=3},{}", "return {a=6},3"),
+    ]
+    if revision == 8:
+        examples.append(("return {a=1i,b=2i}", "return {a=2i,b=1i}"))
+    for source, changed in examples:
+        original = compiler.compile(source)
+        assert compare_chunks(original, plain.compile(source)).passed
+        assert not compare_chunks(original, plain.compile(changed)).passed
+        assert not verify(original, changed, prefer_exact=True).passed
+        assert verify(original, reconstruct(original)).passed
+
+
+@pytest.mark.parametrize("revision", [7, 8, 14])
+def test_luau_call_and_field_checks_allow_capture_helpers(revision: int) -> None:
+    compiler = next(c for c in PRODUCERS if c.revision == revision)
+    checked(compiler)
+    raw = compiler.compile("local a,b=...;return function(x) return a({key=3, value=x},b) end")
+    recovered = reconstruct(raw)
+    assert recovered.generated_functions
+    assert verify(raw, recovered).passed
+
+
+@pytest.mark.parametrize("source", ["return {a=3},1i,2i", "return F({a=3},1i,2i)"])
+def test_luau_integer_slots_with_different_constructor_layouts(source: str) -> None:
+    plain = next(c for c in native_compilers() if c.revision == 8 and c.mode == "O0g0c0")
+    optimized = next(c for c in PRODUCERS if c.revision == 8)
+    checked(plain)
+    original = plain.compile(source)
+    changed = source.replace("1i,2i", "2i,1i")
+    assert compare_chunks(original, optimized.compile(source)).passed
+    assert not compare_chunks(original, optimized.compile(changed)).passed
+    assert not verify(original, changed).passed

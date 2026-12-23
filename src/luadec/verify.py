@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from .analysis.cfg import graph
+from .analysis.ssa import SSA, Value, analyze
 from .binary.extractor import validate_references
 from .chunk import Chunk, load
 from .chunk.prototype import Prototype
@@ -33,7 +34,7 @@ from .jit.opcodes import PRIMITIVES, Op, decode
 from .jit.reader import FR2, CData, JitPrototype, Table
 from .luau import LuauChunk
 from .luau.profiles import PROFILES
-from .opcodes import TABLES, OpcodeTable
+from .opcodes import TABLES, Instruction, OpcodeTable
 from .opcodes.tables import BINARY
 
 _LIMIT = 64 * 1024 * 1024
@@ -269,10 +270,16 @@ def _arity(c: Chunk, p: Prototype) -> tuple[int, bool]:
 class _Facts:
     items: set[Key] = field(default_factory=set)
     returns: set[int] = field(default_factory=set)
-    calls: int = 0
     iterator_calls: int = 0
+    call_widths: Counter[int] = field(default_factory=Counter)
+    table_fields: list[Counter[tuple[Key, Key]]] = field(default_factory=list)
+    extended_slots: dict[tuple[str, int], set[Key]] = field(default_factory=dict)
     compared_booleans: set[bool] = field(default_factory=set)
     math_ops: Counter[str] = field(default_factory=Counter)
+
+    @property
+    def calls(self) -> int:
+        return self.iterator_calls + self.call_widths.total()
 
 
 def _jit_reachable(ops: list[Op]) -> set[int]:
@@ -295,6 +302,79 @@ def _jit_reachable(ops: list[Op]) -> set[int]:
             todo.append(pc + 2)
         todo.append(pc + 1)
     return seen
+
+
+def _open_width(code: list[Instruction], pc: int, start: int) -> int:
+    """Use -1 minus the fixed prefix to distinguish open widths from fixed counts."""
+    if pc:
+        prior = code[pc - 1]
+        if prior.name in ("CALL", "VARARG") and prior.count == 0:
+            return -1 - max(0, prior.a - start)
+    return -1
+
+
+def _luau_literals(p: Prototype, ssa: SSA, facts: _Facts) -> None:
+    """Identify literal table fields and fixed argument or return slots across levels.
+
+    Luau O0 can load both the key and value into registers. Preserve the association
+    through simple copies, without attributing unknown stores to any constructor.
+    """
+    fields = facts.table_fields
+    owners: dict[Value, int] = {}
+    known = {slot: scalar(literal) for slot, literal in ssa.constants.items()}
+
+    def constant(k: int) -> Key:
+        if k in p.extended_literals:
+            return str, p.extended_literals[k]
+        return scalar(p.constants[k])
+
+    def operand(i: Instruction, index: int) -> Key | None:
+        if index >= i.rk_base:
+            return constant(index - i.rk_base)
+        return known.get(ssa.reads[i.pc][index])
+
+    cfg = ssa.cfg
+    captured = {r for i in cfg.code if i.name == "CLOSURE" for r in cfg.effects[i.pc].reads}
+    for i in cfg.code:
+        pc = i.pc
+        if cfg.owner[pc] not in cfg.idom or pc in cfg.bindings:
+            continue
+        if i.name == "NEWTABLE":
+            owners[ssa.writes[pc][i.a]] = len(fields)
+            fields.append(Counter((scalar(k), scalar(v)) for k, v in p.templates.get(pc, ())))
+        elif i.name == "LOADK" and i.bx in p.extended_literals and i.a not in captured:
+            known[ssa.writes[pc][i.a]] = constant(i.bx)
+        elif i.name == "MOVE":
+            src, dst = ssa.reads[pc][i.b], ssa.writes[pc][i.a]
+            if src in owners:
+                owners[dst] = owners[src]
+            if src in known and known[src][0] is str and i.a not in captured:
+                known[dst] = known[src]
+        elif i.name == "SETTABLE":
+            owner = owners.get(ssa.reads[pc][i.a])
+            key, value = operand(i, i.b), operand(i, i.c)
+            if owner is not None and key is not None and key[0] is bytes and value is not None:
+                fields[owner][key, value] += 1
+        elif p.extended_literals and i.name in ("CALL", "RETURN") and i.b > 1:
+            start = i.a + int(i.name == "CALL")
+            for index in range(i.b - 1):
+                literal = known.get(ssa.reads[pc][start + index])
+                if literal is not None and literal[0] is str:
+                    facts.extended_slots.setdefault((i.name, index), set()).add(literal)
+
+
+def _lost_fields(before: _Facts, after: _Facts) -> bool:
+    left, right = before.table_fields, after.table_fields
+    if len(left) == len(right):
+        return any(not a <= b for a, b in zip(left, right, strict=True))
+    # A helper can add a table. When the allocation order cannot be aligned,
+    # still require all known key/value pairs in the same function.
+    missing: Counter[tuple[Key, Key]] = Counter()
+    for fields in left:
+        missing.update(fields)
+    for fields in right:
+        missing.subtract(fields)
+    return any(n > 0 for n in missing.values())
 
 
 def _facts(c: Chunk, p: Prototype, table: OpcodeTable | None) -> _Facts:
@@ -339,10 +419,11 @@ def _facts(c: Chunk, p: Prototype, table: OpcodeTable | None) -> _Facts:
                 facts.returns.add(-1)
             elif op.name == "RETM":
                 facts.returns.add(-1 - op.d)
-            if op.name in ("CALL", "CALLM", "CALLMT", "CALLT", "ITERC", "ITERN"):
-                facts.calls += 1
             if op.name in ("ITERC", "ITERN"):
                 facts.iterator_calls += 1
+            elif op.name in ("CALL", "CALLT", "CALLM", "CALLMT"):
+                width = -1 - op.arg if op.name in ("CALLM", "CALLMT") else op.arg - 1
+                facts.call_widths[width] += 1
             if op.name == "RET0" or (op.name == "RET" and op.d == 1):
                 facts.returns.add(0)
             if op.name == "RET1":
@@ -360,29 +441,27 @@ def _facts(c: Chunk, p: Prototype, table: OpcodeTable | None) -> _Facts:
                 if op.name in ("ISEQP", "ISNEP"):
                     facts.compared_booleans.add(op.d == 2)
     else:
-        cfg = graph(p, c.version, table)
+        if c.header.variant == "luau-ir":
+            ssa = analyze(p, c.version, table, header=c.header)
+            cfg = ssa.cfg
+            _luau_literals(p, ssa, facts)
+        else:
+            cfg = graph(p, c.version, table)
         # Padding, unreachable boolean materializers and unused constant
         # pool entries can legitimately disappear during reconstruction.
         for i in cfg.code:
             if cfg.owner[i.pc] not in cfg.idom or i.pc in cfg.bindings:
                 continue
             if i.name in ("CALL", "TAILCALL"):
-                facts.calls += 1
+                width = i.b - 1 if i.b else _open_width(cfg.code, i.pc, i.a + 1 + p.call_gap)
+                facts.call_widths[width] += 1
             iterator = "TFORLOOP" if c.version <= "5.1" else "TFORCALL"
             if i.name == iterator and not p.stack_version:
-                facts.calls += 1
                 facts.iterator_calls += 1
             if i.name == "TAILCALL":
                 facts.returns.add(-1)
             elif i.name == "RETURN" and i.b == 0:
-                # Negative widths encode the fixed prefix before the open
-                # call/varargs. Returning nil,... is wider than returning ...
-                prefix = 0
-                if i.pc:
-                    prior = cfg.code[i.pc - 1]
-                    if prior.name in ("CALL", "VARARG") and prior.count == 0:
-                        prefix = max(0, prior.a - i.a)
-                facts.returns.add(-1 - prefix)
+                facts.returns.add(_open_width(cfg.code, i.pc, i.a))
             elif i.name == "RETURN0" or (i.name == "RETURN" and i.b == 1):
                 facts.returns.add(0)
             if i.semantic in BINARY or i.name in ("BNOT", "UNM", "LEN"):
@@ -440,8 +519,6 @@ def _unused_luau_numbers(
     """
     if c.header.variant != "luau-ir" or not any(t is float for t, _ in missing):
         return set()
-    from .analysis import analyze
-
     ssa = analyze(p, c.version, table, header=c.header)
     captured = {
         reg
@@ -646,6 +723,8 @@ def compare_chunks(
     changed_math = False
     changed_predicate = False
     lost_iterator = False
+    lost_calls = False
+    changed_arguments = False
     changed_template = False
     # Use the emitter's explicit helper relocation map when available.
     # A caller that provides only a count can check global retention.
@@ -664,6 +743,19 @@ def compare_chunks(
         if match:
             changed_predicate |= bool(f.compared_booleans - match.compared_booleans)
             lost_iterator |= f.iterator_calls > match.iterator_calls
+            # Extra helper invocations can change the inventory. Compare input
+            # widths only when both functions have the same number of calls.
+            old_calls, new_calls = f.call_widths.total(), match.call_widths.total()
+            lost_calls |= old_calls > new_calls
+            changed_arguments |= old_calls == new_calls and f.call_widths != match.call_widths
+            changed_template |= _lost_fields(f, match)
+            # Compare only positions with known literal evidence on both sides.
+            # The optimizer can reorder or duplicate individual calls.
+            if old_calls == new_calls:
+                for slot in f.extended_slots.keys() & match.extended_slots.keys():
+                    changed_template |= f.extended_slots[slot].isdisjoint(
+                        match.extended_slots[slot]
+                    )
             alternate = new[target_path]
             if old[k].code == alternate.code and (old[k].templates or old[k].extended_literals):
                 different = changes(old[k], alternate)
@@ -691,11 +783,14 @@ def compare_chunks(
         reasons.append("referenced string constants missing after recompilation")
     if detail["missing_scalars"]:
         reasons.append("numeric or boolean literals missing after recompilation")
-    if detail["original_calls"] > detail["rebuilt_calls"]:
+    if lost_calls or detail["original_calls"] > detail["rebuilt_calls"]:
         reasons.append("call sites missing after recompilation")
+    if changed_arguments:
+        reasons.append("call argument arity changed after recompilation")
     if lost_iterator:
         reasons.append("iterator invocation missing after recompilation")
     if changed_template:
+        detail["literal_conflict"] = True
         reasons.append("template or extended literal changed after recompilation")
     if lost_returns:
         reasons.append("return arity changed after recompilation")
@@ -894,7 +989,13 @@ def verify(
                         break
                     alternative = _compile(program, source, False, timeout, luau, level, coverage)
                     other = _comparison(chunk, alternative, recovered, table)
-                    if other.status == "exact" or (other.passed and not result.passed):
+                    # An optimizer may erase a conflicting table field or literal.
+                    # Only native equality can overrule a concrete contradiction.
+                    if other.status == "exact" or (
+                        other.passed
+                        and not result.passed
+                        and not result.details.get("literal_conflict")
+                    ):
                         result = other
                         chosen = level, coverage
                         if result.status == "exact":
