@@ -82,7 +82,7 @@ def test_active_rules_have_compiler_witnesses(data):
         totals["rules"] += len(rules)
         totals["abstentions"] += row["conflicts"]
         for vote in rules.values():
-            rule = Rule(*vote)
+            rule = Rule(**vote)
             a, b = rule.probe, rule.contrast
             assert 0 <= rule.bound <= 2
             assert any(a in g and b in g and g[a] != g[b] for g in results)

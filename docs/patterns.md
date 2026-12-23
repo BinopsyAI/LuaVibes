@@ -24,6 +24,17 @@ Use the **Patterns** tab in `study.html`. Each row links to an instruction and s
 
 Both the command line and the library perform static analysis. Only the separate build and validation tools require the pinned compilers. The ordinary CLI never runs a chunk. The optional `--verify` path compiles generated text and compares the emitted program.
 
+## Compare compilers offline
+
+```sh
+luadec --pattern-catalog --html -o patterns.html
+luadec --pattern-catalog constant --html --pattern-profile 'Lua 5.4' -o constants.html
+```
+
+Open `patterns.html` locally. The initial comparison shows how Luau 14 compiles `return 6 * 7` at two optimization levels. At level 0 the multiplication is still present. At level 2 the program loads `42`. Use **Use on A** under the optimized listing to compare it with a different source that compiled to the same program. Both sides can switch between compiler versions, targets and options. Each panel includes its compiler source pin and decoded program fingerprint.
+
+Use `pattern_browser()` in Python to produce the same offline page. With a probe or topic filter, the page only embeds that selection. `pattern_catalog(include_programs=True)` returns the complete data for a custom tool.
+
 ## Three examples
 
 ### Recovering evaluation order

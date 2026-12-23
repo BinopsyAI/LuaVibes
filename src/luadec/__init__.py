@@ -14,6 +14,7 @@ from .inspection.locals import lifetimes
 from .inspection.references import calls, constants, references
 from .inspection.selection import functions
 from .opcodes import OpcodeTable
+from .patterns.browser import pattern_browser
 from .patterns.catalog import pattern_catalog
 from .patterns.report import compiler_patterns
 from .symbols import apply_symbols, symbol_map
@@ -48,6 +49,7 @@ __all__ = [
     "listing",
     "load",
     "load_luau",
+    "pattern_browser",
     "pattern_catalog",
     "reconstruct",
     "references",
@@ -55,4 +57,4 @@ __all__ = [
     "symbol_map",
     "verify",
 ]
-__version__ = "0.4.0"
+__version__ = "0.5.0"

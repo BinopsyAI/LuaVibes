@@ -17,14 +17,15 @@ from .windows import Window, copied_values, windows
 
 @dataclass(frozen=True, slots=True)
 class Rule:
-    bound: int
-    reverse: bool
-    ordered: bool
-    brackets: bool
-    literal: bool
-    direct: bool
-    probe: str
-    contrast: str
+    bound: int = 0
+    reverse: bool = False
+    ordered: bool = False
+    brackets: bool = False
+    literal: bool = False
+    direct: bool = False
+    probe: str = ""
+    contrast: str = ""
+    definition: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,6 +67,8 @@ class Match:
                 actions.add("preserve-key")
             if self.rule.literal:
                 actions.add("literal-operation")
+            if self.rule.definition:
+                actions.add("function-declaration")
             if self.rule.direct:
                 actions.add("immutable-capture")
         last = original(self.span.last)
@@ -102,9 +105,9 @@ def matches(label: str, p: Prototype, ssa: SSA) -> Iterator[Match]:
         excluded = data["excluded"][record["excluded"]]
         for span in chain(windows(p, ssa), copied_values(p, ssa)):
             if value := entries.get(span.key):
-                yield Match(span, Rule(*value))
+                yield Match(span, Rule(**value))
             elif pair := excluded.get(span.key):
-                yield Match(span, Rule(0, False, False, False, False, False, *pair), excluded=True)
+                yield Match(span, Rule(probe=pair[0], contrast=pair[1]), excluded=True)
 
 
 class Guidance:
@@ -118,6 +121,7 @@ class Guidance:
         self.literal: set[int] = set()
         self.reversed: set[int] = set()
         self.ordered: set[tuple[int, int]] = set()
+        self.declarations: set[tuple[int, int]] = set()
         self.applied: dict[int, set[str]] = {}
         self.conflicts: list[Match] = []
 
@@ -131,6 +135,8 @@ class Guidance:
             self.retain[w.definitions[j], w.users[j]] = w.pc
         if r.direct:
             self.direct.add(w.pc)
+        if r.definition:
+            self.declarations.add((w.definitions[0], w.pc))
         if r.brackets:
             self.brackets.add(w.pc)
         if r.literal:

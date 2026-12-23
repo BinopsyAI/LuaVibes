@@ -70,6 +70,35 @@ def expressions(version: str, jit: bool, luau: int) -> Iterator[Probe]:
             ("negative", "X", "(-3)"),
         ):
             yield from witnesses(f"{tag}.{kind}", op, left, right, topic=topic)
+        if tag in arithmetic:
+            yield from witnesses(f"{tag}.numbers", op, "14", "5")
+        if tag in ("add", "sub", "eq", "lt", "index"):
+            for kind, expr in (("lookup", "T.field"), ("result", "F(X)")):
+                yield from witnesses(f"{tag}.{kind}", op, expr, "7", topic=topic)
+                if tag in ("eq", "index"):
+                    yield from witnesses(f"{tag}.{kind}-key", op, expr, '"ready"', topic=topic)
+        if tag in ("gt", "ge", "lt", "le", "eq", "ne"):
+            opposite = {">": "<", ">=": "<=", "<": ">", "<=": ">=", "==": "==", "~=": "~="}[op]
+            for kind, left, right in (
+                ("calls", "F()", "G()"),
+                ("names", "X", "Y"),
+                ("effect", "X", "G()"),
+            ):
+                for form, source in (
+                    ("guard", "if {} then OUT=1 end"),
+                    ("negated", "return not ({})"),
+                ):
+                    prefix = f"{tag}.{form}-{kind}"
+                    yield Probe(
+                        prefix + ".direct", form, source.format(f"{left} {op} {right}"), 0, op
+                    )
+                    yield Probe(
+                        prefix + ".converse",
+                        form,
+                        source.format(f"{right} {opposite} {left}"),
+                        0,
+                        opposite,
+                    )
         if tag != "index":
             yield Probe(f"{tag}.left", "order", f"return 3 {op} X")
         if tag in ("gt", "ge", "lt", "le"):
@@ -81,6 +110,22 @@ def expressions(version: str, jit: bool, luau: int) -> Iterator[Probe]:
     unary = {"minus": "-", "not": "not ", "field": ".", "value": ""}
     if version >= "5.1" or jit or luau:
         unary["length"] = "#"
+    for kind, expr in (("lookup", "T.child"), ("result", "F(Y)")):
+        yield from witnesses(f"field.{kind}", ".", expr, topic="access")
+    for kind, callee in (("global", "F"), ("method", "T.call"), ("returned", "Fetch(Y)")):
+        yield Probe(f"callee.{kind}.direct", "dispatch", f"return {callee}(X)", 0, "invoke")
+        yield Probe(
+            f"callee.{kind}.first", "dispatch", f"local f={callee}\nreturn f(X)", 1, "invoke"
+        )
+    yield Probe("declare.direct", "function", "function Scale(n) return Rate*n end", 0, "function")
+    yield Probe("declare.expression", "function", "Scale = function(n) return Rate*n end")
+    yield Probe(
+        "declare.first",
+        "function",
+        "local f = function(n) return Rate*n end\nScale=f\nreturn f",
+        1,
+        "function",
+    )
     if "band" in arithmetic:
         unary["bnot"] = "~"
     for tag, op in unary.items():
@@ -219,6 +264,7 @@ def probes(version: str, *, jit: bool = False, luau: int = 0) -> Iterator[Probe]
                 ("names", "X", "Y"),
                 ("calls", "F()", "G()"),
                 ("small", "X", "3"),
+                ("effect", "X", "G()"),
             ):
                 for probe in witnesses(f"stack.{tag}.{kind}", op, left, right):
                     yield Probe(
@@ -228,6 +274,11 @@ def probes(version: str, *, jit: bool = False, luau: int = 0) -> Iterator[Probe]
                         probe.bound,
                         op,
                     )
+        for kind, left, right in (("names", "T", "Y"), ("effect", "T", "G()")):
+            for item in witnesses(f"stack.index.{kind}", "[]", left, right, topic="access"):
+                yield Probe(
+                    item.name, item.topic, item.source.replace("return ", assign), item.bound, "[]"
+                )
         for tag, op in (("sum", "+"), ("product", "*"), ("quotient", "/")):
             for item in witnesses(f"numeric.{tag}", op, "2", "3", topic="literal-arithmetic"):
                 yield Probe(

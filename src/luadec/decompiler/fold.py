@@ -113,6 +113,19 @@ class Folder:
             return False
         target = matches[0]
         edge = (prev.pc, target.pc)
+        if (
+            edge in self.guidance.declarations
+            and value.kind == "function"
+            and s.kind == "store"
+            and s.lhs[0].kind == "name"
+            and s.rhs == (target,)
+        ):
+            # A global function declaration assigns once, after creation.
+            # The slot is neither captured as a local nor subsequently read.
+            s.kind = "definition"
+            s.rhs = prev.rhs
+            self.guidance.record(target.pc, "function-declaration")
+            return True
         if edge in self.guidance.retain:
             self.guidance.record(self.guidance.retain[edge], "retain-binding")
             return False
@@ -190,7 +203,7 @@ class Folder:
                             and self.stack_version
                             and part.text in ("+", "*", "/")
                             and all(
-                                x.text.isdecimal() and 0 < int(x.text) <= 255
+                                len(x.text) <= 3 and x.text.isdecimal() and 0 < int(x.text) <= 255
                                 for x in (value, *(a for a in part.args if a is not target))
                             )
                         ):
@@ -215,7 +228,7 @@ class Folder:
                         and part.args[1].kind not in ("literal", "reg")
                     ):
                         if (
-                            part.kind == "bin"
+                            part.kind in ("bin", "index")
                             and value.kind == "name"
                             and part.args[1].kind in ("name", "call")
                             and edge in self.guidance.ordered

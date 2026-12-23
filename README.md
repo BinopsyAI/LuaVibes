@@ -62,8 +62,11 @@ The [research report](docs/research.md) and [catalog](docs/research/catalog.json
 luadec --patterns "$sample"
 luadec --patterns --json "$sample" -o evidence.json
 luadec --pattern-catalog
+luadec --pattern-catalog --html -o patterns.html
 luadec --pattern-catalog gt.calls --pattern-profile "Lua 5.4"
 ```
+
+Open `patterns.html` to compare two source forms, compiler versions or optimization levels side by side.
 
 The [compiler pattern database](docs/patterns.md) records pairs of source examples and the native programs emitted by the pinned compilers. The **Patterns** tab in the HTML explorer links the examples to matching instructions. A compiler can emit identical code for `return 42` and `return 6 * 7`. LuaDec keeps the resulting value and explains the ambiguity. A different pattern can preserve evidence of evaluation order, argument counts or a separate local binding.
 

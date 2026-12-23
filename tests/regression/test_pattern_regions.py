@@ -83,3 +83,68 @@ def test_zero_immediates(version: str, operator: str, tag: str) -> None:
     c = load(execute([str(exe), "-s", "-o", "-", "-"], f"return Word {operator} 0".encode())[0])
     rows = compiler_patterns(c)["functions"][0]["observations"]
     assert len(rows) == 1 and rows[0]["kind"] == tag
+
+
+@pytest.mark.parametrize("version", ["5.1", "5.2", "5.3", "5.4", "5.5"])
+def test_distinct_producers_and_effect_order(version: str) -> None:
+    base = ARTIFACTS / "x86_64" / version
+    if not (base / "luac").is_file():
+        pytest.skip("optional compiler")
+    cmd = [str(base / "luac"), "-s", "-o", "-", "-"]
+    for source, expected in (
+        ("local x,y=13,61\nreturn x*y", "retain-binding"),
+        ("return Costs[ReadIndex()]", "inline-global"),
+        ("function Compute(x) return Quantity*x end", "function-declaration"),
+        ("local f=Lib.run\nreturn f(Value)", "retain-binding"),
+        ("local name=Record.name\nreturn name=='ready'", "retain-binding"),
+        ("if First()>Second() then Total=1 end", "restore-comparison"),
+        ("return not (First() >= Second())", "restore-comparison"),
+    ):
+        chunk = load(execute(cmd, source.encode())[0])
+        result = reconstruct(chunk)
+        assert any(expected in d.actions for d in result.pattern_evidence), source
+        rebuilt = load(execute(cmd, result.source.encode())[0])
+        assert compare_chunks(chunk, rebuilt).status == "exact", result.source
+    source = b"""Costs = {unit=47}
+function ReadIndex()
+  print("index")
+  Costs = {unit=91}
+  return "unit"
+end
+print(Costs[ReadIndex()], Costs.unit)
+function First() print("first") return 0/0 end
+function Second() print("second") return 3 end
+if First()>Second() then print("bad") else print("good") end
+"""
+    result = reconstruct(load(execute(cmd, source)[0]))
+    engine = [str(base / "lua"), "-"]
+    assert (
+        execute(engine, source)
+        == execute(engine, result.source.encode())
+        == (b"index\n47\t91\nfirst\nsecond\ngood\n", b"")
+    )
+
+
+@pytest.mark.parametrize("version", ["5.1", "5.4", "5.5"])
+def test_explicit_locals_and_upvalue_reads_are_not_eager_globals(version: str) -> None:
+    base = ARTIFACTS / "x86_64" / version
+    if not (base / "luac").is_file():
+        pytest.skip("optional compiler")
+    source = b"""local t = {key=13}
+local function reset() t={key=91} return 'key' end
+local function test()
+  local saved=t
+  return saved[reset()]
+end
+print(test(),t.key)"""
+    for flags in ([], ["-s"]):
+        cmd = [str(base / "luac"), *flags, "-o", "-", "-"]
+        c = load(execute(cmd, source)[0])
+        result = reconstruct(c)
+        assert not any(
+            "inline-global" in e.actions for e in result.pattern_evidence if e.function == "main.1"
+        )
+        engine = [str(base / "lua"), "-"]
+        assert (
+            execute(engine, result.source.encode()) == execute(engine, source) == (b"13\t91\n", b"")
+        )

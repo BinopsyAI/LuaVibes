@@ -83,6 +83,14 @@ def _producer(p: Prototype, ssa: SSA, at: int) -> tuple[str, int] | None:
             and at - 1 not in g.bindings
         ):
             return start.name + "+CALL1", at - 1
+    if i.name == "CALL" and i.c == 2:
+        # The callee and its arguments are outside this window. Retention
+        # of a result can still be learned from the destination slot.
+        return "RESULT1", at
+    if i.semantic == "GETTABLE" and i.name != "GETVARG":
+        return i.name + ".field" if g.effects[at].constants else i.name, at
+    if i.name == "CLOSURE" and not p.stack_version and i.bx not in p.shared_closures:
+        return "CLOSURE", at
     if i.name == "VARARG" and i.count == 2 and not i.k:
         return "VARARG1", at
     if i.name == "LOADK":
@@ -99,8 +107,16 @@ def _consumer(p: Prototype, ssa: SSA, i: Instruction) -> tuple[str, int, int] | 
     if i.semantic in COMPARE:
         result = _boolean(p, code, pc)
         if result is None:
-            return None
-        shape, dest, last = result
+            # Conditions have no result register. Keep the direction of
+            # the paired jump and distinguish them from boolean values.
+            if pc + 1 >= len(code) or code[pc + 1].name != "JMP":
+                return None
+            target = code[pc + 1].target
+            if target is None or target <= pc + 1:
+                return None
+            shape, dest, last = "guard", -1, pc + 1
+        else:
+            shape, dest, last = result
         name += f".{shape}.{i.k if i.modern else i.a}"
     elif i.semantic in BINARY and i.modern:
         if pc + 1 >= len(code) or code[pc + 1].name not in MM:
@@ -110,6 +126,30 @@ def _consumer(p: Prototype, ssa: SSA, i: Instruction) -> tuple[str, int, int] | 
         # cannot distinguish subtraction from addition with a negative RHS.
         name += f".{mm.name}.{mm.c}.{mm.k}"
         last = pc + 1
+    elif i.name in ("SETGLOBAL", "SETTABUP"):
+        if (
+            p.stack_version
+            or code[pc - 1].name != "CLOSURE"
+            or len(ssa.cfg.effects[pc].constants) != 1
+        ):
+            return None
+        dest = -1
+    elif i.name == "MOVE" and not p.stack_version:
+        value = ssa.writes[pc].get(i.a)
+        uses = ssa.uses.get(value, []) if value is not None else []
+        if len(uses) != 1 or i.a != i.b + 1:
+            return None
+        call = code[uses[0]]
+        if (
+            call.name not in ("CALL", "TAILCALL")
+            or call.a != i.a
+            or call.pc <= pc
+            or ssa.cfg.owner[call.pc] != ssa.cfg.owner[pc]
+            or ssa.reads[call.pc].get(i.a) != value
+        ):
+            return None
+        name += "." + call.name
+        last = call.pc
     elif i.semantic == "RETURN":
         if i.name not in ("RETURN", "RETURN1") or (i.name == "RETURN" and i.b != 2):
             return None
@@ -226,7 +266,8 @@ def windows(p: Prototype, ssa: SSA) -> Iterator[Window]:
         # register numbers so independent instances can match within a function.
         defs = ",".join(f"{kind}@{reg - base}" for _, reg, kind in inputs)
         uses = ",".join(str(reg - base) for reg in reads)
-        key = f"{defs} {name}({uses})->{dest - base}"
+        output = str(dest - base) if dest >= 0 else "none"
+        key = f"{defs} {name}({uses})->{output}"
         yield Window(
             key,
             pc,

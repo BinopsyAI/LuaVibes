@@ -15,6 +15,9 @@ def test_validation_report_pins_executable_inputs() -> None:
     for path in (
         "src/luadec/cli.py",
         "src/luadec/inspection/explorer.js",
+        "src/luadec/patterns/browser.html",
+        "src/luadec/patterns/browser.css",
+        "src/luadec/patterns/browser.js",
         "src/luadec/patterns/catalog.json",
         "src/luadec/patterns/programs.json",
         "src/luadec/patterns/rules.json",

@@ -42,6 +42,7 @@ DECISIONS = {
     "restore-comparison": "Use the reversed comparison spelling to preserve evaluation order.",
     "literal-operation": "Keep the operator that the compiler emitted between literals.",
     "preserve-key": "Keep the bracketed key access observed in the compiler pair.",
+    "function-declaration": "Use a function declaration for a single global store.",
     "immutable-capture": "Capture the immutable binding directly without a snapshot wrapper.",
 }
 AMBIGUOUS = frozenset(("fold", "field", "add-negative"))

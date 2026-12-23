@@ -39,12 +39,12 @@ def parser() -> argparse.ArgumentParser:
         "input", type=Path, nargs="?", help="chunk, container, directory or - for standard input"
     )
     mode = p.add_mutually_exclusive_group()
-    mode.add_argument(
+    p.add_argument(
         "--pattern-catalog",
         nargs="?",
         const="",
         metavar="PROBE",
-        help="list compiler profiles or show native listings for a probe, prefix or topic",
+        help="list compiler profiles or compare probes, optionally with --html",
     )
     p.add_argument(
         "--pattern-profile",
@@ -803,23 +803,44 @@ def main(argv: list[str] | None = None) -> int:
     args = cli.parse_args(argv)
     if args.pattern_catalog is not None:
         allowed = {"output", "json", "pattern_catalog", "pattern_profile"}
+        if args.mode == "html":
+            allowed.add("mode")
+            if args.json:
+                cli.error("choose --html or --json for the pattern catalog")
         if any(
             key not in allowed and val != cli.get_default(key) for key, val in vars(args).items()
         ):
-            cli.error("--pattern-catalog accepts a probe, --pattern-profile, --json and -o")
-        try:
-            catalog = pattern_catalog(args.pattern_catalog, profile=args.pattern_profile)
-            result = (
-                json.dumps(catalog, indent=2, allow_nan=False)
-                if args.json
-                else catalog_text(catalog)
+            cli.error(
+                "--pattern-catalog accepts a probe, --pattern-profile, --html or --json and -o"
             )
+        try:
+            if args.mode == "html":
+                from .patterns.browser import pattern_browser
+
+                result = pattern_browser(args.pattern_catalog, profile=args.pattern_profile)
+            else:
+                catalog = pattern_catalog(args.pattern_catalog, profile=args.pattern_profile)
+                result = (
+                    json.dumps(catalog, indent=2, allow_nan=False)
+                    if args.json
+                    else catalog_text(catalog)
+                )
             output = None if args.output == Path("-") else args.output
             if output:
                 root = Path(__file__).parent / "patterns"
                 _protect(
                     output,
-                    tuple(root / name for name in ("catalog.json", "rules.json", "programs.json")),
+                    tuple(
+                        root / name
+                        for name in (
+                            "catalog.json",
+                            "rules.json",
+                            "programs.json",
+                            "browser.html",
+                            "browser.css",
+                            "browser.js",
+                        )
+                    ),
                 )
             _output(output, result, Path(__file__))
             return 0

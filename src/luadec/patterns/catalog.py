@@ -53,7 +53,9 @@ def examples(keys: set[str]) -> Record:
     return {k: dict(_catalog()["examples"][k]) for k in sorted(keys)}
 
 
-def pattern_catalog(query: str = "", *, profile: str | None = None) -> Record:
+def pattern_catalog(
+    query: str = "", *, profile: str | None = None, include_programs: bool = False
+) -> Record:
     """Browse profiles or compare a named probe, topic or dotted prefix across builds."""
     data = _catalog()
     profiles = policy()["profiles"]
@@ -94,7 +96,7 @@ def pattern_catalog(query: str = "", *, profile: str | None = None) -> Record:
         topics=dict(sorted(Counter(p["topic"] for p in probes.values()).items())),
         probes=probes,
     )
-    if not query:
+    if not query and not include_programs:
         return out
     results = []
     wanted: set[str] = set()

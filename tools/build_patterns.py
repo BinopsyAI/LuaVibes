@@ -24,8 +24,9 @@ from luadec.jit.lower import IR_TABLE as jit_table
 from luadec.jit.lower import lower as lower_jit
 from luadec.luau.lower import IR_TABLE as luau_table
 from luadec.luau.lower import lower as lower_luau
-from luadec.opcodes.tables import COMPARE
+from luadec.opcodes.tables import BINARY, COMPARE, STACK_COMPARE, UNARY
 from luadec.patterns.features import features
+from luadec.patterns.policy import Rule
 from luadec.patterns.signatures import decoded, fingerprint, profile
 from luadec.patterns.windows import copied_values, windows
 from luadec.stack.lower import IR_TABLE as stack_table
@@ -33,7 +34,7 @@ from luadec.stack.lower import lower as lower_stack
 
 DEST = ROOT / "src/luadec/patterns"
 Record = dict[str, Any]
-Action = tuple[int, bool, bool, bool, bool, bool]
+Action = Rule
 
 
 @dataclass(slots=True)
@@ -96,14 +97,32 @@ def training(c: Chunk, example: Probe) -> tuple[str, Action] | None:
     elif c.is_luau:
         c, table = lower_luau(c), luau_table
     ssa = analyze(c.main, c.version, table, header=c.header)
-    candidates = []
-    for span in windows(c.main, ssa):
-        i = ssa.cfg.code[span.pc]
-        if (i.semantic == "RETURN") == (example.operator == ""):
-            candidates.append(span)
-    if len(candidates) != 1:
+    # A complex operand can itself have matching subexpressions.
+    # Label only the consumer representing the operation under study.
+    operator = example.operator
+    if operator == "function":
+        consumers = {"SETGLOBAL", "SETTABUP"}
+    elif operator == "invoke":
+        consumers = {"MOVE"}
+    elif operator == "":
+        consumers = {"RETURN"}
+    elif operator in (".", "[]"):
+        consumers = {"GETTABLE"}
+    elif example.topic == "unary":
+        consumers = set(UNARY)
+    elif operator in BINARY.values():
+        consumers = set(BINARY)
+    else:
+        consumers = set(COMPARE) | set(STACK_COMPARE)
+    anchors = [i.pc for i in ssa.cfg.code if i.semantic in consumers]
+    if not anchors:
         return None
-    w = candidates[0]
+    w = next((v for v in windows(c.main, ssa) if v.pc == anchors[-1]), None)
+    if w is None and not operator:
+        # Skip the compiler's implicit empty return after the explicit one.
+        w = next((v for v in windows(c.main, ssa) if v.pc in anchors), None)
+    if w is None:
+        return None
     op = ssa.cfg.code[w.pc]
     # Only source expressions with two ordered producers can demonstrate
     # reversal. Never derive a complement such as not (a < b) -> a >= b.
@@ -124,11 +143,18 @@ def training(c: Chunk, example: Probe) -> tuple[str, Action] | None:
         and (not w.reversed or reverse)
         and ssa.cfg.code[w.definitions[0]].name in ("GETGLOBAL", "GETTABUP")
         and ssa.cfg.code[w.definitions[1]].name in ("GETGLOBAL", "GETTABUP", "CALL")
-        and example.operator != "[]"
+        and (example.operator != "[]" or op.semantic == "GETTABLE")
     )
     brackets = example.operator == "[]" and example.name == "constructor.key"
     literal = example.topic == "literal-arithmetic" and bound == 0
-    return w.key, (bound, reverse, ordered, brackets, literal, False)
+    return w.key, Rule(
+        bound=bound,
+        reverse=reverse,
+        ordered=ordered,
+        brackets=brackets,
+        literal=literal,
+        definition=operator == "function" and bound == 0,
+    )
 
 
 def _trace(c: Chunk) -> Record:
@@ -196,7 +222,7 @@ def mine(compiler: Compiler) -> Run:
     for positive, negative in copy_pairs.items():
         for sig in sorted(copies.get(positive, set()) - copies.get(negative, set())):
             run.votes.setdefault(sig, []).append(
-                ((0, False, False, False, False, True), by_name[positive], by_name[negative])
+                (Rule(direct=True), by_name[positive], by_name[negative])
             )
     for kind, source, contrast, tag, collision in CONTROLS:
         if source not in observed or contrast not in observed:
@@ -211,7 +237,7 @@ def mine(compiler: Compiler) -> Run:
         key = by_name[example.name]
         prefix, _, choice = example.name.rpartition(".")
         others = {"call": ("adjust", "save"), "constructor": ("field", "key")}.get(
-            prefix, ("direct", "first", "both")
+            prefix, ("direct", "first", "both", "converse")
         )
         # Keep even a negative vote. If different allocations yield the
         # same signature, the signature cannot be used to choose between them.
@@ -266,13 +292,17 @@ def combine(runs: Iterator[Run]) -> tuple[bytes, bytes, bytes, Record]:
     traces: Record = {}
     examples: Record = {}
     observations = 0
-    for run in runs:
+    for n, run in enumerate(runs, 1):
+        if n % 25 == 0:
+            print(n, "configurations compiled", flush=True)
         if run.name in producers:
             raise ValueError("duplicate producer")
         for k, v in run.examples.items():
             if examples.setdefault(k, v) != v:
                 raise ValueError("probe key collision")
-        traces.update(run.traces)
+        for sha, trace in run.traces.items():
+            if traces.setdefault(sha, trace) != trace:
+                raise ValueError(f"inconsistent native listing for program {sha}")
         observations += len(run.programs)
         producers[run.name] = run.producer | {"series": _intern(series, run.programs)}
         for sig, signal in run.signals.items():
@@ -297,9 +327,10 @@ def combine(runs: Iterator[Run]) -> tuple[bytes, bytes, bytes, Record]:
                 continue
             action = actions.pop()
             proof = sorted({(positive, negative) for _, positive, negative in votes if negative})
-            if not any(action) or not proof:
+            if action == Rule() or not proof:
                 continue
-            rules[key] = [*action, *proof[0]]
+            rules[key] = {k: v for k, v in asdict(action).items() if v}
+            rules[key].update(probe=proof[0][0], contrast=proof[0][1])
         profiles[label] = dict(
             rules=_intern(sets, rules),
             count=len(rules),

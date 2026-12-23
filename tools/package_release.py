@@ -16,7 +16,7 @@ from research_catalog import inventory, render
 from targets import ARTIFACTS, RELEASES, ROOT, TARGETS, digest
 from validate import check_installation, runtime_digest, runtime_files, source_hashes, trusted
 
-from luadec import __version__
+from luadec import __version__, pattern_browser
 
 DIST = ROOT / "dist"
 PREFIX = f"luadec-{__version__}"
@@ -109,6 +109,7 @@ Open example.html in a browser for the offline explorer. See docs/inspection.md
 for graphs, references, symbol export and function selection. See docs/patterns.md
 for compiler evidence and alternative source forms, docs/assembly.md
 for byte-preserving listings and docs/versions.md for historical and Luau formats.
+Open {PREFIX}-patterns.html to compare compiler configurations and source forms.
 Open {PREFIX}-research.html to search the project survey offline. Its external
 links lead to source hosts when selected. The reference archives and private
 inputs are excluded from this distribution.
@@ -214,7 +215,9 @@ def main() -> None:
     check_packages(wheel, sdist, revision)
     library = DIST / f"{PREFIX}-research.html"
     library.write_text(render(inventory()), encoding="utf-8")
-    products = [wheel, sdist, pack("lua", False), pack("python", True), library]
+    patterns = DIST / f"{PREFIX}-patterns.html"
+    patterns.write_text(pattern_browser() + "\n", encoding="utf-8")
+    products = [wheel, sdist, pack("lua", False), pack("python", True), library, patterns]
     samples = DIST / f"{PREFIX}-edge-cases.zip"
     if samples.exists():
         if samples.with_suffix(".zip.sha256").read_text().split()[0] != digest(samples):
