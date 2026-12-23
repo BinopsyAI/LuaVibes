@@ -9,6 +9,7 @@ from typing import Any
 from ..chunk.prototype import Chunk, Prototype
 from ..errors import ReconstructionError
 from .ast import Statement
+from .hints import NameHint
 from .lift import Lifter
 
 
@@ -36,6 +37,7 @@ class Reconstruction:
     function: str = "main"
     captures: tuple[str, ...] = ()
     capture_table: bool = False
+    inferred_names: tuple[NameHint, ...] = ()
 
     def require_strict(self) -> None:
         warnings = [str(d) for d in self.diagnostics if d.severity == "warning"]

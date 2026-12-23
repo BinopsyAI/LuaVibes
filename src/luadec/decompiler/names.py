@@ -45,6 +45,9 @@ class Names:
         self.scopes: dict[str, tuple[int, int]] = {}
         self.starts: dict[tuple[int, int], str] = {}
         self.ssa = ssa
+        # Preserve the original declaration ordering when a register gets
+        # a display hint. Alphabetizing hints would change assigned slots.
+        self.declaration_order: dict[str, str] = {}
 
         # All incoming operands of a phi and the resulting value share storage.
         parent: dict[Value, Value] = {}

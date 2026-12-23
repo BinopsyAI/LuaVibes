@@ -145,6 +145,11 @@
     const main=panel(details);
     element("div","name",row.name,main);
     element("p","muted",row.comment||"No resolved operands",main);
+    for(const hint of doc.hints.filter(v=>v.function===frame.path&&v.pc===pc)){
+      const section=panel(details,"Suggested name");
+      pair(section,"R"+hint.register,hint.name);
+      element("p","muted",hint.reason,section);
+    }
     const loc=panel(details,"Location");
     pair(loc,"Offset",hex(row.offset));
     pair(loc,"Source line",row.line);
@@ -311,6 +316,15 @@
     const t=table("",["Origin","Slot","Identifier","PC span","Used at"]);
     for(const item of items){
       const tr=t.insertRow();
+      if(item.reason){
+        pick(tr,item.pc);
+        cell(tr,"Inferred","comment");
+        cell(tr,"R"+item.register,"mn");
+        cell(tr,item.name,"value");
+        pcCell(tr,item.pc);
+        cell(tr,item.reason,"comment");
+        continue;
+      }
       if(item.start_pc && item.start_pc<=frame.rows.length)pick(tr,item.start_pc);
       cell(tr,item.id?"SSA":doc.symbols?"Metadata¹":"Recorded","comment");
       cell(tr,item.register!==undefined?"R"+item.register:"–","mn");
@@ -394,7 +408,7 @@
       Flow:[frame.flow?.blocks||[],flow,"blocks",block[pc]],
       Constants:[frame.pool,constants,"constants"],
       Calls:[frame.calls,calls,"calls",frame.calls.find(x=>x.pc===pc)],
-      Locals:[[...(frame.scopes?.locals||[]),...(frame.scopes?.events||[]),...(frame.scopes?.values||[])],locals,"records"],
+      Locals:[[...doc.hints.filter(v=>v.function===frame.path),...(frame.scopes?.locals||[]),...(frame.scopes?.events||[]),...(frame.scopes?.values||[])],locals,"records"],
     };
     const [all,display,noun,anchor]=sets[tab];
     get("query").placeholder=tab==="Constants"?"Filter values, hex or slots":"Filter "+noun;
@@ -451,8 +465,9 @@
     element("h3","","Chunk SHA-256",file);
     element("div","hash",doc.sha256,file);
   }
-  if(doc.warnings.length||doc.symbols){
+  if(doc.hints.length||doc.warnings.length||doc.symbols){
     get("notice").textContent=(doc.symbols?"¹ Imported names and positions are candidates. ":"")+
+      (doc.hints.length?plural(doc.hints.length,"label")+" inferred from bytecode. See Locals for the evidence. ":"")+
       (doc.warnings.length?doc.warnings[0].message+" See File details.":"");
     get("notice").hidden=false;
   }

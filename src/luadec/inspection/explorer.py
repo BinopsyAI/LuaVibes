@@ -31,20 +31,24 @@ def _display(item: Record) -> str:
     return json.dumps(detail, ensure_ascii=True, separators=(", ", ": "))
 
 
-def _model(chunk: Chunk, table: OpcodeTable | None, function: str | None, name: str) -> Record:
+def _model(
+    chunk: Chunk, table: OpcodeTable | None, function: str | None, name: str, infer_names: bool
+) -> Record:
     data = native(chunk, function=function, table=table)
     frames = functions(chunk, function=function)["functions"]
     warnings = []
     lines: dict[str, list[Record]] = defaultdict(list)
     reason = ""
     source = None
+    hints = []
     if chunk.inspection_only:
         reason = (
             f"Native listings are available for {chunk.version}. This format has no source emitter."
         )
     else:
         try:
-            recovered = reconstruct(chunk, function=function, table=table)
+            recovered = reconstruct(chunk, function=function, table=table, infer_names=infer_names)
+            hints = [asdict(h) for h in recovered.inferred_names]
             warnings = [asdict(d) for d in recovered.diagnostics if d.severity != "info"]
             source = recovered.source + "\n"
             if recovered.source_map:
@@ -124,16 +128,22 @@ def _model(chunk: Chunk, table: OpcodeTable | None, function: str | None, name: 
         sha256=chunk.sha256,
         frames=frames,
         warnings=warnings,
+        hints=hints,
         reason=reason,
         source=source,
     )
 
 
 def explorer(
-    chunk: Chunk, *, function: str | None = None, table: OpcodeTable | None = None, name: str = ""
+    chunk: Chunk,
+    *,
+    function: str | None = None,
+    table: OpcodeTable | None = None,
+    name: str = "",
+    infer_names: bool = False,
 ) -> str:
     """Generate HTML that needs no server, external assets, JavaScript library or Lua VM."""
-    model = _model(chunk, table, function, name)
+    model = _model(chunk, table, function, name, infer_names)
     data = json.dumps(model, allow_nan=False, ensure_ascii=True, separators=(",", ":"))
     data = data.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
     assets = files("luadec.inspection")

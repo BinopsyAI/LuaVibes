@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import asdict, replace
 
 from ..analysis import analyze
 from ..chunk.prototype import Chunk, Prototype
@@ -12,6 +12,7 @@ from ..inspection.selection import resolve
 from ..literals import global_identifier, identifier
 from ..opcodes import OpcodeTable, instructions
 from .ast import Expr, Statement, render
+from .hints import NameHint, suggestions
 from .iterators import restore_initializers
 from .lift import Lifter
 from .names import ChunkNames, Names
@@ -159,7 +160,11 @@ def _references(expressions: tuple[Expr, ...]) -> set[str]:
 
 
 def _declare(
-    items: list[Statement], allowed: set[str], declared: set[str], jumps: bool
+    items: list[Statement],
+    allowed: set[str],
+    declared: set[str],
+    jumps: bool,
+    order: dict[str, str],
 ) -> list[str]:
     used: set[str] = set()
     for s in items:
@@ -179,7 +184,7 @@ def _declare(
         used.update(_references(s.lhs) | reads)
         nested = _nested_names(s.body) | _nested_names(s.other)
         used.update(nested - s.locals)
-    return sorted((used & allowed) - declared)
+    return sorted((used & allowed) - declared, key=lambda key: order.get(key, key))
 
 
 def _nested_names(items: list[Statement]) -> set[str]:
@@ -190,7 +195,7 @@ def _nested_names(items: list[Statement]) -> set[str]:
     return refs
 
 
-def _declare_loops(items: list[Statement], jumps: bool) -> None:
+def _declare_loops(items: list[Statement], jumps: bool, order: dict[str, str]) -> None:
     for s in items:
         if s.locals:
             declared = {x.text for x in s.lhs}
@@ -199,13 +204,13 @@ def _declare_loops(items: list[Statement], jumps: bool) -> None:
             if s.body and s.body[0].local and s.body[0].pc == s.pc:
                 declared.update(x.text for x in s.body[0].lhs)
                 pos = 1
-            local = _declare(s.body, s.locals, declared, jumps)
+            local = _declare(s.body, s.locals, declared, jumps, order)
             if local:
                 s.body.insert(
                     pos, Statement("raw", s.pc, rhs=(Expr("raw", "local " + ", ".join(local)),))
                 )
-        _declare_loops(s.body, jumps)
-        _declare_loops(s.other, jumps)
+        _declare_loops(s.body, jumps, order)
+        _declare_loops(s.other, jumps, order)
 
 
 def _declarations(items: list[Statement], lift: Lifter, jumps: bool) -> list[str]:
@@ -250,8 +255,14 @@ def _declarations(items: list[Statement], lift: Lifter, jumps: bool) -> list[str
                 "end",
             ]
         )
-    _declare_loops(items, jumps)
-    top = _declare(items, set(lift.names.regs) | set(lift.names.scopes), declared, jumps)
+    _declare_loops(items, jumps, lift.names.declaration_order)
+    top = _declare(
+        items,
+        set(lift.names.regs) | set(lift.names.scopes),
+        declared,
+        jumps,
+        lift.names.declaration_order,
+    )
     if top:
         prelude.append("local " + ", ".join(top))
     return prelude
@@ -264,10 +275,17 @@ def decompile(
     annotate: bool = False,
     strict: bool = False,
     function: str | None = None,
+    infer_names: bool = False,
 ) -> str:
     """Return recovered source. For line origins and caveats use reconstruct()."""
     return reconstruct(
-        chunk, table=table, annotate=annotate, strict=strict, source_map=False, function=function
+        chunk,
+        table=table,
+        annotate=annotate,
+        strict=strict,
+        source_map=False,
+        function=function,
+        infer_names=infer_names,
     ).source
 
 
@@ -279,6 +297,7 @@ def reconstruct(
     strict: bool = False,
     source_map: bool = True,
     function: str | None = None,
+    infer_names: bool = False,
 ) -> Reconstruction:
     """Reconstruct source and optional native PC mappings, without running a VM."""
     if chunk.inspection_only:
@@ -291,6 +310,7 @@ def reconstruct(
     original = chunk
     issues: list[Diagnostic] = []
     frames: dict[str, list[Origin]] = {}
+    hints: list[NameHint] = []
     helpers: set[str] = set()
     wrapped: set[str] = set()
     missing = (
@@ -408,13 +428,29 @@ def reconstruct(
 
     paths = {id(p): path for path, p in chunk.main.walk()}
 
-    def emit(p: Prototype, bindings: list[str], occupied: set[str], depth: int) -> str:
+    def emit(
+        p: Prototype,
+        bindings: list[str],
+        occupied: set[str],
+        depth: int,
+        previous: dict[str, str] | None = None,
+    ) -> str:
         path = paths[id(p)]
         ssa = analyze(p, version, table, header=chunk.header)
         # A nested local may shadow an unrelated local, but never one
         # referenced as an upvalue or a 5.1 bare global.
         bound_names = {name.partition("[")[0] for name in bindings}
+        # A child that uses a renamed upvalue must still reserve the old
+        # placeholder. Otherwise a child register can lose its collision
+        # suffix, changing the order of hoisted declarations there.
+        inherited = {key: old for key, old in (previous or {}).items() if key in bound_names}
+        bound_names.update(inherited.values())
         names = Names(p, ssa, scope, bound_names, depth)
+        proposals = suggestions(p, ssa) if infer_names else {}
+        for reg, (suggestion, _, _) in proposals.items():
+            proposed = names.allocate(suggestion)
+            names.declaration_order[proposed] = names.regs[reg]
+            names.regs[reg] = proposed
         lift = Lifter(
             p,
             ssa,
@@ -422,7 +458,13 @@ def reconstruct(
             chunk.header.variant,
             names,
             bindings,
-            lambda child, bound, used: emit(child, bound, used | occupied, depth + 1),
+            lambda child, bound, used: emit(
+                child,
+                bound,
+                used | occupied,
+                depth + 1,
+                inherited | names.declaration_order if infer_names else None,
+            ),
         )
         lift.outer_names = occupied
         flat = lift.run()
@@ -443,6 +485,13 @@ def reconstruct(
         items = struct.run()
         struct.labels = simplify(items, lift.volatile, set(names.scopes))
         _loop_variables(items, lift)
+        if proposals:
+            used = _nested_names(items)
+            origin = root + luau_paths.get(path, path)[4:]
+            for reg, (_, pc, reason) in proposals.items():
+                label = names.regs[reg]
+                if label in used:
+                    hints.append(NameHint(origin, reg, label, native(p, pc) + 1, reason))
         params = names.params[: p.params]
         if p.flags & (3 if version == "5.5" else 2 if version == "5.1" else 1):
             params.append("..." + (names.params[p.params] if lift.vararg_name else ""))
@@ -561,6 +610,8 @@ def reconstruct(
                 )
             rows = annotations + rows
     result_map = make_map(original, text, rows, issues, root=root) if source_map else None
+    if infer_names and result_map is not None:
+        result_map["inferred_names"] = [asdict(h) for h in hints]
     if standalone and result_map is not None:
         result_map.update(
             selected_function=root, capture_parameters=parameters, capture_table=capture_table
@@ -581,6 +632,7 @@ def reconstruct(
         root,
         tuple(parameters),
         capture_table,
+        tuple(hints),
     )
     if strict:
         outcome.require_strict()

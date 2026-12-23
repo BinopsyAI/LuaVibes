@@ -158,6 +158,11 @@ def parser() -> argparse.ArgumentParser:
         help="borrow names and lines from matching bytecode, a JSON map or map directory",
     )
     p.add_argument(
+        "--infer-names",
+        action="store_true",
+        help="suggest labels for unnamed slots from imports, fields and def-use evidence",
+    )
+    p.add_argument(
         "--strict",
         action="store_true",
         help="decline uncertain reconstruction and require exact results when verifying",
@@ -484,7 +489,15 @@ class _Run:
             annotate=a.annotate,
             source_map=bool(a.source_map or a.verify),
             function=a.function,
+            infer_names=a.infer_names,
         )
+        if a.infer_names:
+            receipt["inferred_names"] = [asdict(h) for h in result.inferred_names]
+            if result.inferred_names:
+                print(
+                    f"luadec: {len(result.inferred_names)} labels inferred from bytecode",
+                    file=sys.stderr,
+                )
         if result.function != "main":
             receipt["selected_function"] = result.function
             receipt["capture_parameters"] = list(result.captures)
@@ -671,7 +684,13 @@ def _process(
                 if mode == "extract":
                     result = bytes(data[item.offset : item.offset + item.length])
                 elif mode == "html":
-                    result = explorer(chunk, table=table, function=args.function, name=path.name)
+                    result = explorer(
+                        chunk,
+                        table=table,
+                        function=args.function,
+                        name=path.name,
+                        infer_names=args.infer_names,
+                    )
                 elif mode == "assembly":
                     result = render_assembly(data, chunk, table)
                 elif mode == "dis":
@@ -784,6 +803,7 @@ def main(argv: list[str] | None = None) -> int:
                     or args.annotate
                     or args.source_map
                     or args.strict
+                    or args.infer_names
                 )
                 else "dis"
             )
@@ -800,6 +820,8 @@ def main(argv: list[str] | None = None) -> int:
         and args.mode not in commands.SUFFIXES
     ):
         cli.error("--no-children requires a prototype inspection mode")
+    if args.infer_names and not dec and args.mode != "html":
+        cli.error("--infer-names requires source or HTML output")
     if not dec and (args.source_map or args.strict or args.verify):
         cli.error("--source-map, --strict and --verify require source reconstruction")
     if args.symbols and (metadata or (args.extract and not args.mode)):

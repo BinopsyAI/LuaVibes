@@ -124,7 +124,7 @@ def _propagate(p: Prototype, ssa: SSA, captured: set[int], header: Header | None
                 constants[value] = bool(i.b) if n == "LOADBOOL" else n == "LOADTRUE"
             elif n == "MOVE":
                 copies[ssa.reads[pc][i.b]].append(value)
-            elif n == "JMP" and pc and ssa.cfg.code[pc - 1].name == "TESTSET":
+            elif n == "JMP" and pc and ssa.cfg.code[pc - 1].test_copy:
                 copies[ssa.reads[pc][ssa.cfg.code[pc - 1].b]].append(value)
             elif i.semantic in FOLDABLE:
                 for arg in ssa.reads[pc].values():
