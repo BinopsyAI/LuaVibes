@@ -156,3 +156,43 @@ def test_recursive_report_protects_plain_input(tmp_path: Path, binary: bytes) ->
         opts = [flag, str(original)] if flag == "--verify-report" else [flag, "-o", str(original)]
         assert main(["--recursive", str(tmp_path), "--json", *opts]) == 1
         assert original.read_text() == "return 42"
+
+
+def test_separate_recursive_map_tree_reserves_directories(tmp_path: Path, binary: bytes) -> None:
+    source, out, maps = (tmp_path / name for name in ("inputs", "programs", "maps"))
+    nested = source / "foo.lua.map.json"
+    nested.mkdir(parents=True)
+    (source / "foo").write_bytes(binary)
+    (nested / "inner.luac").write_bytes(binary)
+    for _ in range(2):
+        assert main(["--recursive", str(source), "--source-map", str(maps), "-o", str(out)]) == 0
+        outputs = sorted(p.relative_to(out) for p in out.rglob("*.lua") if p.is_file())
+        assert outputs == [Path("foo.2.lua"), Path("foo.lua.map.json/inner.lua")]
+        for rel in outputs:
+            trace = json.loads((maps / (str(rel) + ".map.json")).read_bytes())
+            assert trace["source_sha256"] == hashlib.sha256((out / rel).read_bytes()).hexdigest()
+
+
+def test_nested_verification_report_cannot_clobber_files(
+    tmp_path: Path, binary: bytes, capsys
+) -> None:
+    path = tmp_path / "input.luac"
+    path.write_bytes(binary)
+    source = tmp_path / "original.lua"
+    sidecar = tmp_path / "original.json"
+    source.write_text("keep source")
+    sidecar.write_text("keep map")
+    for parent in (source, sidecar):
+        report = parent / "report.json"
+        args = [
+            str(path),
+            "-o",
+            str(source),
+            "--source-map",
+            str(sidecar),
+            "--verify-report",
+            str(report),
+        ]
+        assert main(args) == 1
+        assert "overlap" in capsys.readouterr().err
+        assert source.read_text() == "keep source" and sidecar.read_text() == "keep map"

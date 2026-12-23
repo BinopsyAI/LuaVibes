@@ -370,11 +370,14 @@ class _Batch:
         self.occupied: set[Path] = set()
         # Each input may produce a directory of embedded chunks.
         # Reserve those names and every parent needed by nested inputs.
-        for path in paths:
-            dest = output / path.relative_to(source)
-            while dest != output and dest not in self.occupied:
-                self.occupied.add(dest)
-                dest = dest.parent
+        for root in {output, map_root}:
+            if root is None:
+                continue
+            for path in paths:
+                dest = root / path.relative_to(source)
+                while dest != root and dest not in self.occupied:
+                    self.occupied.add(dest)
+                    dest = dest.parent
 
     def destination(self, output: Path, suffix: str) -> Path:
         def destinations(p: Path) -> set[Path]:
@@ -467,12 +470,18 @@ class _Run:
         if self.args.verify_report:
             try:
                 _protect(self.args.verify_report, tuple(paths) + ((ref,) if ref else ()))
+                report = self.args.verify_report.resolve()
+                for concrete in paths:
+                    file = concrete.resolve()
+                    if report in file.parents or file in report.parents:
+                        raise LuaError("verification report and output file paths overlap")
             except LuaError:
                 self.report_blocked = True
                 raise
         if len(paths) == 2:
             _protect(paths[0], (paths[1],))
-            if paths[0] in paths[1].parents or paths[1] in paths[0].parents:
+            first, second = paths[0].resolve(), paths[1].resolve()
+            if first in second.parents or second in first.parents:
                 raise LuaError("source and source map paths overlap")
         for p in paths:
             _protect(p, forbidden)
