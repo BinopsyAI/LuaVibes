@@ -26,7 +26,9 @@ python tools/check_legacy.py --all
 python tools/check_legacy_sources.py
 python tools/build_luau.py --test-vm
 python tools/check_luau.py
-python tools/check_luau_behavior.py --seeds 50
+python tools/check_luau_behavior.py --seeds 70
+python tools/build_patterns.py --check
+python tools/check_patterns.py --all --training
 python tools/check_community.py
 python tools/check_inspection.py --all
 python tools/make_edge_pack.py
@@ -73,6 +75,12 @@ This gives 5,124 runtime comparisons and 35,868 target analyses. Each comparison
 
 An output can compile while omitting a function or moving an observable operation. The register-pressure cases explicitly compare the child function count and retain an otherwise unreachable string. The loop and boolean cases record calls in order. Wide assignments use up to 195 results, nil holes, and a counter that must be incremented exactly once. Additional probes cover 200 parameters and closures at the 60 or 255 upvalue limit. The large-input probe also checks the returned values at batch boundaries. The bytecode-only corpus lets these checks run independently of any user files.
 
+## Compiler-derived patterns
+
+`tools/build_patterns.py --check` repeats the controlled compilations and compares all three packaged resources byte for byte. The generator uses locally verified compiler builds. It requires the complete installation, including the patch releases, historical builders, dialects, cross targets and Luau profiles. See the [pattern guide](patterns.md) for the fingerprint contents and treatment of collisions.
+
+`tools/check_patterns.py --all --training` runs separate comparisons for the calibration examples and independent source cases. It recompiles both baseline and pattern-guided source with the same producer. A lost exact result or an unsuccessful comparison fails the gate. Inspection-only cases are counted separately. The behavior comparisons execute only short local examples from `tools/pattern_cases.py` and their reconstructions. The tool checks that its portable fixtures reproduce the bytes in `tests/fixtures/compiler-patterns.json`. It saves the counts, option profiles and source digests in `artifacts/validation/patterns.json`.
+
 ## Recovery checks
 
 `python tools/check_recovery.py` checks the architecture fixtures. Add `--dialects` after building the optional compilers and `--matrix` after the full matrix run. The complete set covers 822 inputs, checks both plain and annotated maps and validates their offsets and line tables. The debug pairs are tested as both a binary reference and a serialized symbol map. The report separates exact and structural comparisons and strict refusals. The target workers also check source-map digests for every producer and consumer pair.
@@ -89,7 +97,7 @@ The [version guide](versions.md) describes the separate reference toolchains and
 
 `tools/check_legacy_sources.py` submits only text to the matching compilers. It checks 240 source entries from the [official releases](https://www.lua.org/ftp/) and [lua4dec tests](https://github.com/styinx/lua4dec/tree/51c6e775d573d0cffec79a9c69459bec914d6570/tests/scripts) under 510 configurations. The first screen included 514 configurations. The 2.4 and 2.5 compilers stopped while recompiling one example in debug mode. Both copies of that file are excluded from the repeatable gate in all modes. The gate records those exclusions in its JSON. No downloaded example or resulting program is executed.
 
-`tools/check_luau_behavior.py` uses fixed examples and six source generators across 14 Luau revisions and four debug and optimization configurations. It compiles both source texts on the same 0.751 test runtime and compares their traces. Original dumps from previous language versions are never loaded into that VM.
+`tools/check_luau_behavior.py` uses fixed examples and six source generators across 14 Luau revisions and four debug and optimization configurations. It compiles both source texts on the same 0.751 test runtime using the same optimization, debug and coverage settings, then compares their traces. Original dumps from previous language versions are never loaded into that VM.
 
 ## Public-language examples
 
@@ -106,7 +114,7 @@ The [version guide](versions.md) describes the separate reference toolchains and
 
 The [edge-case walkthrough](edge-cases.md) identifies individual instruction sequences, expected outputs and failure modes.
 
-After running the build and release checks above, `python tools/make_edge_pack.py` assembles `dist/luadec-0.4.0-edge-cases.zip`. It pairs each compiled input with a source fixture, an instruction listing, recovered Lua and the output of the original program. It verifies those outputs against the recompiled source before packaging. Its TSV index maps each case name to its directory and records compiler configuration, byte order, format, size and SHA-256.
+After running the build and release checks above, `python tools/make_edge_pack.py` assembles `dist/luadec-0.5.0-edge-cases.zip`. It pairs each compiled input with a source fixture, an instruction listing, recovered Lua and the output of the original program. It verifies those outputs against the recompiled source before packaging. Its TSV index maps each case name to its directory and records compiler configuration, byte order, format, size and SHA-256.
 
 The collection uses 30 x86-64 Lua releases, 30 additional PUC-Lua architecture/version combinations, seven LuaJIT configurations, two LNUM layouts and one synthetic compact header. The count is per producer and debug setting. Multiple compilers can emit identical bytes. The source comes from reviewed fixtures and fixed generators. No external firmware is included.
 

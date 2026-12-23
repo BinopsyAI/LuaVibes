@@ -16,6 +16,12 @@ luadec tests/fixtures/chunks/ppc64-5.5-strip.luac \
 
 Inspect `check.json` before using the source. A `structural` result means the output compiled and passed the listed structural checks. Use `--strict --verify` if you require the executable fields to match exactly. Use `-d --json` on the original input to inspect a disputed instruction.
 
+## Compiler evidence
+
+The emitter checks the packaged [compiler patterns](patterns.md) by default. `--patterns --json` displays matching evidence and the examples behind it. `--no-patterns` disables those choices for a baseline. The ordinary correctness rules for grammar, captures, effects and result counts still apply in both modes.
+
+A source map can include `compiler_profile`, `pattern_evidence` and `pattern_conflicts`. A decision records the original function and native PC range, a normalized operand signature, an action, and the identifiers of two compiler examples. A conflict records incompatible observations for the same layout. It cannot activate a rewrite. The verifier uses the matching rendering when restoring helper information from raw source text.
+
 ## Importing symbols
 
 `--symbols PATH` accepts a matching unstripped dump, a JSON map or a directory of maps. It works with source recovery, `-d` and `--ssa-dump`. The original bytecode and its stripped status are preserved. Names may be sanitized, renamed to avoid collisions or replaced by temporaries.
@@ -88,7 +94,7 @@ Line numbers, local names, error messages and stack traces may change. If an app
 
 `--function main.0` preserves all child bodies needed by that function. An exported function with upvalues takes the values through a separate factory. The source map retains the original path and offset. The verifier checks the recompiled child inside that factory. A match says nothing about the original captured values. `--infer-names` can annotate an unnamed slot with a candidate derived from local def-use evidence. In the source map, `inferred_names` is separate from imported debug metadata. See [function selection and inspection](inspection.md).
 
-The `--luau --dec` source backend uses the original dump's PC positions and matches the language revision for compiler checks. It can introduce aliases for `table.pack` and `table.unpack` to preserve open results across a delayed function lookup. The standard-helper warning and strict refusal apply. For a Luau comparison, an unused numeric initializer may disappear if it has no data-flow use, capture or other live reference. This is recorded as `unused_number_loads`. The exact grade still requires native field equality. See [versions and limits](versions.md).
+The `--luau --dec` source backend uses the original dump's PC positions and matches the language revision for compiler checks. It can introduce aliases for `table.pack` and `table.unpack` to preserve open results across a delayed function lookup. When several Luau creation sites reference the same captured closure constant, a generated factory can use `rawequal` to compare snapshots. The first instance is cached. A different capture produces a new instance. The standard-helper warning and strict refusal apply. For a Luau comparison, an unused numeric initializer may disappear if it has no data-flow use, capture or other live reference. This is recorded as `unused_number_loads`. The exact grade still requires native field equality. See [versions and limits](versions.md).
 
 ## Compiler selection
 
@@ -112,7 +118,7 @@ Each invocation uses a temporary working directory and a minimal environment. Th
 | `timeout`, `compiler-stopped`, `compiler-error` | The compiler timed out, stopped or reported a failure. When available, `details.origin` connects the diagnostic to a generated line. |
 | `invalid-source`, `invalid-output`, `failed`, `output-error` | Input to the compiler was unsuitable, the compiler did not return a valid dump, recovery failed or the output could not be written. |
 
-The structural comparison checks callable signatures, helper counts, retained referenced literal values, selected comparison operands, fixed and open return widths, the lower bound on call sites and arithmetic operator counts. LuaDec tracks changed child indices for its own generated helper functions. A compiler may legitimately remove a constant in a test or replace a pair of boolean assignments with double negation. Checks on sets of literals or counts cannot catch every change of order, control flow, table layout or side effect. Neither status proves runtime equivalence.
+The structural comparison checks callable signatures, helper counts, referenced literal values, selected comparison operands, arithmetic operator counts and call-site lower bounds. It accounts for iterator calls, reachable empty returns and fixed prefixes preceding open results. When aligned functions have the same number of ordinary calls, the verifier can also compare argument widths. Luau checks include initialized table fields and extended literals. LuaDec tracks changed child indices for its own generated helper functions. A compiler may legitimately remove a constant in a test or replace a pair of boolean assignments with double negation. Checks on sets of literals or counts cannot catch every change of order, control flow, table layout or side effect. Neither status proves runtime equivalence.
 
 ```python
 from luadec import load, reconstruct, verify
