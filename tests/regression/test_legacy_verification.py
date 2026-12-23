@@ -255,3 +255,28 @@ def test_subtraction_by_zero_keeps_the_sign(version: str, strip: bool) -> None:
         assert output[0] == (b"-inf\n" if c is original else b"inf\n")
         assert execute(engine, r.source.encode()) == output
         assert verify(c, r, compiler=base / "luac").passed
+
+
+@pytest.mark.parametrize("kind", ["5.1", "5.4", "luajit-v2.1"])
+@pytest.mark.parametrize(
+    "annotated,hints", [(False, False), (True, False), (False, True), (True, True)]
+)
+def test_string_verification_recognizes_generated_helpers(
+    kind: str, annotated: bool, hints: bool
+) -> None:
+    from luadec import decompile
+
+    exe = OUT / kind / "luajit" if kind.startswith("lua") else ARTIFACTS / "x86_64" / kind / "luac"
+    if not exe.is_file():
+        pytest.skip("optional compiler")
+    s = b'local f;do local x=3; f=function()return x end end;local y=require("example");print(f(),y,y)'
+    c = load(execute(compiler(exe, True), s)[0])
+    r = reconstruct(c, annotate=annotated, infer_names=hints)
+    assert r.generated_functions > 0
+    assert r.source == decompile(c, annotate=annotated, infer_names=hints)
+    a = verify(c, r, compiler=exe)
+    b = verify(c, r.source + "\n", compiler=exe)
+    assert a.passed and a.status == b.status and a.details == b.details
+    assert not verify(
+        c, r.source + "\nlocal function extra(a,b) return a,b end\nprint(extra(1,2))", compiler=exe
+    ).passed

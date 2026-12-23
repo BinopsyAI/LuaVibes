@@ -643,9 +643,18 @@ def _comparison(
     if tracked is None and sum(1 for _ in built.main.walk()) != sum(1 for _ in chunk.main.walk()):
         from .decompiler import reconstruct
 
-        candidate = reconstruct(chunk, table=table, source_map=False)
-        if text.rstrip("\n") == candidate.source.rstrip("\n"):
-            tracked = candidate
+        # decompile() returns a string without helper relocation data.
+        # Restore it only for an exact rendering of this same input.
+        rendered = text.rstrip("\n")
+        for annotate, hints in ((False, False), (False, True), (True, False), (True, True)):
+            if annotate and "--" not in rendered:
+                continue
+            candidate = reconstruct(
+                chunk, table=table, source_map=False, annotate=annotate, infer_names=hints
+            )
+            if rendered == candidate.source.rstrip("\n"):
+                tracked = candidate
+                break
     native_paths = {}
     if tracked and tracked.function != "main":
         from .inspection.selection import resolve
