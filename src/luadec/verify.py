@@ -152,6 +152,11 @@ def _program(c: Chunk, explicit: str | Path | None) -> Path:
     raise _Failure("unavailable", f"no compiler for {_profile(c)}, use --compiler PATH")
 
 
+def _feedback12(chunk: LuauChunk) -> bool:
+    # Cost zero is still an explicitly stored inlining cost.
+    return chunk.revision == 12 and any(p.feedback or p.cost is not None for p in chunk.prototypes)
+
+
 def _compile(
     program: Path,
     source: bytes,
@@ -184,6 +189,8 @@ def _compile(
         if program.name in ("compile", "compile.exe"):
             flag = PROFILES[luau.revision][1]
             cmd = [str(program), str(optimization), debug, str(coverage), *([flag] if flag else [])]
+            if _feedback12(luau):
+                cmd.append("LuauEmitCallFeedback")
         else:
             cmd = [str(program), "--binary", f"-O{optimization}", "-g" + debug, "-"]
     limited = sys.platform.startswith("linux") and os.path.isfile("/usr/bin/prlimit")
@@ -634,38 +641,46 @@ def compare_chunks(
     )
 
 
-def _comparison(
-    chunk: Chunk, built: Chunk, recovered: Reconstruction | str, table: OpcodeTable | None
-) -> Verification:
-    """Select any exported child before comparing the decoded trees."""
-    text = recovered.source if isinstance(recovered, Reconstruction) else recovered
-    tracked = recovered if isinstance(recovered, Reconstruction) else None
-    if tracked is None and sum(1 for _ in built.main.walk()) != sum(1 for _ in chunk.main.walk()):
-        from .decompiler import reconstruct
+def _recognize(
+    chunk: Chunk, built: Chunk, source: str, table: OpcodeTable | None
+) -> Reconstruction | None:
+    """Recover helper metadata only for an exact rendering of this input."""
+    from .decompiler import reconstruct
 
-        # decompile() returns a string without helper relocation data.
-        # Restore it only for an exact rendering of this same input.
-        rendered = text.rstrip("\n")
-        for annotate, hints in ((False, False), (False, True), (True, False), (True, True)):
-            if annotate and "--" not in rendered:
-                continue
-            candidate = reconstruct(
-                chunk, table=table, source_map=False, annotate=annotate, infer_names=hints
-            )
-            if rendered != candidate.source.rstrip("\n") and candidate.pattern_evidence:
-                # The caller may have explicitly disabled compiler-derived
-                # choices. That can change which capture wrappers exist.
+    # Inlined Luau sites and orphan prototypes can cancel a helper in
+    # the native counts even when the lexical trees differ.
+    if not chunk.is_luau and sum(1 for _ in built.main.walk()) == sum(1 for _ in chunk.main.walk()):
+        return None
+    rendered = source.rstrip("\n")
+    for annotate, hints in ((False, False), (False, True), (True, False), (True, True)):
+        if annotate and "--" not in rendered:
+            continue
+        for use_patterns in (True, False):
+            try:
                 candidate = reconstruct(
                     chunk,
                     table=table,
                     source_map=False,
                     annotate=annotate,
                     infer_names=hints,
-                    use_patterns=False,
+                    use_patterns=use_patterns,
                 )
+            except LuaError:
+                # A supplied original program can still compile identically
+                # for operations that the source emitter cannot represent.
+                continue
             if rendered == candidate.source.rstrip("\n"):
-                tracked = candidate
+                return candidate
+            if not candidate.pattern_evidence:
                 break
+    return None
+
+
+def _comparison(
+    chunk: Chunk, built: Chunk, recovered: Reconstruction | str, table: OpcodeTable | None
+) -> Verification:
+    """Select any exported child before comparing the decoded trees."""
+    tracked = recovered if isinstance(recovered, Reconstruction) else None
     native_paths = {}
     if tracked and tracked.function != "main":
         from .inspection.selection import resolve
@@ -761,6 +776,8 @@ def verify(
         compiling = True
         source = (text + "\n").encode()
         built = _compile(program, source, chunk.is_jit, timeout, luau, stack=stack)
+        if isinstance(recovered, str):
+            recovered = _recognize(chunk, built, recovered, table) or recovered
         result = _comparison(chunk, built, recovered, table)
         if chunk.header.variant == "stack32-text":
             # Re-serializing a 3.2 number with the original %.16g writer
@@ -812,6 +829,8 @@ def verify(
                         if result.status == "exact":
                             break
             result.details["optimization"], result.details["coverage"] = chosen
+            if luau.revision == 12 and program.name in ("compile", "compile.exe"):
+                result.details["call_feedback"] = _feedback12(luau)
         return Verification(result.status, result.message, selected, result.details)
     except _Failure as exc:
         details = {}

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections import Counter
 from dataclasses import dataclass, replace
 
 from ..chunk.header import Header
@@ -64,6 +65,7 @@ class Lowerer(RegisterBuilder[LuauPrototype]):
         self.loop_edges = self._loops()
         self.by_id = {x.index: k for k, x in enumerate(p.children) if isinstance(x, LuauPrototype)}
         self.extended: dict[int, int] = {}
+        self.shared: dict[int, int] = {}
 
     def _through(self, pc: int | None) -> int | None:
         """Collapse only chains of unconditional jumps with no observable action."""
@@ -156,9 +158,38 @@ class Lowerer(RegisterBuilder[LuauPrototype]):
         self.emit("LOADK", slot, bx=index)
         return slot
 
+    def _append_child(self, child: LuauPrototype) -> None:
+        if self.child_budget is not None:
+            self.p.children.append(Lowerer(self.chunk, child).run(self.child_budget))
+        else:
+            self.p.children.append(child)
+
+    def _shared_constants(self) -> None:
+        # DUPCLOSURE refers to a pre-existing closure constant. Inlining
+        # can put multiple references to the *same* constant in a parent.
+        # Give each such constant a single lexical function in the prelude.
+        # NEWCLOSURE and any captures still require site-specific handling.
+        counts = Counter(i.d for i in self.ops if i.name == "DUPCLOSURE")
+        for key, n in counts.items():
+            obj = self.original.special.get(key, {})
+            if n < 2 or obj.get("type") != "closure":
+                continue
+            index = self.by_id.get(obj["value"])
+            if index is None:
+                continue
+            child = self.original.children[index]
+            if isinstance(child, LuauPrototype) and not child.upvalues:
+                self.shared[key] = len(self.p.children)
+                self._append_child(child)
+
     def closure(self, i: Op) -> None:
         index = i.d
         if i.name == "DUPCLOSURE":
+            if index in self.shared:
+                shared = self.shared[index]
+                self.p.shared_closures.setdefault(shared, len(self.p.code))
+                self.emit("CLOSURE", i.a, bx=shared)
+                return
             obj = self.original.special.get(index, {})
             if obj.get("type") != "closure" or obj["value"] not in self.by_id:
                 self.fail("closure is not a lexical child")
@@ -173,10 +204,7 @@ class Lowerer(RegisterBuilder[LuauPrototype]):
         # independent of the shared native id. Local SSA needs descriptors only.
         site = len(self.p.code)
         self.emit("CLOSURE", i.a, bx=len(self.p.children))
-        if self.child_budget is not None:
-            self.p.children.append(Lowerer(self.chunk, child).run(self.child_budget))
-        else:
-            self.p.children.append(child)
+        self._append_child(child)
         count = len(child.upvalues)
         for slot in range(count):
             pc = i.pc + slot + 1
@@ -265,6 +293,7 @@ class Lowerer(RegisterBuilder[LuauPrototype]):
         elif n in ("GETGLOBAL", "SETGLOBAL"):
             self.emit(n, a, bx=self.constant(aux))
         elif n == "GETIMPORT":
+            self.p.import_pcs.add(i.pc)
             parts = import_indices(aux)
             if not parts or self.original.special.get(d, {}).get("value") != aux:
                 self.fail("unresolved import path")
@@ -351,6 +380,7 @@ class Lowerer(RegisterBuilder[LuauPrototype]):
         if budget.functions < 0 or budget.words < 0:
             self.fail("expanded function tree exceeds the analysis limit")
         self.child_budget = budget if descend else None
+        self._shared_constants()
         for i in self.ops:
             self.pc = i.pc
             self.temp = max(1, self.original.stack)

@@ -201,3 +201,58 @@ def test_text_verification_restores_the_selected_pattern_mode(
         assert plain.passed and plain.status == direct.status
         assert plain.details == direct.details
         assert plain.details.get("expected_helpers", 0) == r.generated_functions
+
+
+@pytest.mark.parametrize("settings", [(2, 0, 0), (2, 2, 0), (2, 2, 1)])
+@pytest.mark.parametrize("branch", [False, True])
+def test_duplicate_closure_constant_preserves_identity(settings, branch: bool) -> None:
+    if not matches("0.751") or not matches("0.751", runtime=True):
+        pytest.skip("optional Luau tests not built")
+    s = b"local function wrap() return function() return 1 end end\n"
+    if branch:
+        s += b"local a,b\nif SomeFlag then a=wrap() else a=wrap() end b=wrap()\n"
+    else:
+        s += b"local a,b=wrap(),wrap()\n"
+    s += b"print(a==b, a(), b())"
+    c = load_luau(compile_program(14, s, settings)[0])
+    r = reconstruct(c)
+    assert r.source_map and len(r.source_map["lines"]) == len(r.source.splitlines())
+    command = [str(TEST_VM / "runtime")]
+    assert execute(command, s) == execute(command, r.source.encode()) == (b"true\t1\t1\n", b"")
+    assert verify(c, r, compiler=TEST_VM.parent / "0.751" / "compile").passed
+
+
+@pytest.mark.parametrize("feedback", [False, True])
+@pytest.mark.parametrize("source", [b"return 17", b"return function() return (F()) end"])
+def test_revision_12_feedback_verification(feedback: bool, source: bytes) -> None:
+    if not matches("0.730"):
+        pytest.skip("optional Luau 12 compiler")
+    c = load_luau(compile_program(12, source, (1, 0, 0), feedback=feedback)[0])
+    check = verify(
+        c, reconstruct(c), compiler=TEST_VM.parent / "0.730" / "compile", prefer_exact=True
+    )
+    assert check.status == "exact" and check.details["call_feedback"] == feedback
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_detached_prototype_can_mask_a_generated_helper(version: int) -> None:
+    if not matches(PROFILES[version][0]):
+        pytest.skip("optional Luau compiler")
+    source = b"if false then print(function() end) end\nlocal n=Value()\nreturn function(v) return n+v end"
+    c = load_luau(compile_program(version, source, (1, 0, 0))[0])
+    compiler = TEST_VM.parent / PROFILES[version][0] / "compile"
+    r = reconstruct(c, use_patterns=False)
+    assert r.generated_functions == 1
+    tracked = verify(c, r, compiler=compiler)
+    plain = verify(c, r.source, compiler=compiler)
+    assert plain.passed and plain.details == tracked.details
+    assert not verify(c, r.source.replace(" + ", " - "), compiler=compiler).passed
+
+
+def test_matching_luau_class_text_can_be_checked_without_source_recovery() -> None:
+    if not matches(PROFILES[10][0]):
+        pytest.skip("optional Luau compiler")
+    source = examples(10)["class"]
+    c = load_luau(compile_program(10, source, (1, 0, 0))[0])
+    check = verify(c, source.decode(), compiler=TEST_VM.parent / PROFILES[10][0] / "compile")
+    assert check.status == "exact"

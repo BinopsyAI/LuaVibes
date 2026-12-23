@@ -664,6 +664,8 @@ def reconstruct(
                             "info",
                         )
                     )
+        if lift.shared_definitions:
+            items[:0] = lift.shared_definitions
         lines.extend(render(items, record=mapping.record if mapping else None))
         if mapping:
             frames[path] = mapping.rows

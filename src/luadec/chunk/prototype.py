@@ -54,6 +54,10 @@ class Prototype:
     local_registers: list[int] = field(default_factory=list)
     list_starts: dict[int, int] = field(default_factory=dict)
     value_captures: dict[int, set[int]] = field(default_factory=dict)
+    # Repeated zero-capture Luau DUPCLOSURE sites share one immutable
+    # function constant. Map its normalized child index to its first use.
+    shared_closures: dict[int, int] = field(default_factory=dict)
+    import_pcs: set[int] = field(default_factory=set)
     loop_layout: tuple[int, int, int, int] | None = None
 
     # A historical stack frame is normalized as numbered stack slots.

@@ -75,6 +75,8 @@ class Lifter:
         self.open_start = -1
         self.pending_results: str | None = None
         self.helper: str | None = None
+        self.shared: dict[int, Expr] = {}
+        self.shared_definitions: list[Statement] = []
         self.wrapped_children: set[int] = set()
         self.recursive_sites: set[int] = set()
         self.excess_iterators: dict[int, int] = {}
@@ -800,7 +802,7 @@ class Lifter:
                         )
             value = Expr("table", args=tuple(fields))
         elif n == "CLOSURE":
-            value = self.closure(i)
+            value = self.shared.get(i.bx) or self.closure(i)
             if self.v <= "5.1":
                 last += len(self.p.children[i.bx].upvalues)
         elif n in UNARY:
@@ -870,6 +872,16 @@ class Lifter:
         self.open_start = -1
 
     def run(self) -> list[Statement]:
+        # Bind once outside both arms of any branch. At each native use we
+        # load the same function value, even if an earlier slot was reused.
+        for child, pc in self.p.shared_closures.items():
+            self.pc = pc
+            name = Expr("name", self.names.allocate("shared_function"))
+            self.shared[child] = name
+            function = self.closure(self.code[pc])
+            self.shared_definitions.append(
+                Statement("assign", pc, (name,), (function,), local=True)
+            )
         for i in self.code:
             self.pc = i.pc
             if self.open_values is not None and i.name not in (
