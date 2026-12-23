@@ -1,0 +1,102 @@
+[
+  {
+    "name": "Jeong-Min-Cho/unluac",
+    "revision": "3a30720697529639957914459e98ed03ff103c43",
+    "url": "https://codeload.github.com/Jeong-Min-Cho/unluac/zip/3a30720697529639957914459e98ed03ff103c43",
+    "sha256": "f0e132b15ae7b06e7305f157f0a1157f41dea95b95513938a233bbba87ad36a4",
+    "paths": [
+      "test/src/"
+    ],
+    "samples": 294,
+    "selection_sha256": "0ff050b0178dc1ec767c602e4cfb31eb9e8f1c50fb5519d65014e625a0cb58c6",
+    "declines": 0,
+    "declines_sha256": "01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b"
+  },
+  {
+    "name": "Jx3Cloud/deluac",
+    "revision": "1994d6b3bb447272402762baaf827edf71ee6632f9f7fcefad1d5b54df92456f",
+    "url": "https://codeload.github.com/Jx3Cloud/deluac/zip/1994d6b3bb447272402762baaf827edf71ee6632f9f7fcefad1d5b54df92456f",
+    "sha256": "a9e288097bb72e8ffec82300e41bfa21a84051c7134d2e80bb5de0380bfcf7af",
+    "paths": [
+      "tests/corpus/fixtures/",
+      "tests/roundtrip/",
+      "tests/stock/"
+    ],
+    "samples": 136,
+    "selection_sha256": "419c13156e55462d9f998397711f094be574ae154b9a22fd53b8397b3db26301",
+    "declines": 0,
+    "declines_sha256": "01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b"
+  },
+  {
+    "name": "katalash/DSLuaDecompiler",
+    "revision": "c27340ab1b898a584748dc7e43a516cc1f1684f6",
+    "url": "https://codeload.github.com/katalash/DSLuaDecompiler/zip/c27340ab1b898a584748dc7e43a516cc1f1684f6",
+    "sha256": "031da0f95de7bc07e66f737e54a5bae270169f07e2f6bd1702bb67f55aaf2f53",
+    "paths": [
+      "LuaIntegrationTests/lua/"
+    ],
+    "samples": 32,
+    "selection_sha256": "e746ab49fd3fd27f8e0bd20fce9c5372410171190962f9472307947ddcc4289c",
+    "declines": 18,
+    "declines_sha256": "a89a28b902af6162e2241e7fcc92fbc9280c5fd50405b1c850a96cac7a96de6e"
+  },
+  {
+    "name": "lbcdec/lbcdec",
+    "revision": "db7d3f95ae6dac9e6d9e1b86829896954abea6d1",
+    "url": "https://codeload.github.com/lbcdec/lbcdec/zip/db7d3f95ae6dac9e6d9e1b86829896954abea6d1",
+    "sha256": "303573f26bb2eaf0ed7bbefb2c0c77889ac3675597e6c5ef7ae6692c78a85d0f",
+    "paths": [
+      "cases/"
+    ],
+    "samples": 81,
+    "selection_sha256": "4f55afd2bc03b2029df40b969d9d9ea1f93c1ca4d999b7036188308bc6f0ff9f",
+    "declines": 0,
+    "declines_sha256": "01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b"
+  },
+  {
+    "name": "luau-lang/luau",
+    "revision": "658989e5a686c2983fc47bbf28c20a4733aef232",
+    "url": "https://codeload.github.com/luau-lang/luau/zip/658989e5a686c2983fc47bbf28c20a4733aef232",
+    "sha256": "21f1440be1ca1f7c5066bfb4881c7aa40c814bc64d5a7b3bd3c4b127a2ba02b1",
+    "paths": [
+      "tests/conformance/"
+    ],
+    "samples": 15,
+    "selection_sha256": "73cc0f1b420757f1650ceb1ea245190f4f1383972140630640d7481cf927195d",
+    "declines": 0,
+    "declines_sha256": "01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b"
+  },
+  {
+    "name": "x3zvawq/unluac-rs",
+    "revision": "405381eca435406d4822422655d4a4bd5c22e574",
+    "url": "https://codeload.github.com/x3zvawq/unluac-rs/zip/405381eca435406d4822422655d4a4bd5c22e574",
+    "sha256": "1cbf413cedf7554c2a1800039114f721d118a744cbcca0db3b0b28901226cb47",
+    "paths": [
+      "tests/case_control_flow/",
+      "tests/case_bindings/",
+      "tests/case_tables/",
+      "tests/case_operators/",
+      "tests/case_calls/",
+      "tests/case_closures/",
+      "tests/case_lifetime/",
+      "tests/case_literals/"
+    ],
+    "samples": 663,
+    "selection_sha256": "7590dab507152001779597298c42c867c3678ef88ad5bcfeb4360f524e7de7e2",
+    "declines": 418,
+    "declines_sha256": "c3cdc0f04508b00700d6ba21398c647305af628ad03277334b56b2981e21f3b1"
+  },
+  {
+    "name": "znixian/luajit-decompiler",
+    "revision": "e4552fda8bece1aa7b9ca12025179eb1b11dac1e",
+    "url": "https://gitlab.com/znixian/luajit-decompiler/-/archive/e4552fda8bece1aa7b9ca12025179eb1b11dac1e/luajit-decompiler-e4552fda8bece1aa7b9ca12025179eb1b11dac1e.zip",
+    "sha256": "0c042678ebcab075795b35669f49880d91880ec19a146e8b31d0013445db4668",
+    "paths": [
+      "test/tests/"
+    ],
+    "samples": 13,
+    "selection_sha256": "788198ddd5978053228e260c2a2b2c33692636c145edc19a052df55cc678bf13",
+    "declines": 0,
+    "declines_sha256": "01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b"
+  }
+]

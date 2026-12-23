@@ -58,8 +58,57 @@ class Lowerer(RegisterBuilder[LuauPrototype]):
         self.chunk = chunk
         self.ops = list(decode(p, chunk.revision))
         self.pending = 0
+        self.loop_edges = self._loops()
         self.by_id = {x.index: k for k, x in enumerate(p.children) if isinstance(x, LuauPrototype)}
         self.extended: dict[int, int] = {}
+
+    def _through(self, pc: int | None) -> int | None:
+        """Collapse only chains of unconditional jumps with no observable action."""
+        seen = set()
+        while pc is not None and 0 <= pc < len(self.ops) and self.ops[pc].name == "JUMP":
+            if pc in seen:
+                return None
+            seen.add(pc)
+            pc = self.ops[pc].target
+        return pc
+
+    def _loops(self) -> dict[int, int]:
+        # The optimizer can thread a loop's empty exit or its body edge
+        # past one or more jumps. Check the physical latch *and* the two
+        # destinations before substituting a structured-loop edge.
+        starts: dict[tuple[int, bool], list[Op]] = {}
+        redirects = {}
+        for op in self.ops:
+            numeric = op.name.startswith("FORN")
+            key = op.a, numeric
+            if op.name.startswith(("FORNPREP", "FORGPREP")):
+                starts.setdefault(key, []).append(op)
+            elif op.name.startswith(("FORNLOOP", "FORGLOOP")) and starts.get(key):
+                prep = starts[key].pop()
+                first = prep.pc + 1
+                body = self._through(first)
+                if body is None or self._through(op.target) != body:
+                    continue
+                if numeric:
+                    end = self._through(op.pc + 1)
+                    alternate = self._through(prep.target)
+                    if end is None or alternate is None:
+                        continue
+                    if alternate != end:
+                        # Empty-loop and exhausted-loop exits can be threaded
+                        # to two copies of the same RETURN instruction.
+                        if not (
+                            0 <= end < len(self.ops)
+                            and 0 <= alternate < len(self.ops)
+                            and self.ops[end].name == "RETURN"
+                            and self.ops[end].word == self.ops[alternate].word
+                        ):
+                            continue
+                    redirects[prep.pc] = op.pc
+                elif prep.target != op.pc:
+                    continue
+                redirects[op.pc] = first
+        return redirects
 
     def scalar(self, index: int) -> Constant:
         if not 0 <= index < len(self.original.constants):
@@ -261,15 +310,18 @@ class Lowerer(RegisterBuilder[LuauPrototype]):
             self.p.list_starts[len(self.p.code)] = b
             self.emit("SETLIST", a, c - 1 if c else 0, 1)
         elif n == "FORNPREP":
-            self.jump("FORPREP", i.target - 1 if i.target is not None else None, a)
+            dest = self.loop_edges.get(i.pc)
+            if dest is None:
+                self.fail("unmatched numeric loop edges")
+            self.jump("FORPREP", dest, a)
         elif n == "FORNLOOP":
-            self.jump("FORLOOP", i.target, a)
+            self.jump("FORLOOP", self.loop_edges.get(i.pc, i.target), a)
         elif n.startswith("FORGLOOP"):
             count = aux & 255 if n == "FORGLOOP" else 2
             if not count:
                 self.fail("missing iterator variable")
             self.emit("TFORLOOP", a, 0, count)
-            self.jump("JMP", i.target)
+            self.jump("JMP", self.loop_edges.get(i.pc, i.target))
         else:
             self.fail(f"unsupported instruction {n}")
 

@@ -215,6 +215,8 @@ def _declare_loops(items: list[Statement], jumps: bool, order: dict[str, str]) -
 
 def _declarations(items: list[Statement], lift: Lifter, jumps: bool) -> list[str]:
     prelude = []
+    if lift.pending_results:
+        prelude.append(f"local {lift.pending_results}")
     declared = set(lift.names.params[: lift.p.params + int(lift.vararg_name)])
     if (lift.v == "5.1" and lift.p.flags & 4) or (lift.v == "5.0" and lift.p.flags):
         var = lift.names.params[lift.p.params]
@@ -381,6 +383,9 @@ def reconstruct(
                     if name := global_identifier(key, chunk.header.variant):
                         reserved.add(name)
     scope = ChunkNames(reserved, version)
+    if original.is_luau:
+        scope.aliases["table.pack"] = scope.reserve("pack_results")
+        scope.aliases["table.unpack"] = scope.reserve("unpack_results")
     initial = []
     ups = []
     parameters: list[str] = []

@@ -351,6 +351,52 @@ def _facts(c: Chunk, p: Prototype, table: OpcodeTable | None) -> _Facts:
     return facts
 
 
+def _unused_luau_numbers(
+    c: Chunk, p: Prototype, table: OpcodeTable | None, missing: set[Key]
+) -> set[Key]:
+    """Explain only plain number loads whose values cannot be observed.
+
+    An optimizer may discard an unused initializer. Captured registers and
+    values used by a phi, a lookup, a call or a template still count.
+    """
+    if c.header.variant != "luau-ir" or not any(t is float for t, _ in missing):
+        return set()
+    from .analysis import analyze
+
+    ssa = analyze(p, c.version, table, header=c.header)
+    captured = {
+        reg
+        for ins, e in zip(ssa.cfg.code, ssa.cfg.effects, strict=True)
+        if ins.name == "CLOSURE"
+        for reg in e.reads
+    }
+    candidates = {key for key in missing if key[0] is float}
+    for entries in p.templates.values():
+        for k, v in entries:
+            candidates.discard(scalar(k))
+            candidates.discard(scalar(v))
+    unobserved = set()
+    for inst in ssa.cfg.code:
+        pc = inst.pc
+        if ssa.cfg.owner[pc] not in ssa.cfg.idom:
+            continue
+        for idx in ssa.cfg.effects[pc].constants:
+            key = scalar(p.constants[idx])
+            if key not in candidates:
+                continue
+            value = ssa.writes[pc].get(inst.a)
+            if (
+                inst.name == "LOADK"
+                and value is not None
+                and inst.a not in captured
+                and not ssa.uses.get(value)
+            ):
+                unobserved.add(key)
+            else:
+                candidates.discard(key)
+    return unobserved & candidates
+
+
 def compare_chunks(
     original: Chunk,
     rebuilt: Chunk,
@@ -459,6 +505,7 @@ def compare_chunks(
     before = {k: _facts(original, p, table) for k, p in old.items()}
     after = {k: _facts(rebuilt, p, rebuilt_table) for k, p in new.items()}
     missing: set[Key] = set()
+    dead_inputs = 0
     explained: set[Key] = set()
     lost_returns = False
     changed_math = False
@@ -482,11 +529,17 @@ def compare_chunks(
             if f.math_ops != match.math_ops:
                 changed_math = True
         absent = f.items - values
+        if absent:
+            unused = _unused_luau_numbers(original, old[k], table, absent)
+            dead_inputs += len(unused)
+            absent -= unused
         if any(t is bool for t, _ in absent):
             folded = absent & folded_booleans(original, old[k], table, new.get(target_path))
             explained.update(folded)
             absent -= folded
         missing.update(absent)
+    if dead_inputs:
+        detail["unused_number_loads"] = dead_inputs
     detail["original_calls"] = sum(f.calls for f in before.values())
     detail["rebuilt_calls"] = sum(f.calls for f in after.values())
     detail["folded_inputs"] = len(explained)

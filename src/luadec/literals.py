@@ -60,7 +60,9 @@ def literal(value: Constant, version: str, variant: str = "standard") -> str:
         return '"' + "".join(_BYTES[b] for b in value) + '"'
     if isinstance(value, float):
         if math.isnan(value):
-            return "(0/0)"
+            # 5.2 folds overflow subtraction into a NaN constant. It
+            # deliberately leaves division by zero as an extra operation.
+            return "(1e400 - 1e400)" if version == "5.2" else "(0/0)"
         if math.isinf(value):
             return "-1e400" if value < 0 else "1e400"
         # LNUM stores integers and floats independently. Dropping the

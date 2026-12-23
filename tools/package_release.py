@@ -219,6 +219,7 @@ def main() -> None:
         ("recovery", ARTIFACTS / "validation/recovery.json"),
         ("legacy", ARTIFACTS / "validation/legacy.json"),
         ("luau", ARTIFACTS / "validation/luau.json"),
+        ("community", ARTIFACTS / "validation/community.json"),
         ("luau-behavior", ARTIFACTS / "validation/luau-behavior.json"),
     ):
         if report.exists():

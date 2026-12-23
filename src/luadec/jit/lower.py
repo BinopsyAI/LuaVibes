@@ -76,8 +76,10 @@ class Lowerer(RegisterBuilder[JitPrototype]):
         if c.kind == "int64":
             return f"{value - (1 << 64) if value >> 63 else value}LL"
         imag = struct.unpack("<d", struct.pack("<II", *c.bits[2:]))[0]
-        if value or not math.isfinite(imag):
+        if value or math.isnan(imag):
             self.fail("non-literal complex FFI constant")
+        if math.isinf(imag):
+            return "-1e400i" if imag < 0 else "1e400i"
         return f"{imag!r}i"
 
     def lower(self, i: Op) -> None:

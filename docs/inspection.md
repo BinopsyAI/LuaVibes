@@ -1,0 +1,121 @@
+# Inspect a program
+
+Run the examples from the project directory with LuaDec on your path. All these views work offline. A matching compiler is needed only for the optional source verification step.
+
+```sh
+sample=tests/fixtures/chunks/ppc64-5.5-debug.luac
+luadec --html "$sample" -o program.html
+luadec --functions "$sample"
+luadec -d --raw -f main.0 "$sample"
+```
+
+Open `program.html` locally. The left panel selects a function. Select an instruction to see its file bytes, branch destinations, register and constant references, and matching source line. Use `J` and `K` for adjacent instructions, `/` to filter the current tab and the back button to revisit a location. On a phone, open **Functions** or **Inspect** above the title.
+
+The **Source** tab shows the complete reconstruction of the selected input, including nested bodies. Follow a PC to the owning function. The **Flow** tab links blocks to their first instruction. Orange edges return to a dominating block. An edge leading off the filtered page is still visible in the inspector. Each graph page contains at most 48 blocks. Use DOT for a complete unpaginated graph. The **Constants** tab searches displayed values and their raw string hex data. **Calls** distinguishes a known closure from a dynamic target. **Locals** separates recorded names from inferred value spans.
+
+The viewer embeds the listing, constants, metadata and any recovered source. It loads no remote resources and sends no data to a service. Treat an HTML result as private when its input is private. The **Save Lua** button saves an untrusted text file. It does not run the source.
+
+## Isolate a nested function
+
+```sh
+luadec --functions --json "$sample"
+luadec -pn "$sample"
+luadec -d -ns -f 0 "$sample"
+luadec -f 0_0 "$sample" --source-map -o nested.lua
+```
+
+`main` and `0` select the root. `main.0.1` and `0_0_1` select the second child of the root's first child. Paths and offsets in filtered views keep their original numbering. For Luau, `-f '#2'` selects a native prototype ID. Use `--no-children` or `-ns` for just the named prototype in a listing, graph, index, SSA or comparison. Recovered source includes the nested bodies it needs.
+
+A selected function with no captures becomes `return function(...) ... end`. If it reads values from an enclosing scope, the file instead returns a factory. Call that factory with the upvalues in wire order to obtain the selected function. For example, the demonstration's `main.0` needs one captured value named `text`. The factory supplies a new binding. Other closures from the original chunk do not automatically share that binding. If a capture is the function's environment, supply the intended environment explicitly. Extremely wide environments above 180 slots use a single table with one-based indices.
+
+The map records `selected_function`, `capture_parameters` and `capture_table`. For an exported child, verification compares the child inside its wrapper. The decoded descriptors may differ from the enclosing program. A successful check does not supply the original upvalue contents.
+
+## Inspect values and uses
+
+```sh
+luadec --constants "$sample"
+luadec --strings "$sample"
+luadec --find 'print' "$sample"
+luadec --find-hex '00 7a ff' "$sample"
+luadec -f main --no-children --xref K5 "$sample"
+luadec --xrefs --json "$sample" -o references.json
+luadec --calls "$sample"
+luadec --callgraph "$sample" -o calls.dot
+```
+
+All indices in a reference are local to its function. `R3` is a register, `K5` a constant, `GC0` a LuaJIT object and `U0` an upvalue. `PC7` is an instruction destination. `--xref main.0` locates a child creation site. A capture record contains the child path and upvalue slot as well as the binding instruction PC. For Lua 5.0 and 5.1, those binding words look like normal moves but are consumed by `CLOSURE`.
+
+The constant index includes unused entries. `uses` holds direct instruction PCs. `via` lists Luau templates that refer to the entry by constant index. A LuaJIT table can contain strings inside its array or key/value pairs. `--strings` expands those entries. `--find` uses UTF-8 and `--find-hex` searches arbitrary byte substrings, including embedded zeros. Debug names, comments and file paths are outside this search.
+
+The call analysis identifies direct closure loads and register copies within a basic block. It discards the association at possible side effects. A call through a table, global, callback or unknown register remains dynamic. The graph represents reachable sites and groups unresolved calls by caller. The table includes unreachable sites and marks them. The analysis does not execute calls or resolve external modules.
+
+## Analyze control flow and lifetimes
+
+```sh
+luadec --cfg "$sample" -o blocks.dot
+luadec --cfg --json "$sample" -o blocks.json
+luadec --locals "$sample"
+luadec --ssa-dump --json "$sample" -o values.json
+```
+
+If Graphviz is installed, `dot -Tsvg blocks.dot -o blocks.svg` renders a local copy. The JSON uses one-based native instruction numbers and zero-based absolute file offsets. Blocks include both endpoints. `idom` and `ipdom` denote immediate dominators and post-dominators. The synthetic exit has ID zero. A missing post-dominator can indicate a loop without a terminating path. A back edge targets a block that dominates its source.
+
+A conditional test that consumes or skips the following instruction has two possible edges. An arithmetic operation can enter its metamethod companion or skip it. LuaJIT's loop hotness hint does not imply a control transfer. Luau `AUX` words, capture descriptors and PUC data extensions stay attached to the owning instruction. The basic blocks used internally for SSA can group operations differently.
+
+Recorded local ranges are one-based and end-exclusive in `--locals`. A value such as `R3.2` is the second definition of register 3 in static single assignment form. Its inclusive interval covers the observed definition and uses, including incoming values at control-flow merges. A value span is evidence about register use. It cannot restore a deleted source declaration. In normalized LuaJIT and Luau SSA, `native_pc` points back to the original dump. The legacy text SSA labels keep their zero-based block numbering.
+
+## Suggest readable names
+
+```sh
+luadec --infer-names tests/fixtures/chunks/x86_64-5.1-strip.luac \
+  --source-map -o suggested.lua
+luadec --infer-names --html tests/fixtures/chunks/x86_64-5.1-strip.luac -o names.html
+```
+
+`--infer-names` is optional. It uses local evidence such as a module argument to `require`, a repeated field lookup, an assignment of a closure to a field or a getter call. It leaves existing debug scopes and parameters alone. Ambiguous positions, multiple competing names and merged bindings retain their generated labels. Suggestions never modify the original chunk or a symbol map. Each reported hint includes a register, a PC, a function path, the chosen label and a reason. They appear under `inferred_names` in the source map and verification receipt. The offline explorer shows them in **Locals**. These labels are guesses.
+
+For a known matching debug build, prefer a portable symbol file.
+
+```sh
+target=tests/fixtures/chunks/armv7-5.4-strip.luac
+debug=tests/fixtures/chunks/ppc64-5.4-debug.luac
+luadec --export-symbols "$debug" "$target" -o names.json
+luadec --symbols names.json "$target" -o assisted.lua
+```
+
+The exporter checks that the new map can be applied. An existing output directory receives `<chunk-sha256>.json`. The [recovery guide](recovery.md) explains how to assess matching donors and the trust limits of a candidate name.
+
+## Compare existing chunks
+
+```sh
+luadec --compare "$debug" "$target"
+luadec --compare "$debug" --json "$target" -o differences.json
+luadec --compare "$debug" - < "$target"
+```
+
+`--compare` or `--diff` uses existing files. `--verify` recompiles recovered text. A successful comparison command returns zero when a report was produced. Read `decoded_equal` in its JSON to decide whether the compared fields match. `same_input_bytes` compares the original chunk digests including the wire layout. The report separates signature, stack, capture, instruction and typed constant changes from debug metadata. For a changed vector it records the two lengths and first different position. Different programs can share a structural profile, and different file layouts can represent the same program.
+
+## Python API
+
+```python
+from pathlib import Path
+from luadec import (
+    calls, constants, control_flow, difference, disassemble, explorer,
+    functions, graphviz, lifetimes, load, reconstruct, references,
+)
+
+c = load("tests/fixtures/chunks/ppc64-5.5-debug.luac")
+child = functions(c)["functions"][1]["path"]
+print(disassemble(c, function=child, children=False, raw=True))
+print(references(c, target="K5"))
+print(constants(c, search=b"\x00z\xff"))
+print(calls(c))
+print(lifetimes(c, ssa=True)["functions"][0]["blocks"][0])
+print(difference(c, c)["decoded_equal"])
+result = reconstruct(c, function=child, infer_names=True)
+print(result.captures, result.inferred_names)
+Path("example.dot").write_text(graphviz(control_flow(c)), encoding="utf8")
+Path("example.html").write_text(explorer(c), encoding="utf8")
+```
+
+See [assembly](assembly.md) for a byte-identical round trip and [format coverage](versions.md) for explicit Luau selection and older virtual machines.

@@ -59,6 +59,7 @@ class Lifter:
         self.skip: set[int] = set(ssa.cfg.bindings)
         self.open_values: tuple[int, Expr] | None = None
         self.open_start = -1
+        self.pending_results: str | None = None
         self.helper: str | None = None
         self.wrapped_children: set[int] = set()
         self.excess_iterators: dict[int, int] = {}
@@ -148,7 +149,26 @@ class Lifter:
         self.volatile.update(
             f"{names.spill}[{self.index_text(r)}]" for r in self.spilled & self.captured
         )
-        self.folder = Folder(ssa, self.volatile, set(names.scopes), self.targets)
+        retained = set(names.scopes)
+        if variant == "luau-ir" and not p.locals:
+            # Luau folds immutable locals, including constant operands of
+            # concatenation and conditions. Retain an actual reassignment
+            # when a stripped slot is initialized and updated in place.
+            initial = set()
+            for op in self.code:
+                if op.a in initial and (
+                    op.semantic in BINARY
+                    or op.name in UNARY
+                    or op.name in ("CONCAT", "LOADBOOL", "LOADK", "LOADNIL", "MOVE")
+                ):
+                    self.volatile.add(names.regs[op.a])
+                if op.name in ("LOADK", "LOADBOOL", "LOADNIL"):
+                    initial.add(op.a)
+                elif op.a in ssa.writes[op.pc]:
+                    initial.discard(op.a)
+                if p.templates.get(op.pc):
+                    retained.add(names.regs[op.a])
+        self.folder = Folder(ssa, self.volatile, retained, self.targets)
 
     def index_text(self, n: int) -> str:
         return f"{n}.0" if n in self.float_indices else str(n)
@@ -659,6 +679,40 @@ class Lifter:
             self.fail(f"unsupported standalone {n}")
         return Statement("assign", pc, (self.reg(a, True),), (value,), last=last)
 
+    def _hold_results(self, i: Instruction) -> None:
+        """Keep a Luau producer ahead of a delayed fast-call lookup."""
+        assert self.open_values is not None
+        base, value = self.open_values
+        if (
+            self.variant != "luau-ir"
+            or i.name not in ("GETGLOBAL", "GETTABLE", "GETUPVAL", "MOVE")
+            or i.a >= base
+            or i.pc in self.targets
+        ):
+            self.fail("unconsumed open results")
+        if self.open_start < 0:
+            return
+        if value.kind != "vararg":
+            if not self.pending_results:
+                self.pending_results = self.names.allocate("pending_results")
+            saved = Expr("name", self.pending_results)
+            pack = Expr("name", self.names.chunk.builtin("table.pack"))
+            expand = Expr("name", self.names.chunk.builtin("table.unpack"))
+            stmt = Statement(
+                "assign",
+                i.pc - 1,
+                (saved,),
+                (Expr("call", args=(pack, value)),),
+                start=self.open_start,
+            )
+            self.folder.add(stmt)
+            size = Expr("field", "n", (saved,))
+            self.open_values = (
+                base,
+                Expr("call", args=(expand, saved, Expr("literal", "1"), size), expand=True),
+            )
+        self.open_start = -1
+
     def run(self) -> list[Statement]:
         for i in self.code:
             self.pc = i.pc
@@ -669,7 +723,7 @@ class Lifter:
                 "TAILCALL",
                 "RETURN",
             ):
-                self.fail("unconsumed open results")
+                self._hold_results(i)
             stmt = self.lift(i)
             if stmt is None:
                 continue
