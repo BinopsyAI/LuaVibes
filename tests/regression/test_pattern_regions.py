@@ -25,7 +25,11 @@ from luadec.patterns.signatures import profile
 def luau(version: int, source: str, level: int = 1, *, feedback: bool = False) -> LuauChunk:
     if not matches(PROFILES[version][0]):
         pytest.skip("optional Luau compiler")
-    return load_luau(compile_program(version, source.encode(), (level, 0, 0), feedback=feedback)[0])
+    chunk = load_luau(
+        compile_program(version, source.encode(), (level, 0, 0), feedback=feedback)[0]
+    )
+    assert isinstance(chunk, LuauChunk)
+    return chunk
 
 
 @pytest.mark.parametrize("version", [1, 6, 7, 14])
@@ -134,7 +138,7 @@ def test_distinct_producers_and_effect_order(version: str) -> None:
         assert any(expected in d.actions for d in result.pattern_evidence), source
         rebuilt = load(execute(cmd, result.source.encode())[0])
         assert compare_chunks(chunk, rebuilt).status == "exact", result.source
-    source = b"""Costs = {unit=47}
+    program = b"""Costs = {unit=47}
 function ReadIndex()
   print("index")
   Costs = {unit=91}
@@ -145,10 +149,10 @@ function First() print("first") return 0/0 end
 function Second() print("second") return 3 end
 if First()>Second() then print("bad") else print("good") end
 """
-    result = reconstruct(load(execute(cmd, source)[0]))
+    result = reconstruct(load(execute(cmd, program)[0]))
     engine = [str(base / "lua"), "-"]
     assert (
-        execute(engine, source)
+        execute(engine, program)
         == execute(engine, result.source.encode())
         == (b"index\n47\t91\nfirst\nsecond\ngood\n", b"")
     )

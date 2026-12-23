@@ -78,7 +78,7 @@ def test_view_consistency(fixtures: Path, name: str) -> None:
         for b in blocks.values():
             assert b["offset"] == rows[b["start_pc"] - 1]["offset"]
             assert b["operations"][0]["owner"] is None
-        expected = {}
+        expected: dict[str, list[int]] = {}
         for site in refs["functions"][index]["references"]:
             if site["role"] == "use":
                 expected.setdefault(site["target"], []).append(site["pc"])

@@ -61,7 +61,11 @@ def test_supported_layouts(filename: str) -> None:
         assert "TSETM" in disassemble(chunk)
         assert "Normalized LuaJIT" in dump_ssa(chunk)
         assert "FNEW" in decompile(chunk, annotate=True)
-        assert "TDUP" in {op.name for _, p in chunk.main.walk() for op in decode(p, chunk.version)}
+        names: set[str] = set()
+        for _, proto in chunk.main.walk():
+            assert isinstance(proto, JitPrototype)
+            names.update(op.name for op in decode(proto, chunk.version))
+        assert "TDUP" in names
     source = decompile(chunk)
     assert r"\000z\255" in source
     assert "print(" in source

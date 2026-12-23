@@ -72,7 +72,7 @@ def test_compiler_matrix(data):
 
 def test_active_rules_have_compiler_witnesses(data):
     catalog, policy = data
-    totals = Counter()
+    totals: Counter[str] = Counter()
     for label, row in policy["profiles"].items():
         groups = {v["series"] for v in catalog["producers"].values() if v["profile"] == label}
         results = [catalog["series"][k] for k in groups]
