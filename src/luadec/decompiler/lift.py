@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from math import copysign
 from typing import NoReturn
 
 from ..analysis import SSA
@@ -45,12 +46,23 @@ class Lifter:
         self.names = names
         # LNUM interning can reuse the first spelling of a numeric constant.
         # Synthetic indices must not change a later 1.0 into integer 1.
+        # The 5.1 compiler interns both signs of zero in one slot. A
+        # generated SETLIST offset must not claim the opposite sign first.
+        self.negative_zero = (
+            version == "5.1"
+            and (variant == "standard" or variant.startswith("lnum"))
+            and any(type(v) is float and v == 0 and copysign(1, v) < 0 for v in p.constants)
+        )
         self.float_indices = (
             {int(x) for x in p.constants if type(x) is float and x.is_integer() and 0 <= x <= 2**31}
             if variant.startswith("lnum")
             else set()
         )
-        self.ups = [self._binding(name) for name in ups] if variant.startswith("lnum") else ups
+        self.ups = (
+            [self._binding(name) for name in ups]
+            if variant.startswith("lnum") or (version == "5.1" and variant == "standard")
+            else ups
+        )
         self.outer_names: set[str] = set()
         self.child = child
         self.code = ssa.cfg.code
@@ -195,6 +207,8 @@ class Lifter:
         )
 
     def index_text(self, n: int) -> str:
+        if n == 0 and self.negative_zero:
+            return "-0.0"
         return f"{n}.0" if n in self.float_indices else str(n)
 
     def _binding(self, name: str) -> str:
@@ -203,6 +217,8 @@ class Lifter:
         base, bracket, suffix = name.partition("[")
         if bracket and suffix.endswith("]"):
             n = suffix[:-1].removesuffix(".0")
+            if n == "-0":
+                n = "0"
             if n.isdecimal():
                 return f"{base}[{self.index_text(int(n))}]"
         return name
@@ -954,9 +970,7 @@ class Lifter:
                     args=(
                         Expr("name", self.helper),
                         stmt.lhs[0],
-                        Expr(
-                            "literal", self.index_text(stmt.dest) if stmt.dest is not None else "0"
-                        ),
+                        Expr("literal", self.index_text(stmt.dest or 0)),
                         *stmt.rhs,
                     ),
                 )

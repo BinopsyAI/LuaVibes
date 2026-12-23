@@ -298,3 +298,44 @@ return action, u, First() > Second()"""
     a = verify(c, result, compiler=exe)
     b = verify(c, result.source, compiler=exe)
     assert a.passed and a.status == b.status and a.details == b.details
+
+
+@pytest.mark.parametrize("kind", ["5.1", "lnum32", "lnum64"])
+@pytest.mark.parametrize("strip", [True, False])
+@pytest.mark.parametrize("sign", ["-", ""])
+def test_open_flush_offset_preserves_signed_zero(kind: str, strip: bool, sign: str) -> None:
+    root = ARTIFACTS / "x86_64" / kind if kind == "5.1" else OUT / kind
+    if not (root / "luac").exists():
+        pytest.skip("optional compiler")
+    source = f"local t={{1,x=2,...}}\nprint(t[1],1/{sign}0.0)".encode()
+    command = compiler(root / "luac", strip)
+    c = load(execute(command, source)[0])
+    result = reconstruct(c)
+    assert result.generated_functions == 1
+    engine = [str(root / "lua"), "-"]
+    before = execute(engine, source)
+    assert before[0] == f"1\t{sign}inf\n".encode()
+    assert before == execute(engine, result.source.encode())
+    assert verify(c, result, compiler=root / "luac").passed
+
+
+@pytest.mark.parametrize("kind", ["lnum32", "lnum64"])
+@pytest.mark.parametrize("debug", [False, True])
+@pytest.mark.parametrize("condition", ["X==Y", "_VERSION>_VERSION"])
+def test_forward_label_does_not_change_float_arithmetic(
+    kind: str, debug: bool, condition: str
+) -> None:
+    base = OUT / kind
+    if not (base / "luac").exists():
+        pytest.skip("optional compiler")
+    n = 7 if debug else 6
+    source = f"local q=a and (b or c) or {condition}\nlocal n={n}.0\nprint(n^22+1==n^22)".encode()
+    c = load(execute(compiler(base / "luac", not debug), source)[0])
+    engine = [str(base / "lua"), "-"]
+    expected = execute(engine, source)
+    assert expected == (b"true\n", b"")
+    for enabled in (False, True):
+        result = reconstruct(c, use_patterns=enabled)
+        if enabled:
+            assert f"skip_to = {n}.0" in result.source and f"skip_to == {n}.0" in result.source
+        assert execute(engine, result.source.encode()) == expected

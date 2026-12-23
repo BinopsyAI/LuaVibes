@@ -55,22 +55,26 @@ def unreachable_guards50(
     return output, omitted
 
 
-def forward_skips(items: list[Statement], flag: str) -> list[Statement]:
+def forward_skips(
+    items: list[Statement], flag: str, number: Callable[[int], str] = str
+) -> list[Statement]:
     """Guard the intervening statements of non-local forward edges."""
     out: list[Statement] = []
     guarded = False
     test = Expr("un", "not ", (Expr("name", flag),))
     for s in items:
-        if s.kind == "label":
-            text = f"if {flag} == {s.dest} then {flag} = nil end"
+        if s.kind in ("goto", "label") and s.dest is None:
+            raise ReconstructionError("missing destination for a forward transfer")
+        if s.kind == "label" and s.dest is not None:
+            text = f"if {flag} == {number(s.dest)} then {flag} = nil end"
             out.append(Statement("raw", s.pc, rhs=(Expr("raw", text),)))
             continue
         jumps = any(q.kind == "goto" for q in s.walk())
-        if s.kind == "goto":
-            s = Statement("assign", s.pc, (Expr("name", flag),), (Expr("literal", str(s.dest)),))
+        if s.kind == "goto" and s.dest is not None:
+            s = Statement("assign", s.pc, (Expr("name", flag),), (Expr("literal", number(s.dest)),))
         elif jumps:
-            s.body = forward_skips(s.body, flag)
-            s.other = forward_skips(s.other, flag)
+            s.body = forward_skips(s.body, flag, number)
+            s.other = forward_skips(s.other, flag, number)
             if s.kind in ("for", "forin", "while", "repeat"):
                 s.body.append(
                     Statement(

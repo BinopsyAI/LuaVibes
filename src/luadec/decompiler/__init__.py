@@ -632,7 +632,9 @@ def reconstruct(
                         f"pc {s.pc + 1}: unstructured Lua {version} backward edge"
                     )
             flag = names.allocate("skip_to")
-            items = forward_skips(items, flag)
+            # A generated label can be the compiler's first use of a
+            # numeric constant. Match the prototype's numeric type.
+            items = forward_skips(items, flag, lift.index_text)
         early_main = not depth and p.stack_version is not None and p.stack_version < "3.1"
         if early_main:
             items = _early_sections(items, lift, flag, original.main)
