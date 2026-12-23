@@ -94,6 +94,8 @@ def build(
         "bits": target.bits,
         "endian": target.endian,
         "flags": flags,
+        "source_prefix": f"Python-{PYTHON}",
+        "relative_vpath": True,
         "link": ldflags,
     }
     if (
@@ -117,7 +119,9 @@ def build(
             "AR": target.tool("ar"),
             "RANLIB": target.tool("ranlib"),
             "READELF": target.tool("readelf"),
-            "CFLAGS": flags,
+            # __FILE__ in the shipped interpreter should name the
+            # upstream source, independent of the checkout location.
+            "CFLAGS": flags + f" -ffile-prefix-map={src}=Python-{PYTHON}",
             "LDFLAGS": ldflags,
             "MODULE_BUILDTYPE": "static",
             "ac_cv_file__dev_ptmx": "yes",
@@ -141,9 +145,14 @@ def build(
             log,
             env=env,
         )
-        run_logged(["make", f"-j{jobs}", "python"], directory, log, env=env)
+        # getpath.c also embeds VPATH as a string literal, outside the
+        # compiler's __FILE__ prefix replacement.
+        vpath = os.path.relpath(src, directory)
+        run_logged(["make", f"-j{jobs}", f"VPATH={vpath}", "python"], directory, log, env=env)
         exe.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(directory / "python", exe)
+        if os.fsencode(ROOT) in exe.read_bytes():
+            raise ValueError("target interpreter still contains the absolute project directory")
         stdlib = out / "lib/python3.12"
         shutil.copytree(
             src / "Lib",
@@ -167,7 +176,7 @@ def build(
                 "-s",
                 str(out),
                 "-p",
-                str(target.runtime),
+                str(target.runtime.relative_to(ROOT)),
                 str(stdlib),
             ],
             directory,
