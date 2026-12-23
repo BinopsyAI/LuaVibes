@@ -616,6 +616,90 @@ class Folder:
         del self.output[start:]
         return True
 
+    def guarded_methods(self, items: list[Statement]) -> None:
+        """Retry a saved method after structuring its short-circuit argument."""
+        if self.stack_version or self.delayed_method:
+            return
+        output: list[Statement] = []
+        for stmt in items:
+            if stmt.body:
+                self.guarded_methods(stmt.body)
+            if stmt.other:
+                self.guarded_methods(stmt.other)
+            if (
+                len(output) >= (3 if self.jit else 2)
+                and stmt.kind in ("return", "call", "assign")
+                and len(stmt.rhs) == 1
+                and stmt.rhs[0].kind == "call"
+                and len(stmt.rhs[0].args) >= 3
+            ):
+                self._guarded_method(output, stmt)
+            output.append(stmt)
+        items[:] = output
+
+    def _guarded_method(self, output: list[Statement], stmt: Statement) -> None:
+        lookup, guard = output[-2:]
+        target = stmt.rhs[0].args[2]
+        if (
+            guard.kind != "assign"
+            or len(guard.lhs) != 1
+            or len(guard.rhs) != 1
+            or guard.rhs[0].kind != "bin"
+            or guard.rhs[0].text not in ("and", "or")
+            or target.kind != "reg"
+            or target.pc < 0
+            or (target.reg, target.text) != (guard.lhs[0].reg, guard.lhs[0].text)
+            or target.text in self.captured
+            or target.text in self.local_names
+            or (guard.pc, target.pc) in self.guidance.retain
+            or guard.start in self.targets
+            or lookup.last + 1 != guard.start
+            or guard.last + 1 != stmt.start
+        ):
+            return
+        # Only consume a local diamond. An outside edge into the merge, a
+        # surviving use of the merged result or a capture needs explicit slots.
+        cfg = self.ssa.cfg
+        phi = self.ssa.phis.get(stmt.start, {}).get(target.reg)
+        if (
+            not phi
+            or self.ssa.reads[target.pc].get(target.reg) != phi.value
+            or self.ssa.uses.get(phi.value) != [target.pc]
+            or not all(guard.start < cfg.blocks[pred].stop <= stmt.start for pred in phi.incoming)
+        ):
+            return
+        if self.jit:
+            if not self._jit_method(output[-3], lookup, stmt):
+                return
+            start = output[-3].start
+            del output[-3:]
+        else:
+            if (
+                lookup.kind != "assign"
+                or len(lookup.lhs) != 2
+                or cfg.code[lookup.pc].name != "SELF"
+            ):
+                return
+            # Unfolded SELF statements were reversed for parallel assignment.
+            saved = replace(lookup, lhs=lookup.lhs[::-1], rhs=lookup.rhs[::-1])
+            if not self._method(saved, stmt):
+                return
+            start = lookup.start
+            del output[-2:]
+        call = stmt.rhs[0]
+        stmt.start = start
+        stmt.rhs = (call.substitute(target, guard.rhs[0]),)
+        if (
+            output
+            and start not in self.targets
+            and output[-1].last + 1 == start
+            and output[-1].kind == "assign"
+            and len(output[-1].lhs) == 1
+            and output[-1].lhs[0].reg == call.args[0].reg
+            and self._fold(output[-1], stmt)
+        ):
+            stmt.start = output.pop().start
+
     def add(self, stmt: Statement) -> None:
         depth = 0
         # Wide returns and calls have many siblings but need not be deeply

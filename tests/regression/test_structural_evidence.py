@@ -394,3 +394,30 @@ def test_multivalue_arity_and_emitted_table_unpack(c: Compiler) -> None:
             if size > 64:
                 wrong = c.compile(f"local t={{{expr}}} return t[2],t[1]")
                 assert not compare_chunks(original, wrong).passed
+
+
+@pytest.mark.parametrize("c", PRODUCERS, ids=lambda c: c.name)
+def test_producer_count_swaps_and_rewritten_packs(c: Compiler) -> None:
+    checked(c)
+    for other in ("G()", "G(1)"):
+        pairs = [
+            (
+                f"local a,b=F() local c,d,e={other} return a,b,c,d,e",
+                f"local a,b,c=F() local d,e={other} return a,b,c,d,e",
+            ),
+            (
+                f"local a,b=F() local c={other} return a,b,c",
+                f"local a,b=(F()) local c,d={other} return a,b,c",
+            ),
+            ("return {F()},{nil," + other + "}", "return {nil,F()},{" + other + "}"),
+        ]
+        for before, after in pairs:
+            result = compare_chunks(c.compile(before), c.compile(after))
+            assert not result.passed, (before, after)
+    source = "local " + ",".join(f"v{k}" for k in range(65)) + "=F() return v0,v64"
+    original = c.compile(source)
+    recovered = reconstruct(original).source
+    assert "local results = {F()}" in recovered
+    for change in ("results[1]=nil", "local alias=results alias[1]=nil", "results={}"):
+        altered = recovered.replace("local results = {F()}", "local results = {F()}\n  " + change)
+        assert not compare_chunks(original, c.compile(altered)).passed

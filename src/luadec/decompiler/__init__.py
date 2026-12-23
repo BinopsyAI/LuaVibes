@@ -635,6 +635,7 @@ def reconstruct(
             historical=bool(p.stack_version),
             jit_dead=dead if original.is_jit else frozenset(),
         )
+        lift.folder.guarded_methods(items)
         if p.stack_version:
             from ..stack.source import fold_guards
 

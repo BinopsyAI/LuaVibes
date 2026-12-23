@@ -232,3 +232,36 @@ def test_jit_capture_slots_and_loop_marker(kind: str) -> None:
     assert "capture U0 <- U0, capture U1 <- R0" in closure["comment"]
     assert closure["reads"] == (0,) and closure["upvalues"] == [0]
     assert assemble(assembly(data)) == data
+
+
+@pytest.mark.parametrize("kind", [*NATIVE_JIT, *RELEASES])
+def test_method_lookup_precedes_short_circuit_argument(kind: str) -> None:
+    if kind in NATIVE_JIT:
+        if not (OUT / kind / "luajit").exists():
+            pytest.skip("optional LuaJIT compiler")
+        compiler = Compiler("luajit", kind, "strip")
+    else:
+        compiler = Compiler("target", RELEASES[kind][0], "strip")
+    for source in (
+        "return A:m(B or C, ...)",
+        "return function(x,b,c) return x:m(b and c) end",
+        "return function(x,b,c) return x:m(b and c or 1) end",
+    ):
+        original = compiler.compile(source)
+        result = reconstruct(original)
+        assert ":m(" in result.source
+        assert compare_chunks(original, compiler.compile(result.source)).status == "exact"
+    program = """
+    local active=false
+    local obj=setmetatable({}, {__index=function(_,name)
+      active=not active
+      print(name,active)
+      return function(self,x) return x end
+    end})
+    local function operand() print("operand") return 23 end
+    for i=1,4 do print(obj:test(active and operand() or 5)) end
+    """
+    if kind in NATIVE_JIT:
+        assert check_jit(kind, program.encode()) == 2
+    else:
+        compare(kind, program)

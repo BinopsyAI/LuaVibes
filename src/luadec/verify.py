@@ -270,6 +270,59 @@ def _arity(c: Chunk, p: Prototype) -> tuple[int, bool]:
 
 
 @dataclass(slots=True)
+class _ResultSites:
+    """Relate counts to their producers without depending on statement order."""
+
+    inputs: Counter[tuple[int | None, int]] = field(default_factory=Counter)
+    names: dict[bytes, Counter[int]] = field(default_factory=dict)
+
+    def observe(
+        self,
+        p: Prototype,
+        code: list[Instruction] | list[Op],
+        pc: int,
+        count: int,
+        *,
+        name_only: bool = False,
+    ) -> None:
+        producer = code[pc]
+        if producer.name in ("VARG", "VARARG"):
+            self.inputs[None, count] += 1
+            return
+        if isinstance(producer, Op):
+            width = producer.arg - 1 if producer.name == "CALL" else -1
+        else:
+            width = producer.b - 1
+        if not name_only:
+            self.inputs[width, count] += 1
+        if width or not pc:
+            return
+        # A direct no-argument call can carry a known lookup key. Avoid
+        # guessing through moves, intervening argument setup or aliases.
+        prior = code[pc - 1]
+        if prior.a != producer.a:
+            return
+        label: object = None
+        if isinstance(prior, Op):
+            if prior.name == "GGET" and isinstance(p, JitPrototype):
+                label = p.objects[prior.d]
+        elif prior.name == "GETGLOBAL":
+            label = p.constants[prior.bx]
+        elif prior.name == "GETTABUP" and (prior.modern or prior.c >= prior.rk_base):
+            label = p.constants[prior.c if prior.modern else prior.c - prior.rk_base]
+        if isinstance(label, bytes):
+            self.names.setdefault(label, Counter())[count] += 1
+
+    def differs(self, other: _ResultSites) -> bool:
+        if self.inputs != other.inputs:
+            return True
+        return any(
+            self.names[k].total() == other.names[k].total() and self.names[k] != other.names[k]
+            for k in self.names.keys() & other.names.keys()
+        )
+
+
+@dataclass(slots=True)
 class _Facts:
     items: set[Key] = field(default_factory=set)
     returns: set[int] = field(default_factory=set)
@@ -278,6 +331,8 @@ class _Facts:
     open_lists: Counter[int] = field(default_factory=Counter)
     multi_results: Counter[tuple[str, int]] = field(default_factory=Counter)
     unpacked: Counter[tuple[str, int]] = field(default_factory=Counter)
+    fixed_sites: _ResultSites = field(default_factory=_ResultSites)
+    list_sites: _ResultSites = field(default_factory=_ResultSites)
     field_writes: Counter[tuple[Key, Key]] = field(default_factory=Counter)
     table_fields: list[Counter[tuple[Key, Key]]] = field(default_factory=list)
     extended_slots: dict[tuple[str, int], set[Key]] = field(default_factory=dict)
@@ -299,9 +354,13 @@ def _unpack_width(p: Prototype, code: list[Instruction] | list[Op], pc: int, bas
         op = code[at]
         if op.name in ("MOVE", "MOV", "SETTABLE", "SETFIELD", "SETI", "TSETB", "TSETV"):
             if op.name in ("MOVE", "MOV"):
-                if op.a == base:
+                source = op.d if isinstance(op, Op) else op.b
+                if op.a == base or source == base:
                     break
                 loaded.pop(op.a, None)
+            elif (op.b if isinstance(op, Op) else op.a) == base:
+                # The readback must observe the original packed entries.
+                break
             continue
         if op.a == base:
             break
@@ -333,7 +392,10 @@ def _record_list(
     offset: int,
 ) -> None:
     facts.open_lists[offset] += 1
-    if not offset and pc and code[pc - 1].name in ("CALL", "CALLM", "VARARG", "VARG"):
+    if pc and code[pc - 1].name in ("CALL", "CALLM", "VARARG", "VARG"):
+        facts.list_sites.observe(p, code, pc - 1, offset)
+        if offset:
+            return
         width = _unpack_width(p, code, pc, base)
         if width > 64:
             kind = "vararg" if code[pc - 1].name in ("VARARG", "VARG") else "call"
@@ -349,7 +411,12 @@ def _result_changes(before: _Facts, after: _Facts) -> tuple[bool, bool]:
         consumed = min(n, max(0, lists[0] - before.open_lists[0]))
         lists[0] -= consumed
         missing[shape] -= consumed
-    return bool(+missing or after.multi_results - before.multi_results), lists != before.open_lists
+    fixed = bool(+missing or after.multi_results - before.multi_results)
+    spread = lists != before.open_lists
+    if before.multi_results == after.multi_results and before.open_lists == after.open_lists:
+        fixed |= before.fixed_sites.differs(after.fixed_sites)
+        spread |= before.list_sites.differs(after.list_sites)
+    return fixed, spread
 
 
 def _jit_reachable(ops: list[Op]) -> set[int]:
@@ -675,6 +742,9 @@ def _facts(c: Chunk, p: Prototype, table: OpcodeTable | None) -> _Facts:
                 facts.call_widths[width] += 1
             if op.name in ("CALL", "CALLM", "VARG") and op.b > 2:
                 facts.multi_results["vararg" if op.name == "VARG" else "call", op.b - 1] += 1
+                facts.fixed_sites.observe(p, ops, op.pc, op.b - 1)
+            elif op.name == "CALL" and op.b == 2 and op.arg == 1:
+                facts.fixed_sites.observe(p, ops, op.pc, 1, name_only=True)
             if op.name == "TSETM":
                 bias = p.constants[op.d]
                 if isinstance(bias, (int, float)) and 2**52 < bias < 2**53:
@@ -712,6 +782,9 @@ def _facts(c: Chunk, p: Prototype, table: OpcodeTable | None) -> _Facts:
                 facts.call_widths[width] += 1
             if not p.stack_version and i.name in ("CALL", "VARARG") and i.count > 2:
                 facts.multi_results["vararg" if i.name == "VARARG" else "call", i.count - 1] += 1
+                facts.fixed_sites.observe(p, cfg.code, i.pc, i.count - 1)
+            elif not p.stack_version and i.name == "CALL" and i.count == 2 and i.b == 1:
+                facts.fixed_sites.observe(p, cfg.code, i.pc, 1, name_only=True)
             if not p.stack_version and (
                 i.name == "SETLISTO" or (i.name == "SETLIST" and i.version != "5.0" and i.b == 0)
             ):
