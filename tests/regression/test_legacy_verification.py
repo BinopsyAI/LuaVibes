@@ -280,3 +280,21 @@ def test_string_verification_recognizes_generated_helpers(
     assert not verify(
         c, r.source + "\nlocal function extra(a,b) return a,b end\nprint(extra(1,2))", compiler=exe
     ).passed
+
+
+@pytest.mark.parametrize("kind", ["5.1", "5.4", "luajit-v2.1"])
+@pytest.mark.parametrize("enabled", [True, False])
+def test_text_verification_tracks_capture_helpers_and_comparison(kind: str, enabled: bool) -> None:
+    exe = OUT / kind / "luajit" if kind.startswith("lua") else ARTIFACTS / "x86_64" / kind / "luac"
+    if not exe.is_file():
+        pytest.skip("optional compiler")
+    src = b"""local action
+do local term=Value action=function() return term end end
+local u=Modifier
+return action, u, First() > Second()"""
+    c = load(execute(compiler(exe, True), src)[0])
+    result = reconstruct(c, use_patterns=enabled)
+    assert result.generated_functions and bool(result.pattern_evidence) == enabled
+    a = verify(c, result, compiler=exe)
+    b = verify(c, result.source, compiler=exe)
+    assert a.passed and a.status == b.status and a.details == b.details

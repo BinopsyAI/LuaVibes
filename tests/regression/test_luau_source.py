@@ -167,9 +167,37 @@ return after"""
     compiler = TEST_VM.parent / PROFILES[14][0] / "compile"
     result = verify(c, r, compiler=compiler)
     assert result.passed, result
-    assert result.details["expected_helpers"] == 3
+    # Only make's immutable parameter can be captured directly. The two
+    # inlined creation sites still need distinct snapshots of reused slots.
+    assert result.details["expected_helpers"] == 2
+    assert [(e.function, e.actions) for e in r.pattern_evidence] == [
+        ("main.0", ("immutable-capture",))
+    ]
+    baseline = reconstruct(c, annotate=True, use_patterns=False)
+    unassisted = verify(c, baseline.source, compiler=compiler)
+    assert unassisted.passed and unassisted.details["expected_helpers"] == 3
     assert all(e["function"] in paths for e in result.details["examples"])
     extra = replace(
         r, source="local function extra(x) return x+2 end\nprint(extra(4))\n" + r.source
     )
     assert not verify(c, extra, compiler=compiler).passed
+
+
+@pytest.mark.parametrize("version", [1, 2, 14])
+@pytest.mark.parametrize("annotate,hints", [(False, False), (True, True)])
+def test_text_verification_restores_the_selected_pattern_mode(
+    version: int, annotate: bool, hints: bool
+) -> None:
+    if not matches(PROFILES[version][0]):
+        pytest.skip("optional Luau compiler")
+    source = b"local n=Value\nreturn function(v) return n+v end"
+    c = load_luau(compile_program(version, source, (1, 0, 0))[0])
+    compiler = TEST_VM.parent / PROFILES[version][0] / "compile"
+    for enabled in (False, True):
+        r = reconstruct(c, annotate=annotate, infer_names=hints, use_patterns=enabled)
+        assert r.generated_functions == int(not enabled)
+        direct = verify(c, r, compiler=compiler)
+        plain = verify(c, r.source + "\n", compiler=compiler)
+        assert plain.passed and plain.status == direct.status
+        assert plain.details == direct.details
+        assert plain.details.get("expected_helpers", 0) == r.generated_functions

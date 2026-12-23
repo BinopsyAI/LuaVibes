@@ -652,6 +652,17 @@ def _comparison(
             candidate = reconstruct(
                 chunk, table=table, source_map=False, annotate=annotate, infer_names=hints
             )
+            if rendered != candidate.source.rstrip("\n") and candidate.pattern_evidence:
+                # The caller may have explicitly disabled compiler-derived
+                # choices. That can change which capture wrappers exist.
+                candidate = reconstruct(
+                    chunk,
+                    table=table,
+                    source_map=False,
+                    annotate=annotate,
+                    infer_names=hints,
+                    use_patterns=False,
+                )
             if rendered == candidate.source.rstrip("\n"):
                 tracked = candidate
                 break
