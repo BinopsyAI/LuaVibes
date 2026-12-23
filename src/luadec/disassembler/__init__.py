@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from typing import Any
 
 from ..chunk.prototype import Chunk, Constant, Prototype
 from ..errors import ChunkError, LuaError
 from ..inspection.selection import raw_prefix, selected
-from ..ir import Effects, check, effects
+from ..ir import Effects, check, effects, owners
 from ..literals import literal
 from ..opcodes import Instruction, OpcodeTable, instructions
 from ..opcodes.tables import MM
@@ -46,7 +46,12 @@ def _registers(regs: tuple[int, ...]) -> str:
 
 
 def describe(
-    p: Prototype, code: list[Instruction], i: Instruction, variant: str = "standard"
+    p: Prototype,
+    code: list[Instruction],
+    i: Instruction,
+    variant: str = "standard",
+    *,
+    owner: int | None = None,
 ) -> tuple[Effects, str]:
     comments: list[str] = []
     e = Effects()
@@ -57,6 +62,9 @@ def describe(
         check(p, code, i, e)
     except ChunkError as exc:
         return e, f"invalid: {exc}"
+    if owner is not None and code[owner].name == "CLOSURE":
+        e = replace(e, writes=())
+        comments.append(f"capture U{i.pc - owner - 1} for pc {owner + 1}")
     if i.target is not None:
         comments.append(f"to {i.target + 1}")
     if i.name == "CLOSURE":
@@ -127,9 +135,10 @@ def _listing(
     functions = []
     for path, p in selected(chunk, function, children):
         code = list(instructions(p, chunk.version, table))
+        owned = owners(p, code)
         rows = []
         for i in code:
-            e, comment = describe(p, code, i, chunk.header.variant)
+            e, comment = describe(p, code, i, chunk.header.variant, owner=owned.get(i.pc))
             rows.append(
                 {
                     "pc": i.pc + 1,
@@ -137,6 +146,8 @@ def _listing(
                     "word": i.word,
                     "line": p.lines[i.pc] if p.lines else None,
                     "opcode": i.opcode,
+                    "known": i.known,
+                    **({"owner": owned[i.pc] + 1} if i.pc in owned else {}),
                     "name": i.name,
                     "mode": i.mode,
                     "semantic": i.semantic,
@@ -229,8 +240,9 @@ def disassemble(
             ]
         )
         code = list(instructions(p, chunk.version, table))
+        owned = owners(p, code)
         for i in code:
-            _, comment = describe(p, code, i, chunk.header.variant)
+            _, comment = describe(p, code, i, chunk.header.variant, owner=owned.get(i.pc))
             line = str(p.lines[i.pc]) if p.lines and p.lines[i.pc] > 0 else "-"
             row = f"{i.pc + 1:6}  [{line}]  {i.name:12} {operands(i):16}"
             if raw:

@@ -24,7 +24,7 @@ luadec -d -ns -f 0 "$sample"
 luadec -f 0_0 "$sample" --source-map -o nested.lua
 ```
 
-`main` and `0` select the root. `main.0.1` and `0_0_1` select the second child of the root's first child. Paths and offsets in filtered views keep their original numbering. For Luau, `-f '#2'` selects a native prototype ID. Use `--no-children` or `-ns` for just the named prototype in a listing, graph, index, SSA or comparison. Recovered source includes the nested bodies it needs.
+`main` and `0` select the root. `main.0.1` and `0_0_1` select the second child of the root's first child. Paths and offsets in filtered views keep their original numbering. For Luau, `-f '#2'` selects a native prototype ID. The selected function appears first. A shared child keeps its whole-file path, which can lie outside the selected path prefix. Optimized files can also retain detached functions such as `proto0`. Use `--no-children` or `-ns` for just the named prototype in a listing, graph, index, SSA or comparison. Recovered source includes the nested bodies it needs.
 
 A selected function with no captures becomes `return function(...) ... end`. If it reads values from an enclosing scope, the file instead returns a factory. Call that factory with the upvalues in wire order to obtain the selected function. For example, the demonstration's `main.0` needs one captured value named `text`. The factory supplies a new binding. Other closures from the original chunk do not automatically share that binding. If a capture is the function's environment, supply the intended environment explicitly. Extremely wide environments above 180 slots use a single table with one-based indices.
 
@@ -60,9 +60,9 @@ luadec --ssa-dump --json "$sample" -o values.json
 
 If Graphviz is installed, `dot -Tsvg blocks.dot -o blocks.svg` renders a local copy. The JSON uses one-based native instruction numbers and zero-based absolute file offsets. Blocks include both endpoints. `idom` and `ipdom` denote immediate dominators and post-dominators. The synthetic exit has ID zero. A missing post-dominator can indicate a loop without a terminating path. A back edge targets a block that dominates its source.
 
-A conditional test that consumes or skips the following instruction has two possible edges. An arithmetic operation can enter its metamethod companion or skip it. LuaJIT's loop hotness hint does not imply a control transfer. Luau `AUX` words, capture descriptors and PUC data extensions stay attached to the owning instruction. The basic blocks used internally for SSA can group operations differently.
+A conditional test that consumes or skips the following instruction has two possible edges. An arithmetic operation can enter its metamethod companion or skip it. LuaJIT's loop hotness hint does not imply a control transfer. Luau `AUX` words, capture descriptors and PUC data extensions stay attached to the owning instruction. The basic blocks used internally for SSA can group operations differently. A Lua 5.4 or 5.5 arithmetic fallback writes the same slot as the preceding arithmetic instruction. SSA counts the pair as one definition. Custom opcodes with unknown semantics are available in listings and assembly. Flow, call sites and SSA require known instruction semantics.
 
-Recorded local ranges are one-based and end-exclusive in `--locals`. A value such as `R3.2` is the second definition of register 3 in static single assignment form. Its inclusive interval covers the observed definition and uses, including incoming values at control-flow merges. A value span is evidence about register use. It cannot restore a deleted source declaration. In normalized LuaJIT and Luau SSA, `native_pc` points back to the original dump. The legacy text SSA labels keep their zero-based block numbering.
+Recorded local ranges are one-based and end-exclusive in `--locals`. An empty range has no observable active slot in PUC-Lua debug metadata, so the JSON register is `null`. Luau retains every explicit register and alias in this view. Source recovery chooses one outer name when optimized aliases share a live slot. A value such as `R3.2` is the second definition of register 3 in static single assignment form. Its inclusive interval covers the observed definition and uses, including incoming values at control-flow merges. A value span is evidence about register use. It cannot restore a deleted source declaration. In normalized LuaJIT and Luau SSA, `native_pc` points back to the original dump. The legacy text SSA labels keep their zero-based block numbering.
 
 ## Suggest readable names
 
@@ -86,6 +86,8 @@ luadec --symbols names.json "$target" -o assisted.lua
 The exporter checks that the new map can be applied. An existing output directory receives `<chunk-sha256>.json`. The [recovery guide](recovery.md) explains how to assess matching donors and the trust limits of a candidate name.
 
 ## Compare existing chunks
+
+A filtered comparison covers the selected functions and their own serialized fields. In Lua 5.0, Lua 5.1 and Luau, the capture instructions live in the parent. Include that parent to compare which outer values the child captures.
 
 ```sh
 luadec --compare "$debug" "$target"

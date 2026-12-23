@@ -132,8 +132,6 @@ def _children(
         if "owner" in r:
             continue
         pc = r["pc"]
-        if pc < len(rows) and rows[pc]["name"] in ("EXTRAARG", "DATA", "AUX"):
-            rows[pc]["owner"] = pc
         child = None
         if c.is_luau and r.get("proto_id") is not None:
             child = by_id.get(r["proto_id"])

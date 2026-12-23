@@ -22,7 +22,9 @@ def _recorded(p: Prototype) -> list[dict[str, Any]]:
     )
     return [
         dict(
-            register=i,
+            # A zero-length PUC scope was never active. It has no
+            # observable slot in the debug record. Luau stores a slot explicitly.
+            register=i if x.start < x.end or isinstance(p, LuauPrototype) else None,
             name=x.name.decode("utf8", "backslashreplace"),
             name_hex=x.name.hex(),
             start_pc=x.start + 1,
@@ -162,9 +164,8 @@ def locals_text(doc: dict[str, Any]) -> str:
         lines.append(f"{f['path']}  recorded locals")
         for local in f["locals"]:
             name = literal(bytes.fromhex(local["name_hex"]), "5.1")
-            lines.append(
-                f"  R{local['register']} {name} [{local['start_pc']}, {local['end_pc_exclusive']})"
-            )
+            slot = f"R{local['register']}" if local["register"] is not None else "-"
+            lines.append(f"  {slot} {name} [{local['start_pc']}, {local['end_pc_exclusive']})")
         for event in f["events"]:
             text = literal(event["name"].encode(), "5.1") if event["name"] is not None else "end"
             lines.append(f"  line {event['line']} {text}")

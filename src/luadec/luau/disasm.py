@@ -68,6 +68,9 @@ def instruction(p: LuauPrototype, i: Op) -> dict[str, Any]:
     if fallback:
         label = "protected" if i.name == "FASTPCALL" else "builtin"
         notes.append(f"{label} {i.a}, fallback at pc {fallback.pc + 1}")
+    for reg in (*effects.reads, *effects.writes):
+        if not 0 <= reg < p.stack:
+            raise ChunkError(f"pc {i.pc + 1}: invalid Luau register R{reg}")
     if effects.writes:
         notes.append("write " + _registers(effects.writes))
     if effects.reads:
@@ -121,6 +124,27 @@ def instruction(p: LuauPrototype, i: Op) -> dict[str, Any]:
     )
 
 
+def _check_words(chunk: LuauChunk, path: str, rows: list[dict[str, Any]]) -> None:
+    """Mark non-executable words and check the complete native target set."""
+    for row in rows:
+        pc = row["pc"]
+        if row["name"] == "AUX":
+            row["owner"] = pc - 1
+        elif row["name"] == "CAPTURE" and "owner" not in row:
+            raise ChunkError(f"{path} pc {pc}: unexpected Luau CAPTURE")
+        elif row["proto_id"] is not None:
+            child = chunk.prototypes[row["proto_id"]]
+            for slot in range(len(child.upvalues)):
+                idx = pc + slot
+                if idx >= len(rows) or rows[idx]["name"] != "CAPTURE" or rows[idx]["a"] > 2:
+                    raise ChunkError(f"{path} pc {pc}: expected Luau CAPTURE for U{slot}")
+                rows[idx]["owner"] = pc
+    for row in rows:
+        dest = row["target"]
+        if dest is not None and (not 1 <= dest <= len(rows) or "owner" in rows[dest - 1]):
+            raise ChunkError(f"{path} pc {row['pc']}: invalid Luau jump target {dest}")
+
+
 def listing(chunk: Chunk, *, function: str | None = None, children: bool = True) -> dict[str, Any]:
     if not isinstance(chunk, LuauChunk):
         raise ChunkError("expected a Luau chunk")
@@ -129,10 +153,7 @@ def listing(chunk: Chunk, *, function: str | None = None, children: bool = True)
         if not isinstance(p, LuauPrototype):
             raise ChunkError("expected Luau prototype")
         rows = [instruction(p, i) for i in decode(p, chunk.revision)]
-        for row in rows:
-            dest = row["target"]
-            if dest is not None and (not 1 <= dest <= len(rows) or rows[dest - 1]["name"] == "AUX"):
-                raise ChunkError(f"{path} pc {row['pc']}: invalid Luau jump target {dest}")
+        _check_words(chunk, path, rows)
         functions.append(
             dict(
                 path=path,

@@ -99,6 +99,10 @@ def effects(p: Prototype, code: list[Instruction], i: Instruction) -> Effects:
         reads.extend(range(a, a + b) if i.modern else range(b, c + 1))
         writes.append(a)
     elif n in ("MMBIN", "MMBINI", "MMBINK"):
+        # The fallback stores its result into the preceding operation's
+        # destination. The SSA graph folds the two into a single definition.
+        if i.pc and code[i.pc - 1].semantic in BINARY:
+            writes.append(code[i.pc - 1].a)
         reads.append(a)
         if n != "MMBINI":
             rk(b, n == "MMBINK")
@@ -173,6 +177,42 @@ def effects(p: Prototype, code: list[Instruction], i: Instruction) -> Effects:
     return Effects(tuple(dict.fromkeys(reads)), tuple(writes), tuple(const), tuple(uv))
 
 
+def extension(i: Instruction) -> str | None:
+    if (
+        i.name == "LOADKX"
+        or (i.name == "NEWTABLE" and i.modern)
+        or (i.name == "SETLIST" and i.version != "5.0" and (i.k if i.modern else i.c == 0))
+    ):
+        return "DATA" if i.version == "5.1" else "EXTRAARG"
+    return None
+
+
+def owners(p: Prototype, code: list[Instruction]) -> dict[int, int]:
+    """Associate operand words with their instruction, using zero-based PCs."""
+    result: dict[int, int] = {}
+    for i in code:
+        pc = i.pc
+        if i.name == "CLOSURE" and i.version <= "5.1" and i.bx < len(p.children):
+            size = len(p.children[i.bx].upvalues)
+            bindings = code[pc + 1 : pc + 1 + size]
+            if len(bindings) == size and all(b.name in ("MOVE", "GETUPVAL") for b in bindings):
+                result.update((b.pc, pc) for b in bindings)
+        elif pc + 1 < len(code) and extension(i) == code[pc + 1].name:
+            result[pc + 1] = pc
+    return result
+
+
+def check_owners(code: list[Instruction], owned: dict[int, int]) -> None:
+    """Operand data cannot be an instruction or a branch destination."""
+    for i in code:
+        if i.name in ("EXTRAARG", "DATA") and i.pc not in owned:
+            # Preserve lossless assembly of unknown custom operations.
+            if not i.pc or code[i.pc - 1].known:
+                raise ChunkError(f"pc {i.pc + 1}: unexpected {i.name}")
+        if i.target is not None and i.target in owned:
+            raise ChunkError(f"pc {i.pc + 1}: branch targets operand word {i.target + 1}")
+
+
 def check(p: Prototype, code: list[Instruction], i: Instruction, e: Effects) -> None:
     def invalid(message: str) -> None:
         raise ChunkError(f"pc {i.pc + 1} {i.name}: {message}")
@@ -187,11 +227,6 @@ def check(p: Prototype, code: list[Instruction], i: Instruction, e: Effects) -> 
                 invalid(f"invalid {kind} reference {value}")
     if i.target is not None and not 0 <= i.target < len(code):
         invalid(f"branch target {i.target + 1} outside function")
-    if (
-        i.name == "LOADKX"
-        or (i.name == "NEWTABLE" and i.modern)
-        or (i.name == "SETLIST" and i.version != "5.0" and (i.k if i.modern else i.c == 0))
-    ):
-        expected = "DATA" if i.version == "5.1" else "EXTRAARG"
+    if expected := extension(i):
         if i.pc + 1 >= len(code) or code[i.pc + 1].name != expected:
             invalid(f"missing {expected}")

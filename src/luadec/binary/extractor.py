@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from ..chunk import DEFAULT_LIMITS, Chunk, Limits, parse
 from ..chunk.header import MAGIC
 from ..errors import ChunkError, LuaError
-from ..ir import check, effects
+from ..ir import check, check_owners, effects, owners
 from ..jit import MAGIC as JIT_MAGIC
 from ..opcodes import OpcodeTable, instructions
 from . import elf, macho, pe
@@ -98,6 +98,7 @@ def validate_references(chunk: Chunk, table: OpcodeTable | None = None) -> None:
         code = list(instructions(p, chunk.version, table))
         for i in code:
             check(p, code, i, effects(p, code, i))
+        check_owners(code, owners(p, code))
 
 
 def scan(

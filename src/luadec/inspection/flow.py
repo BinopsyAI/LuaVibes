@@ -56,7 +56,11 @@ def graph_for(f: Record) -> Record:
         pc = row["pc"]
         if "owner" in row:
             continue
-        if row["name"].startswith("UNKNOWN_") or row.get("comment", "").startswith("invalid:"):
+        if (
+            not row.get("known", True)
+            or row["name"].startswith("UNKNOWN_")
+            or row.get("comment", "").startswith("invalid:")
+        ):
             raise ChunkError(f"{path} pc {pc}: no control-flow model for {row['name']}")
         after = pc + 1
         while after <= size and rows[after - 1].get("owner") == pc:

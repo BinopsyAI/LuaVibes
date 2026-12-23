@@ -328,7 +328,7 @@
       }
       if(item.start_pc && item.start_pc<=frame.rows.length)pick(tr,item.start_pc);
       cell(tr,item.id?"SSA":doc.symbols?"Metadata¹":"Recorded","comment");
-      cell(tr,item.register!==undefined?"R"+item.register:"–","mn");
+      cell(tr,item.register!=null?"R"+item.register:"–","mn");
       cell(tr,item.id ? item.id+" · "+item.kind : item.name||"(end)","value");
       if(item.line!==undefined)cell(tr,"line "+item.line);
       else cell(tr,"["+item.start_pc+", "+(item.id?item.end_pc+"]":item.end_pc_exclusive+")"),"arg");

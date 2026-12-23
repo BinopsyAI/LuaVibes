@@ -153,3 +153,76 @@ def test_luau_fast_return_registers(fixtures: Path) -> None:
     sites = calls(c)["functions"][0]["sites"]
     assert any(site["builtin_id"] == 2 and site["fallback_pc"] == 14 for site in sites)
     assert references(c, target="B2")["functions"][0]["references"][0]["pc"] == 10
+
+
+def test_inline_descriptors_are_not_assignments(fixtures: Path) -> None:
+    from luadec import assembly, disassemble
+
+    path = fixtures / "chunks/x86_64-5.1-debug.luac"
+    c = load(path)
+    row = listing(c)["functions"][0]["instructions"][24]
+    assert row["name"] == "MOVE" and row["owner"] == 24 and row["writes"] == ()
+    assert row["reads"] == (1,) and "capture U0 for pc 24" in row["comment"]
+    assert row["comment"] in assembly(path) and row["comment"] in disassemble(c)
+    u = load_luau(fixtures / "luau/v03-capture.luac")
+    row = listing(u)["functions"][0]["instructions"][3]
+    assert row["name"] == "CAPTURE" and row["owner"] == 3
+
+
+def test_jit_varg_preserves_callee(fixtures: Path) -> None:
+    c = load(fixtures / "dialects/luajit-v2.1-debug.luac")
+    (site,) = calls(c, function="main.2", children=False)["functions"][0]["sites"]
+    assert site["op"] == "CALLM" and site["pc"] == 5 and site["register"] == 2
+    assert site["target"] == "main.2.0" and site["definition"] == 1
+
+
+def test_custom_mnemonic_without_semantics(fixtures: Path) -> None:
+    from dataclasses import replace
+
+    from luadec import LuaError, assemble, assembly, decompile
+    from luadec.analysis import dump_ssa
+    from luadec.opcodes import TABLES
+
+    path = fixtures / "chunks/x86_64-5.4-debug.luac"
+    c = load(path)
+    t = TABLES["5.4"]
+    renamed = replace(t, entries={**t.entries, 56: ("BRANCH", "sJ")})
+    inst = listing(c, renamed)["functions"][0]["instructions"][33]
+    assert not inst["known"] and inst["name"] == "BRANCH"
+    assert assemble(assembly(path, table=renamed)) == path.read_bytes()
+    for api in (control_flow, calls, dump_ssa, decompile):
+        with pytest.raises(LuaError, match="BRANCH"):
+            api(c, table=renamed)
+    with pytest.raises(LuaError, match="BRANCH"):
+        lifetimes(c, table=renamed, ssa=True)
+
+
+@pytest.mark.parametrize("version", ["5.4", "5.5"])
+def test_metamethod_destination_and_empty_local_scopes(version: str) -> None:
+    from targets import ARTIFACTS
+    from validate import execute
+
+    from luadec.inspection.locals import locals_text
+
+    compiler = ARTIFACTS / "x86_64" / version / "luac"
+    if not compiler.is_file():
+        pytest.skip("optional Lua compiler")
+    s = b"do local x,y,z=... end; local a,b=...; return a+b,a+1,a+1.5"
+    c = load(execute([str(compiler), "-o", "-", "-"], s)[0])
+    rows = listing(c)["functions"][0]["instructions"]
+    companions = [r for r in rows if r["name"].startswith("MMBIN")]
+    assert [r["name"] for r in companions] == ["MMBIN", "MMBINI", "MMBINK"]
+    refs = references(c)["functions"][0]["references"]
+    for row in companions:
+        dest = rows[row["pc"] - 2]["a"]
+        assert row["writes"] == (dest,)
+        assert any(
+            r["pc"] == row["pc"] and r["target"] == f"R{dest}" and r["role"] == "write"
+            for r in refs
+        )
+    doc = lifetimes(c, ssa=True)
+    slots = doc["functions"][0]["locals"]
+    assert [item["register"] for item in slots] == [None, None, None, 0, 1]
+    assert "RNone" not in locals_text(doc)
+    instructions = [i for b in doc["functions"][0]["blocks"] for i in b["instructions"]]
+    assert all(not i["writes"] for i in instructions if i["name"].startswith("MMBIN"))

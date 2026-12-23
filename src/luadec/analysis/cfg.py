@@ -6,8 +6,8 @@ from dataclasses import dataclass, field
 from itertools import pairwise
 
 from ..chunk.prototype import Prototype
-from ..errors import ChunkError
-from ..ir import Effects, check, effects
+from ..errors import ChunkError, ReconstructionError
+from ..ir import Effects, check, check_owners, effects, owners
 from ..opcodes import Instruction, OpcodeTable, instructions
 from ..opcodes.tables import MM, RETURNS, TESTS
 
@@ -102,13 +102,17 @@ def graph(p: Prototype, version: str, table: OpcodeTable | None = None) -> Graph
     code = list(instructions(p, version, table))
     size = len(code)
     starts = {0, size}
-    bindings: set[int] = set()
+    owned = owners(p, code)
+    check_owners(code, owned)
+    bindings = {pc for pc, parent in owned.items() if code[parent].name == "CLOSURE"}
     flow: list[Effects] = []
     for i in code:
+        if not i.known:
+            raise ReconstructionError(
+                f"pc {i.pc + 1}: unsupported instruction {i.name} ({i.word:#010x})"
+            )
         e = effects(p, code, i)
         check(p, code, i, e)
-        if version <= "5.1" and i.name == "CLOSURE":
-            bindings.update(range(i.pc + 1, i.pc + 1 + len(p.children[i.bx].upvalues)))
         # The fallback metamethod is part of the preceding arithmetic instruction.
         if i.pc in bindings or i.name in MM:
             e = Effects()

@@ -95,8 +95,6 @@ class Lifter:
                 )
             ):
                 self.skip.add(i.pc)
-            if not i.known:
-                self.fail(f"unsupported instruction {i.name} ({i.word:#010x})", i.pc)
             if i.name == "CLOSURE":
                 for reg in ssa.cfg.effects[i.pc].reads:
                     self.captured.add(reg)
