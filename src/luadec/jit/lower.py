@@ -10,8 +10,9 @@ import math
 import struct
 from dataclasses import replace
 
-from ..chunk.prototype import Chunk, Constant, Local, Prototype
+from ..chunk.prototype import Chunk, Constant, Prototype
 from ..errors import ReconstructionError
+from ..ir.lowering import RegisterBuilder
 from ..opcodes.tables import TABLES
 from .opcodes import PRIMITIVES, Op, check, decode
 from .reader import BITOPS, FR2, CData, Child, JitPrototype, Table
@@ -39,11 +40,10 @@ ORD = {name: n for n, (name, _) in IR_TABLE.entries.items()}
 CMP = {"ISLT": ("LT", 1), "ISGE": ("LT", 0), "ISLE": ("LE", 1), "ISGT": ("LE", 0)}
 
 
-class Lowerer:
+class Lowerer(RegisterBuilder[JitPrototype]):
     def __init__(self, chunk: Chunk, p: JitPrototype):
-        self.original = p
         self.chunk = chunk
-        self.p = Prototype(
+        output = Prototype(
             p.source,
             p.line_defined,
             p.last_line,
@@ -53,57 +53,7 @@ class Lowerer:
             upvalues=p.upvalues,
             call_gap=int(bool(chunk.header.dump_flags & FR2)),
         )
-        self.indices: dict[tuple[type, object], int] = {}
-        self.relocs: list[tuple[int, int]] = []
-        self.pcmap: list[int] = []
-        self.line = 0
-        self.pc = 0
-        self.temp = p.stack
-
-    def fail(self, msg: str) -> None:
-        raise ReconstructionError(f"LuaJIT pc {self.pc + 1}: {msg}")
-
-    def emit(self, name: str, a: int = 0, b: int = 0, c: int = 0, *, bx: int | None = None) -> None:
-        if not (0 <= a <= 255 and 0 <= b < 512 and 0 <= c < 512):
-            self.fail(f"{name} operand exceeds normalized frame")
-        if bx is None:
-            bx = (b << 9) | c
-        if not 0 <= bx < 1 << 18:
-            self.fail("constant pool exceeds normalized index range")
-        self.p.native_pcs.append(self.pc)
-        self.p.code.append(ORD[name] | (a << 6) | (bx << 14))
-        if self.original.lines:
-            self.p.lines.append(self.line)
-
-    def jump(self, name: str, dest: int | None, a: int = 0) -> None:
-        if dest is None or not 0 <= dest < len(self.original.code):
-            self.fail("jump target outside prototype")
-            return
-        self.relocs.append((len(self.p.code), dest))
-        self.emit(name, a)
-
-    def slot(self) -> int:
-        slot = self.temp
-        self.temp += 1
-        if self.temp > 255:
-            self.fail("no temporary slot left")
-        self.p.stack = max(self.p.stack, self.temp)
-        return slot
-
-    def const(self, c: Constant) -> int:
-        key = (type(c), struct.pack("<d", c) if isinstance(c, float) else c)
-        if key not in self.indices:
-            self.indices[key] = len(self.p.constants)
-            self.p.constants.append(c)
-        return self.indices[key]
-
-    def rk(self, c: Constant) -> int:
-        idx = self.const(c)
-        if idx < 256:
-            return 256 + idx
-        tmp = self.slot()
-        self.emit("LOADK", tmp, bx=idx)
-        return tmp
+        super().__init__(p, output, ORD, "LuaJIT")
 
     def value(self, i: Op) -> Constant:
         k = i.modes[2]
@@ -283,15 +233,7 @@ class Lowerer:
                 self.lower(replace(self.code[fixups[i.pc]], pc=i.pc))
             elif i.pc not in copies:
                 self.lower(i)
-        self.pcmap.append(len(p.code))
-        for pc, target in self.relocs:
-            bx = self.pcmap[target] - pc - 1 + 131071
-            if not 0 <= bx < 1 << 18:
-                self.fail("branch exceeds normalized range")
-            p.code[pc] |= bx << 14
-        for v in self.original.locals:
-            p.locals.append(Local(v.name, self.pcmap[v.start], self.pcmap[v.end]))
-        return p
+        return self.finish()
 
 
 def lower(chunk: Chunk) -> Chunk:
