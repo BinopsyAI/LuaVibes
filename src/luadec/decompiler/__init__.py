@@ -344,10 +344,13 @@ def reconstruct(
         if table is not None:
             raise ReconstructionError("PUC-Lua opcode tables cannot decode Luau")
         if annotate:
-            luau_rows = {f["path"]: f["instructions"] for f in luau_listing(original)["functions"]}
+            luau_rows = {
+                f["path"]: f["instructions"]
+                for f in luau_listing(whole, function=root)["functions"]
+            }
         chunk = luau_lower(chunk)
         table = luau_table
-        canonical = {getattr(p, "index", None): key for key, p in original.main.walk()}
+        canonical = {getattr(p, "index", None): key for key, p in whole.main.walk()}
         luau_paths = {key: canonical[p.native_id] for key, p in chunk.main.walk()}
         if len(set(luau_paths.values())) < len(luau_paths):
             issues.append(
@@ -492,7 +495,7 @@ def reconstruct(
         _loop_variables(items, lift)
         if proposals:
             used = _nested_names(items)
-            origin = root + luau_paths.get(path, path)[4:]
+            origin = luau_paths.get(path, root + path[4:])
             for reg, (_, pc, reason) in proposals.items():
                 label = names.regs[reg]
                 if label in used:
@@ -595,7 +598,8 @@ def reconstruct(
     if luau_paths:
         rows = [replace(row, path=luau_paths[row.path]) for row in rows]
         issues = [replace(issue, function=luau_paths[issue.function]) for issue in issues]
-    if standalone:
+        hints = list(dict.fromkeys(hints))
+    elif standalone:
         rows = [replace(row, path=root + row.path[4:]) for row in rows]
         issues = [replace(issue, function=root + issue.function[4:]) for issue in issues]
     if original.is_jit and annotate:
@@ -614,7 +618,7 @@ def reconstruct(
                     Origin(function_path, "annotation" if at is not None else "listing", at)
                 )
             rows = annotations + rows
-    result_map = make_map(original, text, rows, issues, root=root) if source_map else None
+    result_map = make_map(whole, text, rows, issues, root=root) if source_map else None
     if infer_names and result_map is not None:
         result_map["inferred_names"] = [asdict(h) for h in hints]
     if standalone and result_map is not None:

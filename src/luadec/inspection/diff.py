@@ -100,13 +100,16 @@ def difference(
     """Compare decoded fields by prototype path, reporting metadata separately."""
     root, _ = resolve(left, function)
     a = dict(selected(left, root, children))
-    b = {
-        name: p
-        for name, p in right.main.walk()
-        if name == root or (children and (root == "main" or name.startswith(root + ".")))
-    }
+    # An inlined Luau child may have a canonical name outside its
+    # referencing subtree. Apply the same native selection on both sides.
+    found = root == "main" or any(path == root for path, _ in right.main.walk())
+    b = dict(selected(right, root, children)) if found else {}
     source = {f["path"]: f for f in listing(left, function=root, children=children)["functions"]}
-    other = {f["path"]: f for f in listing(right)["functions"] if f["path"] in b}
+    other = (
+        {f["path"]: f for f in listing(right, function=root, children=children)["functions"]}
+        if found
+        else {}
+    )
     results: list[Record] = []
     layout = compatible(left, right)
     if left.is_jit:

@@ -106,3 +106,13 @@ def test_export_map(fixtures: Path, tmp_path: Path, capsys) -> None:
     assert main([*args, "-o", str(tmp_path)]) == 0
     assert json.loads((tmp_path / f"{doc['stripped_sha256']}.json").read_bytes()) == doc
     assert main([*args, "-o", str(debug)]) == 1 and debug.read_bytes() == b
+
+
+def test_luau_ssa_cli_by_id(fixtures: Path, capsys) -> None:
+    args = ["--luau", "--ssa-dump", "-f", "#0", str(fixtures / "luau/v14-shared.luac")]
+    assert main(args) == 0
+    text = capsys.readouterr().out
+    assert "function main.0.0 (" in text and "function main (" not in text
+    assert main([*args, "--json"]) == 0
+    (f,) = json.loads(capsys.readouterr().out)["functions"]
+    assert f["path"] == "main.0.0" and f["blocks"]

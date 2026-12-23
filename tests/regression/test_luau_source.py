@@ -38,18 +38,27 @@ def test_luau_optimized_closure_and_maps(version: int) -> None:
         "condition",
         "library",
         "recursive",
+        "numeric_alias",
+        "inlined_alias",
+        "outer_alias",
+        "recursive_slot",
+        "recursive_loop",
+        "method_vararg",
+        "method_open",
+        "method_order",
         "open",
         "state",
         "wide",
     ],
 )
-@pytest.mark.parametrize("settings", [(0, 0, 0), (2, 2, 1)])
+@pytest.mark.parametrize("settings", [(0, 0, 0), (1, 0, 0), (1, 2, 0), (2, 2, 0), (2, 2, 1)])
 def test_luau_behavior(program: str, settings: tuple[int, int, int]) -> None:
     if not matches("0.751") or not matches("0.751", runtime=True):
         pytest.skip("optional Luau tests not built")
     s = PROGRAMS[program].encode()
     c = load_luau(compile_program(14, s, settings)[0])
     r = reconstruct(c, annotate=True)
+    assert r.source_map and len(r.source_map["lines"]) == len(r.source.splitlines())
     assert execute([str(TEST_VM / "runtime")], s) == execute(
         [str(TEST_VM / "runtime")], r.source.encode()
     )
@@ -67,3 +76,100 @@ def test_protected_call_register_effects() -> None:
     assert fast["fallback_pc"] == 8
     site = calls(c)["functions"][0]["sites"][0]
     assert site["kind"] == "protected" and site["register"] == 3
+
+
+def test_vector_table_initializer() -> None:
+    if not matches("0.751") or not matches("0.751", runtime=True):
+        pytest.skip("optional Luau tests not built")
+    s = b'local t={x=vector.create(2,3,4), y=3, z=tonumber("11")}; print(t.x.z,t.y,t.z)'
+    c = load_luau(compile_program(14, s, (2, 2, 0))[0])
+    r = reconstruct(c)
+    assert "vector.create" in r.source
+    assert execute([str(TEST_VM / "runtime")], s) == execute(
+        [str(TEST_VM / "runtime")], r.source.encode()
+    )
+
+
+def test_shared_native_selection() -> None:
+    from luadec import difference, functions, lifetimes
+    from luadec.analysis import dump_ssa
+
+    if not matches("0.751"):
+        pytest.skip("optional Luau compiler")
+    s = b"""local function make(n)
+    return function(t) local x=t.foo; return x+n+x end
+end
+local function use(o) return make(o) end
+return use"""
+    c = load_luau(compile_program(14, s, (2, 0, 0))[0])
+    for selector in (None, "#2", "main.1"):
+        r = reconstruct(c, function=selector, annotate=True, infer_names=True)
+        assert r.source_map
+        original = {f["path"] for f in functions(c, function=selector)["functions"]}
+        assert "main.0.0" in original and "main.1" in original
+        assert {line["function"] for line in r.source_map["lines"]} == original
+        assert {f["path"] for f in r.source_map["functions"]} == original
+        assert [h.function for h in r.inferred_names] == ["main.0.0"]
+        assert difference(c, c, function=selector)["decoded_equal"]
+        ssa = dump_ssa(c, function=selector)
+        assert "main.1.0" not in ssa and ssa.count("function main.0.0 (") == 1
+        assert {
+            f["path"] for f in lifetimes(c, function=selector, ssa=True)["functions"]
+        } == original
+
+
+def test_detached_function_analysis() -> None:
+    from luadec import lifetimes
+    from luadec.analysis import dump_ssa
+
+    if not matches("0.751"):
+        pytest.skip("optional Luau compiler")
+    s = b"if false then local function f(x) return x+1 end;print(f(2)) end;print(1)"
+    c = load_luau(compile_program(14, s, (2, 0, 0))[0])
+    assert "function proto0 (" in dump_ssa(c)
+    assert dump_ssa(c, function="#0") == dump_ssa(c, function="proto0")
+    detached = lifetimes(c, function="#0", ssa=True)["functions"][0]
+    assert detached["path"] == "proto0" and detached["blocks"] and detached["values"]
+    r = reconstruct(c, function="proto0", annotate=True)
+    assert r.source_map and {row["function"] for row in r.source_map["lines"]} == {"proto0"}
+
+
+@pytest.mark.parametrize("call", ['("abcd"):sub(f())', "math.max(f())"])
+@pytest.mark.parametrize("settings", [(1, 2, 0), (2, 0, 0)])
+def test_delayed_lookup_with_large_constant_index(
+    call: str, settings: tuple[int, int, int]
+) -> None:
+    if not matches("0.751") or not matches("0.751", runtime=True):
+        pytest.skip("optional Luau tests not built")
+    constants = ",".join(f'"v{i}"' for i in range(260))
+    s = f"local t={{{constants}}};print(t[260]);local function f() return 2,3 end;print({call})"
+    c = load_luau(compile_program(14, s.encode(), settings)[0])
+    r = reconstruct(c, annotate=True)
+    assert execute([str(TEST_VM / "runtime")], s.encode()) == execute(
+        [str(TEST_VM / "runtime")], r.source.encode()
+    )
+
+
+def test_repeated_lexical_sites_share_native_id() -> None:
+    from dataclasses import replace
+
+    if not matches("0.751"):
+        pytest.skip("optional Luau compiler")
+    s = b"""local function make(n) return function() return n end end
+print(make(1)(),make(2)())
+local function after(a,b) print(a,b) end
+return after"""
+    c = load_luau(compile_program(14, s, (2, 2, 0))[0])
+    r = reconstruct(c, annotate=True)
+    assert r.source_map
+    paths = {key for key, _ in c.main.walk()}
+    assert {line["function"] for line in r.source_map["lines"]} == paths
+    compiler = TEST_VM.parent / PROFILES[14][0] / "compile"
+    result = verify(c, r, compiler=compiler)
+    assert result.passed, result
+    assert result.details["expected_helpers"] == 3
+    assert all(e["function"] in paths for e in result.details["examples"])
+    extra = replace(
+        r, source="local function extra(x) return x+2 end\nprint(extra(4))\n" + r.source
+    )
+    assert not verify(c, extra, compiler=compiler).passed

@@ -25,6 +25,7 @@ from luadec import (
     reconstruct,
     verify,
 )
+from luadec.inspection.selection import selected
 from luadec.luau import LuauChunk
 from luadec.verify import _compile, _program
 
@@ -93,9 +94,9 @@ def export(path: Path) -> Counter[str]:
         if len(rows) != 1 or rows[0]["path"] != name or len(rows[0]["instructions"]) != len(p.code):
             raise ValueError(f"selection mismatch for {path} {name}")
         child = reconstruct(c, function=name, annotate=True)
+        expected = {key for key, _ in selected(c, name)}
         if not child.source_map or any(
-            not (row["function"] == name or row["function"].startswith(name + "."))
-            for row in child.source_map["lines"]
+            row["function"] not in expected for row in child.source_map["lines"]
         ):
             raise ValueError("an exported source map names an unrelated function")
         result = verify(c, child)

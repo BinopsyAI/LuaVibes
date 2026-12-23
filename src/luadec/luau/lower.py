@@ -5,8 +5,10 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, replace
 
+from ..chunk.header import Header
 from ..chunk.prototype import DEFAULT_LIMITS, Chunk, Constant, Prototype
-from ..errors import ReconstructionError
+from ..errors import LuaError, ReconstructionError
+from ..inspection.selection import selected
 from ..ir.lowering import RegisterBuilder
 from ..literals import literal
 from ..opcodes import TABLES
@@ -58,6 +60,7 @@ class Lowerer(RegisterBuilder[LuauPrototype]):
         self.chunk = chunk
         self.ops = list(decode(p, chunk.revision))
         self.pending = 0
+        self.child_budget: LimitsBudget | None = None
         self.loop_edges = self._loops()
         self.by_id = {x.index: k for k, x in enumerate(p.children) if isinstance(x, LuauPrototype)}
         self.extended: dict[int, int] = {}
@@ -160,11 +163,21 @@ class Lowerer(RegisterBuilder[LuauPrototype]):
             if obj.get("type") != "closure" or obj["value"] not in self.by_id:
                 self.fail("closure is not a lexical child")
             index = self.by_id[obj["value"]]
-        if not 0 <= index < len(self.p.children):
+        if not 0 <= index < len(self.original.children):
             self.fail("invalid closure index")
+        child = self.original.children[index]
+        if not isinstance(child, LuauPrototype):
+            self.fail("expected a Luau child")
+        # Inlining can reference one child at multiple creation sites, even
+        # in the same parent. Give each emitted body its own lexical index,
+        # independent of the shared native id. Local SSA needs descriptors only.
         site = len(self.p.code)
-        self.emit("CLOSURE", i.a, bx=index)
-        count = len(self.p.children[index].upvalues)
+        self.emit("CLOSURE", i.a, bx=len(self.p.children))
+        if self.child_budget is not None:
+            self.p.children.append(Lowerer(self.chunk, child).run(self.child_budget))
+        else:
+            self.p.children.append(child)
+        count = len(child.upvalues)
         for slot in range(count):
             pc = i.pc + slot + 1
             if pc >= len(self.ops) or self.ops[pc].name != "CAPTURE":
@@ -176,20 +189,25 @@ class Lowerer(RegisterBuilder[LuauPrototype]):
                 self.fail("unknown capture kind")
         self.pending = count
 
-    def template(self, k: int) -> None:
+    def template(self, a: int, k: int) -> None:
         obj = self.original.special.get(k, {})
         if obj.get("type") != "table":
             self.fail("expected table template")
-        entries = []
-        for name, index in obj["value"]:
-            if index is None:
-                continue
-            key = self.scalar(name)
-            v = self.scalar(index)
-            if type(v) is int:
-                self.fail("integer table template")
-            entries.append((key, v))
-        self.p.templates[len(self.p.code)] = entries
+        pairs = [(key, val) for key, val in obj["value"] if val is not None]
+        if any(
+            n in self.original.special or type(self.scalar(n)) is int
+            for pair in pairs
+            for n in pair
+        ):
+            # Vector and integer literals need the ordinary constant path.
+            # Preserve the order and leave uninitialized slots to later stores.
+            self.emit("NEWTABLE", a)
+            for key, val in pairs:
+                self.temp = self.original.stack
+                self.emit("SETTABLE", a, self.key(key), self.key(val))
+            return
+        self.p.templates[len(self.p.code)] = [(self.scalar(k), self.scalar(v)) for k, v in pairs]
+        self.emit("NEWTABLE", a)
 
     def branch(self, i: Op) -> None:
         n, a, aux = i.name, i.a, i.aux or 0
@@ -299,10 +317,10 @@ class Lowerer(RegisterBuilder[LuauPrototype]):
             self.emit(n[:3], a, self.key(b), c)
         elif n == "CONCAT":
             self.emit("CONCAT", a, b, c)
-        elif n in ("NEWTABLE", "DUPTABLE"):
-            if n == "DUPTABLE":
-                self.template(d)
+        elif n == "NEWTABLE":
             self.emit("NEWTABLE", a)
+        elif n == "DUPTABLE":
+            self.template(a, d)
         elif n == "SETLIST":
             if aux < 1:
                 self.fail("invalid list offset")
@@ -325,17 +343,14 @@ class Lowerer(RegisterBuilder[LuauPrototype]):
         else:
             self.fail(f"unsupported instruction {n}")
 
-    def run(self, budget: LimitsBudget) -> Prototype:
+    def run(self, budget: LimitsBudget, *, descend: bool = True) -> Prototype:
         # Optimized Luau may share a prototype between an inlined closure
         # and its original parent. Each lexical site must bind independently.
         budget.functions -= 1
         budget.words -= len(self.ops)
         if budget.functions < 0 or budget.words < 0:
             self.fail("expanded function tree exceeds the analysis limit")
-        for child in self.original.children:
-            if not isinstance(child, LuauPrototype):
-                self.fail("expected a Luau child")
-            self.p.children.append(Lowerer(self.chunk, child).run(budget))
+        self.child_budget = budget if descend else None
         for i in self.ops:
             self.pc = i.pc
             self.temp = max(1, self.original.stack)
@@ -348,7 +363,44 @@ class Lowerer(RegisterBuilder[LuauPrototype]):
             self.lower(i)
         if not self.p.code:
             self.fail("no executable instructions")
-        return self.finish()
+        p = self.finish()
+        # Optimized debug records can give the same live slot several
+        # aliases, including an inlined argument inside a loop. Prefer
+        # the outer binding (emitted last for identical ranges). Keep
+        # disjoint reuses separate and all original aliases in the reader.
+        slots = sorted(
+            enumerate(zip(p.local_registers, p.locals, strict=True)),
+            key=lambda x: (x[1][1].start, -x[1][1].end, -x[0]),
+        )
+        end: dict[int, int] = {}
+        p.locals.clear()
+        p.local_registers.clear()
+        for _, (reg, scope) in slots:
+            if scope.start < end.get(reg, 0) or scope.start == scope.end:
+                continue
+            p.local_registers.append(reg)
+            p.locals.append(scope)
+            end[reg] = scope.end
+        return p
+
+
+def for_analysis(
+    chunk: Chunk, function: str | None, children: bool, *, optional: bool = False
+) -> tuple[Header, dict[str, Prototype]]:
+    """Lower each selected native id once, including detached prototypes."""
+    if not isinstance(chunk, LuauChunk):
+        raise ReconstructionError("expected a Luau program")
+    budget = LimitsBudget()
+    result = {}
+    for name, p in selected(chunk, function, children):
+        if not isinstance(p, LuauPrototype):
+            raise ReconstructionError("expected a Luau prototype")
+        try:
+            result[name] = Lowerer(chunk, p).run(budget, descend=False)
+        except LuaError:
+            if not optional:
+                raise
+    return replace(chunk.header, version="5.1", variant="luau-ir"), result
 
 
 def lower(chunk: Chunk) -> Chunk:

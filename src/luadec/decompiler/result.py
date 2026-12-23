@@ -8,6 +8,7 @@ from typing import Any
 
 from ..chunk.prototype import Chunk, Prototype
 from ..errors import ReconstructionError
+from ..inspection.selection import selected
 from .ast import Statement
 from .hints import NameHint
 from .lift import Lifter
@@ -106,6 +107,8 @@ class LineMap:
                 self.rows.extend(self.children[child])
                 self.rows.append(Origin(child, "delimiter"))
                 if part.kind == "wrapped":
+                    if part.pc in self.lift.recursive_sites:
+                        self.rows.append(Origin(self.path, "wrapper"))
                     self.rows.append(Origin(self.path, "delimiter"))
         if len(self.rows) - before != text.count("\n"):
             raise ReconstructionError(f"source map line count mismatch in {self.path}")
@@ -116,7 +119,7 @@ def make_map(
 ) -> dict[str, Any]:
     if len(rows) != text.count("\n") + 1:
         raise ReconstructionError("source map does not cover all generated lines")
-    prototypes = dict(chunk.main.walk(root))
+    prototypes = dict(selected(chunk, root))
     imported = set(chunk.symbols.line_functions) if chunk.symbols else set()
     lines = []
     for i, row in enumerate(rows, 1):

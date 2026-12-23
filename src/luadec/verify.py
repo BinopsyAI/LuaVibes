@@ -430,13 +430,20 @@ def compare_chunks(
                     "examples": [],
                 },
             )
+        expanded = lower(original)
         check = compare_chunks(
-            lower(original),
+            expanded,
             lower(rebuilt),
             generated_functions=generated_functions,
             rebuilt_paths=rebuilt_paths,
             table=IR_TABLE,
         )
+        # Each lexical site may have a different normalized path, but
+        # user-facing differences name the single native function.
+        canonical = {getattr(p, "index", None): k for k, p in original.main.walk()}
+        paths = {k: canonical[p.native_id] for k, p in expanded.main.walk()}
+        for example in check.details.get("examples", []):
+            example["function"] = paths[example["function"]]
         # Lowering can remove coverage or fast paths. It can never establish
         # exact equality between different native instruction streams.
         check.details["positions"] = "normalized"
@@ -578,6 +585,7 @@ def _comparison(
         candidate = reconstruct(chunk, table=table, source_map=False)
         if text.rstrip("\n") == candidate.source.rstrip("\n"):
             tracked = candidate
+    native_paths = {}
     if tracked and tracked.function != "main":
         from .inspection.selection import resolve
 
@@ -589,6 +597,9 @@ def _comparison(
             if len(body.children) != 1 or body.params != len(tracked.captures):
                 raise _Failure("mismatch", "the generated capture factory changed shape")
             body = body.children[0]
+        if chunk.is_luau:
+            by_id = {id(p): key for key, p in chunk.main.walk()}
+            native_paths = {key: by_id[id(p)] for key, p in target.walk()}
         chunk = replace(chunk, main=target)
         built = replace(built, main=body)
     result = compare_chunks(
@@ -602,7 +613,8 @@ def _comparison(
         result.details["selected_function"] = tracked.function
         result.details["capture_parameters"] = list(tracked.captures)
         for row in result.details.get("examples", []):
-            row["function"] = tracked.function + row["function"].removeprefix("main")
+            rel = row["function"]
+            row["function"] = native_paths.get(rel, tracked.function + rel.removeprefix("main"))
     return result
 
 

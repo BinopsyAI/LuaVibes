@@ -37,6 +37,29 @@ end
 local f,g=make(9); print(f());g(14);print(f())""",
     "inline": """local function f(x) return function(y) return math.abs(x+y) end end
 print(f(3)(-11),f(-2)(3))""",
+    "numeric_alias": "for i=1,3 do local x=i; print(x) end",
+    "inlined_alias": """local function f(x) return x+1 end
+for _,v in ipairs({1,2,3}) do print(f(v)) end""",
+    "outer_alias": """local a=tonumber("2")
+for i=1,3 do local b=a; print(b+i) end""",
+    "recursive_slot": """local x
+do local function f(n) if n<1 then return 1 end return n*f(n-1) end x=f end
+print(x(3))""",
+    "recursive_loop": """local a={}
+for i=1,3 do
+    local function f(n) if n<=0 then return i end return n+f(n-1) end
+    a[i]=f
+end
+print(a[1](2),a[2](2),a[3](2))""",
+    "method_vararg": """local function f(...) return ("abcd"):sub(...) end
+print(f(2,3))""",
+    "method_open": """local function f() return 2,3 end
+print(("abcd"):sub(f()))""",
+    "method_order": """local function args() print("args");return 2,nil,3,nil end
+local v=setmetatable({},{__index=function(t,k)
+    print("lookup");return function(self,...) print(select("#",...),...) end
+end})
+v:go(args())""",
     "recursive": """local function fib(n)
 if n<2 then return n end
 return fib(n-1)+fib(n-2)

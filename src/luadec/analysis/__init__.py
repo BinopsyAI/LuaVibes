@@ -24,16 +24,18 @@ def dump_ssa(
 ) -> str:
     if chunk.inspection_only:
         raise LuaError(f"SSA unavailable for {chunk.version}, use --disasm")
+    header = chunk.header
+    lines = []
     if chunk.is_luau:
         from ..luau.lower import IR_TABLE as luau_table
-        from ..luau.lower import lower as luau_lower
+        from ..luau.lower import for_analysis
 
         if table is not None:
             raise LuaError("PUC-Lua opcode tables cannot decode Luau")
-        return "Normalized Luau IR (PCs refer to lifted instructions)\n" + dump_ssa(
-            luau_lower(chunk), luau_table, function=function, children=children
-        )
-    if chunk.is_jit:
+        lines.append("Normalized Luau IR (PCs refer to lifted instructions)")
+        header, entries = for_analysis(chunk, function, children)
+        table = luau_table
+    elif chunk.is_jit:
         from ..jit.lower import IR_TABLE, lower
 
         if table is not None:
@@ -42,9 +44,10 @@ def dump_ssa(
         return "Normalized LuaJIT IR (PCs refer to lifted instructions)\n" + dump_ssa(
             lower(chunk), IR_TABLE, function=function, children=children
         )
-    lines = []
-    for path, p in selected(chunk, function, children):
-        info = analyze(p, chunk.version, table, header=chunk.header)
+    else:
+        entries = dict(selected(chunk, function, children))
+    for path, p in entries.items():
+        info = analyze(p, header.version, table, header=header)
         g = info.cfg
         lines.append(f"function {path} ({p.stack} registers)")
         for v, b in g.blocks.items():
@@ -70,6 +73,6 @@ def dump_ssa(
         for var, (start, end) in sorted(info.lifetimes.items()):
             const = ""
             if var in info.constants:
-                const = " = " + literal(info.constants[var], chunk.version, chunk.header.variant)
+                const = " = " + literal(info.constants[var], header.version, header.variant)
             lines.append(f"    {_value(var)} [{start + 1}, {end + 1}]{const}")
     return "\n".join(lines)

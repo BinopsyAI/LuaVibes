@@ -62,6 +62,7 @@ class Lifter:
         self.pending_results: str | None = None
         self.helper: str | None = None
         self.wrapped_children: set[int] = set()
+        self.recursive_sites: set[int] = set()
         self.excess_iterators: dict[int, int] = {}
         self.pc = 0
         self.vararg_name = version == "5.5" and (
@@ -255,12 +256,19 @@ class Lifter:
         bound = []
         references = []
         parameters: dict[str, str] = {}
+        recursive = ""
         for pos, u in enumerate(captures(self.p, self.code, i)):
             if u.index is None:
                 self.fail("unbound upvalue")
             if not u.instack:
                 bound.append(self.up(u.index).text)
-            elif pos in self.p.value_captures.get(i.pc, ()) and u.index != i.a:
+            elif pos in self.p.value_captures.get(i.pc, ()):
+                if u.index == i.a:
+                    # VAL of the closure's own destination denotes the new
+                    # function, even after a later write reuses that register.
+                    recursive = recursive or self.names.allocate("recursive")
+                    bound.append(recursive)
+                    continue
                 # VAL observes the current value even if the original register
                 # is later reused. The wrapper receives it exactly once.
                 value = self.reg(u.index).text
@@ -285,11 +293,17 @@ class Lifter:
                 bound.append(name)
                 references.append(Expr("capture", name, reg=u.index, pc=i.pc))
         function = self.child(self.p.children[i.bx], bound, self.names.used)
-        if not parameters:
+        if not parameters and not recursive:
             return Expr("function", function, tuple(references), pc=i.pc)
+        if recursive:
+            self.recursive_sites.add(i.pc)
+            body = f"local function {recursive}" + function.removeprefix("function")
+            body += f"\nreturn {recursive}"
+        else:
+            body = "return " + function
         text = (
-            f"(function({', '.join(parameters.values())})\n  return "
-            + function.replace("\n", "\n  ")
+            f"(function({', '.join(parameters.values())})\n  "
+            + body.replace("\n", "\n  ")
             + f"\nend)({', '.join(parameters)})"
         )
         self.wrapped_children.add(i.bx)
@@ -680,14 +694,31 @@ class Lifter:
         return Statement("assign", pc, (self.reg(a, True),), (value,), last=last)
 
     def _hold_results(self, i: Instruction) -> None:
-        """Keep a Luau producer ahead of a delayed fast-call lookup."""
+        """Keep a Luau producer ahead of a delayed builtin or method lookup."""
         assert self.open_values is not None
         base, value = self.open_values
-        if (
-            self.variant != "luau-ir"
-            or i.name not in ("GETGLOBAL", "GETTABLE", "GETUPVAL", "MOVE")
-            or i.a >= base
-            or i.pc in self.targets
+        if self.variant != "luau-ir" or i.pc in self.targets:
+            self.fail("unconsumed open results")
+
+        # A key beyond the RK range uses a temporary in the normalized
+        # register frame. It cannot overlap the native open values, and
+        # is used immediately by the lookup from the same native word.
+        def key_load(pc: int) -> bool:
+            if not 0 <= pc < len(self.code) - 1:
+                return False
+            load, lookup = self.code[pc : pc + 2]
+            return (
+                load.name == "LOADK"
+                and lookup.name in ("SELF", "GETTABLE")
+                and lookup.c == load.a
+                and self.p.native_pcs[pc] == self.p.native_pcs[pc + 1]
+            )
+
+        if not key_load(i.pc) and (
+            i.name not in ("GETGLOBAL", "GETTABLE", "GETUPVAL", "MOVE", "SELF")
+            or i.a + int(i.name == "SELF") >= base
+            or (i.name in ("GETTABLE", "SELF", "MOVE") and i.b >= base)
+            or (i.name in ("GETTABLE", "SELF") and base <= i.c < 256 and not key_load(i.pc - 1))
         ):
             self.fail("unconsumed open results")
         if self.open_start < 0:

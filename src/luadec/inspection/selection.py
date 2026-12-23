@@ -40,8 +40,8 @@ def selected(
     elif chunk.is_luau and path != "main":
         # Luau can refer to a prototype more than once. Use its canonical
         # name in the whole-file traversal even in a filtered view.
-        wanted = {id(q) for _, q in p.walk(path)}
-        yield from ((k, v) for k, v in chunk.main.walk() if id(v) in wanted)
+        canonical = {id(q): name for name, q in chunk.main.walk()}
+        yield from ((canonical[id(q)], q) for _, q in p.walk(path))
     else:
         yield from p.walk(path)
 
