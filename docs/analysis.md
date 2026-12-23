@@ -34,12 +34,14 @@ The [dialect guide](dialects.md) covers shebangs and LuaJIT. `load` parses one c
 | `R3.2` | Version 2 of register 3 in the SSA graph |
 | `phi(B2=R3.1, B4=R3.2)` | The incoming value of a register depends on the predecessor block |
 | `locals[].start`, `locals[].end` in JSON | Raw zero-based half-open debug lifetime |
-| `word`, `opcode`, `mode` | Original unsigned 32-bit word, ordinal and field format |
+| `word`, `opcode`, `mode` | Original encoded word, ordinal and field format. Variable-length stack instructions also have a byte count |
 | `semantic` | Operation family shared by related encodings |
 
 The text listing follows the numeric conventions of each version. For Lua 5.1 through 5.3 a negative constant operand `-n` denotes `K[n-1]`. Lua 5.4 and 5.5 print the constant flag as `k` on applicable operands. The JSON dictionary also gives the decoded fields, resolved register reads and writes, constant indexes and upvalue indexes. Only fields used by that opcode are meaningful. Open calls and varargs have dynamic result counts. Their register sets conservatively cover the rest of the frame.
 
 Constants retain byte strings, integers and floating-point values separately. JSON string constants include exact hexadecimal bytes, even for invalid UTF-8. Lua literals use fixed-width decimal escapes when needed, so the output remains valid in Lua 5.1. The decompiler makes single-result calls explicit where Lua would otherwise expand multiple results.
+
+See [inspection](inspection.md) for native block graphs, operand references, function selection, the difference report and the offline explorer. The [version guide](versions.md) covers Lua 5.0, older stack machines and Luau.
 
 ## Parser limits
 

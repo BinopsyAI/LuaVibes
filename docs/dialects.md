@@ -9,7 +9,7 @@ The package auto-detects the following layouts. No target interpreter is require
 | LuaJIT 2.0 | `1b 4c 4a 01` | Dump revision 1 with its own opcode numbering. |
 | LuaJIT 2.1 | `1b 4c 4a 02` | Dump revision 2 with FR1 and FR2 call frames, both byte orders and optional bit-operation instructions. |
 
-The JSON header field `variant` is `standard`, `lnum32`, `lnum64`, `compact54-le`, `luajit-v1` or `luajit-v2`. LuaJIT listings have a separate `objects` pool for strings, table templates, cdata and child functions. The LuaJIT header flags are retained in `dump_flags`.
+For these dialects, the JSON header field `variant` is `standard`, `lnum32`, `lnum64`, `compact54-le`, `luajit-v1` or `luajit-v2`. LuaJIT listings have a separate `objects` pool for strings, table templates, cdata and child functions. The LuaJIT header flags are retained in `dump_flags`.
 
 ## How to inspect a dump
 

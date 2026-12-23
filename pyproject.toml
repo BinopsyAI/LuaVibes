@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "luadec"
-version = "0.3.0"
-description = "Static Lua 5.1–5.5 and LuaJIT 2.x chunk reader, disassembler and decompiler"
+version = "0.4.0"
+description = "Static Lua, LuaJIT and Luau bytecode analysis, disassembly, assembly and source recovery"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "AGPL-3.0-only"

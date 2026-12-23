@@ -1,12 +1,12 @@
 # Reproducing the edge cases
 
-The optional diagnostic ZIP contains 40 small, reviewed or generated programs. It records **3,424 comparisons** from 70 producers. One producer is a particular compiler, target or explicitly transformed header. Several producers can emit identical bytes. The published 0.3.0 archive contains 1,059 distinct input SHA-256 digests. It can be inspected with the Python wheel alone.
+The optional diagnostic ZIP contains 40 small, reviewed or generated programs. It records **3,424 comparisons** from 70 producers. One producer is a particular compiler, target or explicitly transformed header. Several producers can emit identical bytes. Read the index to count distinct input SHA-256 digests in a particular archive. It can be inspected with the Python wheel alone.
 
 When rebuilding this collection, compare the case names, compiler configurations and verification results. LuaJIT 2.1 can serialize hash fields in different orders across compiler runs. This can change the number of distinct binary hashes while leaving the case count and the observed output unchanged. The `sha256` column in `index.tsv` identifies the exact byte sequence in each directory.
 
 ## Start with the capture test
 
-Extract `luadec-0.3.0-edge-cases.zip`, change into `edge-cases` and run these commands.
+Extract `luadec-0.4.0-edge-cases.zip`, change into `edge-cases` and run these commands.
 
 ```sh
 sha256sum -c SHA256SUMS

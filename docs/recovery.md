@@ -1,6 +1,6 @@
 # Source recovery and verification
 
-LuaDec 0.3 adds symbol import, strict reconstruction, source maps and an optional compiler comparison. Normal analysis runs in Python. Only `--verify` and `--verify-report` start a compiler. They send it a small text probe and the generated source. They never send the original dump, run a reconstructed function or run a firmware program.
+LuaDec supports symbol import, strict reconstruction, source maps and an optional compiler comparison. Normal analysis runs in Python. Only `--verify` and `--verify-report` start a compiler. They send it a small text probe and the generated source. They never send the original dump, run a reconstructed function or run a firmware program.
 
 ## Try a complete example
 
@@ -84,9 +84,15 @@ Some older Lua compilers leave excess generic-for expressions active during the 
 
 Line numbers, local names, error messages and stack traces may change. If an application reads error strings as program data, compare that text explicitly in a trusted test. A source map cannot recreate deleted debug records.
 
+## Selected functions and suggestions
+
+`--function main.0` preserves all child bodies needed by that function. An exported function with upvalues takes the values through a separate factory. The source map retains the original path and offset. The verifier checks the recompiled child inside that factory. A match says nothing about the original captured values. `--infer-names` can annotate an unnamed slot with a candidate derived from local def-use evidence. In the source map, `inferred_names` is separate from imported debug metadata. See [function selection and inspection](inspection.md).
+
+The `--luau --dec` source backend uses the original dump's PC positions and matches the language revision for compiler checks. It can introduce aliases for `table.pack` and `table.unpack` to preserve open results across a delayed function lookup. The standard-helper warning and strict refusal apply. For a Luau comparison, an unused numeric initializer may disappear if it has no data-flow use, capture or other live reference. This is recorded as `unused_number_loads`. The exact grade still requires native field equality. See [versions and limits](versions.md).
+
 ## Compiler selection
 
-Use `--compiler PATH` for a trusted, matching `luac` or LuaJIT executable. Do not point this option at a program from an untrusted input tree. In a Linux checkout the default is a native build whose hash matches its build record. For an installed wheel set `LUADEC_COMPILER_ROOT` to a trusted extracted project directory containing `artifacts/` and, for optional dialects, `.cache/dialects/`. An explicitly configured root must contain the selected compiler and record. Without a configured root or checkout build, LuaDec searches absolute entries in `PATH` for a versioned or generic compiler. The portable wheel itself contains no Lua tools.
+Use `--compiler PATH` for a trusted, matching `luac`, `luau-compile` or LuaJIT executable. Do not point this option at a program from an untrusted input tree. In a Linux checkout the default is a native build whose hash matches its build record. For an installed wheel set `LUADEC_COMPILER_ROOT` to a trusted extracted project directory containing `artifacts/` and, for optional dialects, `.cache/dialects/`. An explicitly configured root must contain the selected compiler and record. Without a configured root or checkout build, LuaDec searches absolute entries in `PATH` for a versioned or generic compiler. The portable wheel itself contains no Lua tools.
 
 The probe checks the Lua version, integer and number representation, and LuaJIT call frame. The chunk header generally identifies a minor release. If patch-level behavior matters, select the exact patch release yourself. A compact Lua 5.4 header can be checked with a stock 5.4 writer. LNUM32 and LNUM64 need their matching builds. LuaJIT needs the corresponding dump revision and FR1 or FR2 call layout. See [dialect builds](dialects.md).
 

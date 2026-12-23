@@ -1,4 +1,4 @@
-"""Static PUC Lua and LuaJIT bytecode analysis and source reconstruction."""
+"""Static PUC Lua, LuaJIT and Luau bytecode tools."""
 
 from .assembly import assemble, assembly
 from .binary.extractor import Embedded, scan
@@ -51,4 +51,4 @@ __all__ = [
     "symbol_map",
     "verify",
 ]
-__version__ = "0.3.0"
+__version__ = "0.4.0"

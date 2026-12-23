@@ -1,6 +1,8 @@
 # LuaDec
 
-LuaDec reads **PUC-Rio Lua 5.1 through 5.5** and **LuaJIT 2.0/2.1** binary chunks, shows their instructions and reconstructs Lua source. The Python package uses only the standard library. It can also locate and extract directly embedded chunks from ELF, Windows PE and Mach-O files. All analysis is static. LuaDec never runs an input binary or passes input bytecode to a Lua VM. Optional verification uses a separate compiler process.
+LuaDec disassembles PUC-Lua bytecode from **Lua 2.4 through 5.5**, **LuaJIT 2.0 and 2.1** and explicitly selected **Luau** dumps. It recovers source for the Lua 5.x register machines, supported LuaJIT operations and ordinary Luau 1–14 programs. Earlier stack formats and the experimental Luau 100 class layout support inspection and lossless listing round trips. See the [version guide](docs/versions.md) for supported layouts and limits.
+
+The Python package uses only the standard library. It can locate and extract directly embedded chunks from ELF, Windows PE and Mach-O files. Analysis is static. The CLI never executes an input program. Optional verification sends generated text to a separate compiler.
 
 ## Install and try it
 
@@ -21,7 +23,7 @@ luadec --disasm --json tests/fixtures/chunks/ppc64-5.5-debug.luac -o listing.jso
 luadec tests/fixtures/chunks/ppc64-5.5-debug.luac -o recovered.lua
 ```
 
-**`-d`, `--disasm` and `--dis` are equivalent.** The listing covers every nested function. The [opcode reference](docs/opcodes.md) lists ordinals and formats for all five releases. It shows the instruction number, source line when available, mnemonic, numeric operands and resolved references.
+**`-d`, `--disasm` and `--dis` are equivalent.** The listing covers every nested function. The [opcode reference](docs/opcodes.md) lists ordinals and formats for the six Lua 5.x releases. It shows the instruction number, source line when available, mnemonic, numeric operands and resolved references.
 
 ```text
      3  [2]  EXTRAARG     0
@@ -29,7 +31,30 @@ luadec tests/fixtures/chunks/ppc64-5.5-debug.luac -o recovered.lua
      5  [2]  LOADK        2 0              ; write R2, K0=-12.5
 ```
 
-## Recovery checks in 0.3.0
+## Explore a chunk
+
+```sh
+sample=tests/fixtures/chunks/ppc64-5.5-debug.luac
+luadec --html "$sample" -o program.html
+luadec --functions "$sample"
+luadec -d --raw -f main.0 "$sample"
+luadec --cfg --json "$sample" -o blocks.json
+luadec --strings "$sample"
+luadec --xref R1 "$sample"
+luadec --luau --dec tests/fixtures/luau/v14-shared.luac
+```
+
+Open `program.html` locally to follow branches, inspect registers and values, and navigate between source lines and byte offsets. It embeds the analyzed program. Keep it private when the original is private.
+
+Use `--function main.0` on its own to recover a child. A function with captures is exported as a factory that accepts the missing values. The [inspection guide](docs/inspection.md) covers function paths, the offline viewer, graphs, string searches and the Python API. To rebuild a binary from an editable listing, use [lossless assembly](docs/assembly.md).
+
+```sh
+luadec --assembly "$sample" | luadec --assemble - -o - | cmp "$sample" -
+```
+
+The [research report](docs/research.md) and [catalog](docs/research/catalog.json) record the surveyed implementations, format references and integration decisions for 0.4.0.
+
+## Recovery checks
 
 Use a matching debug build to suggest names, generate a source map and ask a trusted compiler to check the reconstructed text.
 
@@ -52,16 +77,32 @@ The compiler is optional. Build it as described in the [build guide](docs/build.
 | Map output lines to bytecode | `luadec script.luac --source-map -o recovered.lua` |
 | Decline known reconstruction risks | `luadec script.luac --strict` |
 | Verify with a compiler | `luadec script.luac --verify --compiler /path/to/luac` |
-| Print the comparison as JSON | `luadec script.luac --verify --json` |
+| Compare two existing chunks | `luadec --compare other.luac script.luac` |
+| Export a matching symbol map | `luadec script.luac --export-symbols debug.luac -o map.json` |
+| Suggest names for stripped slots | `luadec --infer-names script.luac` |
+| Print the compiler comparison as JSON | `luadec script.luac --verify --json` |
 | Include disassembly comments | `luadec --annotate script.luac` |
+| Inspect a file offline | `luadec --html script.luac -o program.html` |
+| List functions or select one | `luadec --functions script.luac` or `luadec -f main.0 script.luac` |
 | Disassemble | `luadec --disasm script.luac` |
+| Show instruction bytes and absolute offsets | `luadec -d --raw script.luac` |
+| Write a reversible listing | `luadec --assembly script.luac -o program.lasm` |
+| Assemble a listing | `luadec --assemble program.lasm -o rebuilt.luac` |
 | Save structured disassembly | `luadec -d --json script.luac -o code.json` |
 | Inspect the header and source name | `luadec --info script.luac` |
+| Draw native control flow or direct calls | `luadec --cfg script.luac -o blocks.dot` or `luadec --callgraph script.luac` |
+| Inspect all call sites | `luadec --calls script.luac` |
+| List constants and string uses | `luadec --constants script.luac` or `luadec --strings script.luac` |
+| Search string bytes | `luadec --find print script.luac` or `luadec --find-hex 00ff script.luac` |
+| Locate cross-references | `luadec --xrefs script.luac` or `luadec --xref K2 script.luac` |
+| Show recorded and inferred intervals | `luadec --locals script.luac` |
 | Inspect blocks, SSA values and lifetimes | `luadec --ssa-dump script.luac` |
 | Write diagnostics to standard error | `luadec --debug script.luac` |
 | Override a changed version byte | `luadec --lua-version 51 script.luac` |
 | Apply a custom opcode map | `luadec -d --opcode-table custom.txt script.luac` |
 | Process a directory tree | `luadec --recursive scripts/ -o recovered/` |
+
+Use `-` for standard input or output. `--luau` alone lists a known Luau file. Use `--luau --dec` to recover Luau source. `--json` is available for the inspection modes and compiler verification. `--infer-names` is optional. Its labels are hypotheses and can be reviewed in `--source-map` output.
 
 ### Recursive output
 
@@ -118,7 +159,7 @@ See the [dialect guide](docs/dialects.md) for the wire layouts, LuaJIT limitatio
 
 ## Compatibility
 
-The same decoder handles all supported CPUs. Numeric widths and byte order come from the chunk itself. A standalone chunk often cannot identify the CPU that produced it.
+The main Lua 5.1–5.5 runtime distribution covers the following Linux targets. Additional historical and Luau reference compilers are separate development builds. The same decoder handles all supported CPUs. Numeric widths and byte order come from the chunk itself. A standalone chunk often cannot identify the CPU that produced it.
 
 | Linux target | ABI | Lua 5.1.5 | 5.2.4 | 5.3.6 | 5.4.9 | 5.5.1 |
 |---|---|---|---|---|---|---|
@@ -134,7 +175,7 @@ The wheel is independent of native Lua and QEMU. For development, the [build gui
 
 ## Limits
 
-- The PUC-Lua readers support 32-bit instructions and 4- or 8-byte numeric fields. LuaJIT dumps have a separate decoder. Luau, modified instruction sets without a compatible mapping, and native machine code are outside these formats.
+- The register readers support 32-bit instructions and four- or eight-byte numeric fields, including eight-byte storage for Lua 5.0 words. Historical stack and Luau formats have separate readers. Modified instruction sets without a compatible mapping and native machine code are outside these formats.
 - Source recovery aims to preserve behavior. Original formatting, comments, stripped names and exact lexical scopes cannot always be recovered. Stack traces, names and line numbers in error messages, debug introspection and iteration over unordered keys may differ.
 - Unusual control flow can retain labels, explicit temporary variables or helper functions. Some patterns cannot be reconstructed safely. In that case the CLI reports an error and `-d` remains useful. Unknown instructions retain their raw word in the listing.
 - Treat recovered code as untrusted. Inspect it before deciding whether to run it.

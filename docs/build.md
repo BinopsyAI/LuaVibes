@@ -77,6 +77,10 @@ python tools/target_luadec.py --arch mips64 --info tests/fixtures/chunks/x86-5.3
 
 The wrapper supplies the target interpreter, Python home, project source path and QEMU as needed. It only starts the static analysis CLI. You can also use the installed host `luadec` on the same inputs.
 
+## Optional language tools
+
+The [historical and Luau builders](versions.md) use pinned release archives. The Luau reference compiler requires GNU C++17. A separate optional text-based runtime checks only the locally generated Luau programs. The directory `.cache/` holds these build products. Neither the wheel nor the Linux runtime distribution contains the historical compilers, the Luau reference programs or the research source archives. `--html` uses the HTML, CSS and JavaScript assets packaged in the wheel. No web server is required.
+
 ## Release files
 
 ```sh
@@ -86,4 +90,4 @@ python tools/package_release.py
 
 The standard build produces a portable wheel and a source distribution. The release packager checks the full validation report against the current implementation, test inputs, compiler pins and build manifests, then packages the separate Linux Lua and Python artifacts under `dist/` with checksums. The target archives unpack into the project directory. The compiler archives are separate cached inputs. The wheel does not include toolchains, test binaries or interpreters. Optional LNUM and LuaJIT compilers stay in the build cache. The instructions for rebuilding them are in [the dialect guide](dialects.md).
 
-If the optional example collection has been generated, the release packager verifies and includes it. The same command writes a combined `luadec-0.3.0-linux-release.zip` and a SHA-256 sidecar. Extract it and follow `START-HERE.txt` to install the wheel offline, open the samples and optionally unpack the Linux runtimes. Use `sha256sum -c SHA256SUMS` in the extracted directory to check the contents.
+If the optional example collection has been generated, the release packager verifies and includes it. The same command writes a combined `luadec-0.4.0-linux-release.zip` and a SHA-256 sidecar. Extract it and follow `START-HERE.txt` to install the wheel offline, open the samples and optionally unpack the Linux runtimes. Use `sha256sum -c SHA256SUMS` in the extracted directory to check the contents.

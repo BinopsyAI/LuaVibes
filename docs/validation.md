@@ -21,6 +21,13 @@ python tools/check_releases.py
 python tools/build_dialects.py --cross
 python tools/check_dialects.py --cross --seeds 150
 python tools/check_recovery.py --dialects --matrix
+python tools/build_legacy.py --all
+python tools/check_legacy.py --all
+python tools/build_luau.py --test-vm
+python tools/check_luau.py
+python tools/check_luau_behavior.py --seeds 50
+python tools/check_community.py
+python tools/check_inspection.py --all
 python tools/make_edge_pack.py
 ```
 
@@ -69,6 +76,22 @@ An output can compile while omitting a function or moving an observable operatio
 
 `python tools/check_recovery.py` checks the architecture fixtures. Add `--dialects` after building the optional compilers and `--matrix` after the full matrix run. The complete set covers 822 inputs, checks both plain and annotated maps and validates their offsets and line tables. The debug pairs are tested as both a binary reference and a serialized symbol map. The report separates exact and structural comparisons and strict refusals. The target workers also check source-map digests for every producer and consumer pair.
 
+## Native inspection and source export
+
+`tools/check_inspection.py` reads 124 local examples covering the historical, Luau, LuaJIT, LNUM, compact and ordinary register layouts. It reassembles each chunk and checks graph reachability, block boundaries, branch targets, reference offsets, pool use sites, recorded scopes, SSA intervals, calls, source maps and viewer generation. It hashes outputs independently for each file. `--portable` repeats this corpus on all seven target Python builds. These checks require no Lua compiler.
+
+Add `--all` in place of `--portable` after the full matrix, historical, dialect and Luau builds. The full inspection set includes the 732 x86-64 matrix examples. Each target Python analyzes all 856 inputs, and all 5,124 matrix outputs are separately reassembled on the host. Every eligible nested function is exported and submitted as text to a matching compiler. If `--infer-names` changes the text, LuaDec also compares the compiled fields of the ordinary and suggested versions. No assembled input is executed by this script.
+
+## Historical and Luau checks
+
+The [version guide](versions.md) describes the separate reference toolchains and historical limits. `tools/check_legacy.py --all` covers 79 compatible reference configurations. For 5.0 through 5.0.3 it also checks source recovery using every opcode on all seven targets. `tools/check_luau.py` compares listings, word boundaries, selected operands, source lines, branch targets and lossless round trips for all 15 Luau profiles. For programs eligible for recovery it also checks the annotated source and native positions. Class-specific programs and revision 100 must decline source recovery.
+
+`tools/check_luau_behavior.py` uses fixed examples and six source generators across 14 Luau revisions and four debug and optimization configurations. It compiles both source texts on the same 0.751 test runtime and compares their traces. Original dumps from previous language versions are never loaded into that VM.
+
+## Public-language examples
+
+`tools/check_community.py` downloads seven pinned snapshots on the first run. Use `--offline` after that. [The input manifest](../toolchains/community.json) records the archives, selected paths, counts and digests of the accepted source selection and the original compiler declines. The script checks the selected member data in memory. It does not import the projects, invoke their build systems or execute their examples. The 1,234 distinct dialect and source pairs give 11,180 compilation attempts. An exact digest of each project's declined source, compiler and debug combinations catches any change to that set. The remaining 10,744 cases must pass byte preservation, control-flow construction, recovery, source mapping and a second compilation. For PUC-Lua the harness also compares the instruction rows with the issuing compiler's own printer. See the [research report](research.md) for how these projects were selected.
+
 ## Additional compiler checks
 
 - `tools/check_upstream.py` downloads five [official Lua test archives](https://www.lua.org/tests/) and checks their published SHA-256 hashes. It compiles all 146 Lua source files with and without debugging information, compares the decoded instruction sequences and recompiles the output. It never runs the downloaded programs. The suites used are 5.1, 5.2.2, 5.3.4, 5.4.9 and 5.5.1.
@@ -80,7 +103,7 @@ An output can compile while omitting a function or moving an observable operatio
 
 The [edge-case walkthrough](edge-cases.md) identifies individual instruction sequences, expected outputs and failure modes.
 
-After running the build and release checks above, `python tools/make_edge_pack.py` assembles `dist/luadec-0.3.0-edge-cases.zip`. It pairs each compiled input with a source fixture, an instruction listing, recovered Lua and the output of the original program. It verifies those outputs against the recompiled source before packaging. Its TSV index maps each case name to its directory and records compiler configuration, byte order, format, size and SHA-256.
+After running the build and release checks above, `python tools/make_edge_pack.py` assembles `dist/luadec-0.4.0-edge-cases.zip`. It pairs each compiled input with a source fixture, an instruction listing, recovered Lua and the output of the original program. It verifies those outputs against the recompiled source before packaging. Its TSV index maps each case name to its directory and records compiler configuration, byte order, format, size and SHA-256.
 
 The collection uses 30 x86-64 Lua releases, 30 additional PUC-Lua architecture/version combinations, seven LuaJIT configurations, two LNUM layouts and one synthetic compact header. The count is per producer and debug setting. Multiple compilers can emit identical bytes. The source comes from reviewed fixtures and fixed generators. No external firmware is included.
 
@@ -110,4 +133,4 @@ ruff format --check src tools tests
 mypy src tools
 ```
 
-The first command works with the checked-in corpus without a Lua build. The regression tests require the pinned x86-64 tools and the official source archive cache. Run `python tools/build_dialects.py` to include all optional native LNUM and LuaJIT cases. The complete matrix additionally requires all the GCC sysroots, Python environments and QEMU tools. Test workers never substitute a host interpreter for a missing foreign target.
+The first command works with the checked-in corpus without a Lua build. The regression tests require the pinned x86-64 tools and the official source archive cache. Run `python tools/build_dialects.py` to include all optional native LNUM and LuaJIT cases. For the optional historical and Luau coverage, follow the [additional build steps](versions.md). The complete matrix additionally requires all the GCC sysroots, Python environments and QEMU tools. Test workers never substitute a host interpreter for a missing foreign target.

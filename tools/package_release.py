@@ -98,6 +98,15 @@ source distribution. Run the example disassembly from that directory.
     cd luadec-{__version__}
     luadec -d tests/fixtures/chunks/ppc64-5.5-debug.luac
 
+    luadec --html tests/fixtures/chunks/ppc64-5.5-debug.luac -o example.html
+    luadec --luau --dec tests/fixtures/luau/v14-shared.luac
+    luadec --functions tests/fixtures/legacy/ppc64-5.0.3-debug.luac
+
+Open example.html in a browser for the offline explorer. See docs/inspection.md
+for graphs, references, symbol export and function selection, docs/assembly.md
+for byte-preserving listings and docs/versions.md for historical and Luau formats.
+The reference archives and private inputs are excluded from this distribution.
+
 The optional Linux bundles add 35 builds of Lua and seven Python test
 environments. Extract them from inside the source directory.
 
@@ -220,6 +229,7 @@ def main() -> None:
         ("legacy", ARTIFACTS / "validation/legacy.json"),
         ("luau", ARTIFACTS / "validation/luau.json"),
         ("community", ARTIFACTS / "validation/community.json"),
+        ("inspection", ARTIFACTS / "validation/inspection.json"),
         ("luau-behavior", ARTIFACTS / "validation/luau-behavior.json"),
     ):
         if report.exists():
