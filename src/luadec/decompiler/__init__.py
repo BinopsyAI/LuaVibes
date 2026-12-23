@@ -11,6 +11,8 @@ from ..errors import ReconstructionError
 from ..inspection.selection import resolve
 from ..literals import global_identifier, identifier
 from ..opcodes import OpcodeTable, instructions
+from ..patterns.policy import Evidence
+from ..patterns.signatures import profile
 from .ast import Expr, Statement, render
 from .hints import NameHint, suggestions
 from .iterators import restore_initializers
@@ -316,6 +318,7 @@ def decompile(
     strict: bool = False,
     function: str | None = None,
     infer_names: bool = False,
+    use_patterns: bool = True,
 ) -> str:
     """Return recovered source. For line origins and caveats use reconstruct()."""
     return reconstruct(
@@ -326,6 +329,7 @@ def decompile(
         source_map=False,
         function=function,
         infer_names=infer_names,
+        use_patterns=use_patterns,
     ).source
 
 
@@ -338,11 +342,14 @@ def reconstruct(
     source_map: bool = True,
     function: str | None = None,
     infer_names: bool = False,
+    use_patterns: bool = True,
 ) -> Reconstruction:
     """Reconstruct source and optional native PC mappings, without running a VM."""
     if chunk.inspection_only:
         raise ReconstructionError(f"source recovery unavailable for {chunk.version}, use --disasm")
     whole = chunk
+    compiler_profile = profile(chunk) if use_patterns and table is None else None
+    decisions: list[Evidence] = []
     root, proto = resolve(chunk, function)
     standalone = root != "main"
     if standalone:
@@ -522,9 +529,12 @@ def reconstruct(
                 depth + 1,
                 inherited | names.declaration_order if infer_names else None,
             ),
+            compiler_profile,
         )
         lift.outer_names = occupied
         flat = lift.run()
+        origin_path = luau_paths.get(path, root + path[4:])
+        decisions.extend(lift.guidance.evidence(p, origin_path))
         if lift.helper:
             helpers.add(path)
         wrapped.update(f"{path}.{n}" for n in lift.wrapped_children)
@@ -559,7 +569,11 @@ def reconstruct(
         )
         items = struct.run()
         struct.labels = simplify(
-            items, lift.volatile, set(names.scopes), historical=bool(p.stack_version)
+            items,
+            lift.volatile,
+            set(names.scopes),
+            retained=set(lift.guidance.retain),
+            historical=bool(p.stack_version),
         )
         if p.stack_version:
             from ..stack.source import fold_guards
@@ -738,6 +752,10 @@ def reconstruct(
                 )
             rows = annotations + rows
     result_map = make_map(whole, text, rows, issues, root=root) if source_map else None
+    evidence = tuple(dict.fromkeys(decisions))
+    if evidence and result_map is not None:
+        result_map["compiler_profile"] = compiler_profile
+        result_map["pattern_evidence"] = [asdict(fact) for fact in evidence]
     if infer_names and result_map is not None:
         result_map["inferred_names"] = [asdict(h) for h in hints]
     if standalone and result_map is not None:
@@ -761,6 +779,7 @@ def reconstruct(
         tuple(parameters),
         capture_table,
         tuple(hints),
+        evidence,
     )
     if strict:
         outcome.require_strict()

@@ -14,6 +14,8 @@ from ..decompiler import reconstruct
 from ..errors import LuaError
 from ..literals import literal
 from ..opcodes import OpcodeTable
+from ..patterns.policy import Evidence
+from ..patterns.report import report
 from .flow import graph_for
 from .locals import lifetimes
 from .native import Record, native
@@ -41,6 +43,7 @@ def _model(
     reason = ""
     source = None
     hints = []
+    decisions: tuple[Evidence, ...] = ()
     if chunk.inspection_only:
         reason = (
             f"Native listings are available for {chunk.version}. This format has no source emitter."
@@ -49,6 +52,7 @@ def _model(
         try:
             recovered = reconstruct(chunk, function=function, table=table, infer_names=infer_names)
             hints = [asdict(h) for h in recovered.inferred_names]
+            decisions = recovered.pattern_evidence
             warnings = [asdict(d) for d in recovered.diagnostics if d.severity != "info"]
             source = recovered.source + "\n"
             if recovered.source_map:
@@ -61,6 +65,13 @@ def _model(
     except LuaError as exc:
         scopes = []
         warnings.append(dict(code="locals", message=str(exc)))
+    evidence = None
+    if table is None:
+        evidence = report(chunk, data, decisions, whole=frames[0]["path"] == "main")
+        for frame, info in zip(frames, evidence.pop("functions"), strict=True):
+            frame["patterns"] = sorted(
+                [*info["observations"], *info["decisions"]], key=lambda item: item["pc"]
+            )
     pools = pool_view(data)["functions"]
     refs = reference_view(data)["functions"]
     for i, f in enumerate(data["functions"]):
@@ -129,6 +140,7 @@ def _model(
         frames=frames,
         warnings=warnings,
         hints=hints,
+        patterns=evidence,
         reason=reason,
         source=source,
     )

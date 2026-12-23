@@ -46,6 +46,7 @@ def _expression(expr: Expr, version: str) -> Expr:
             changes[id(node)] = replace(node, text="stack", args=args)
         elif (
             node.kind == "index"
+            and node.text != "[]"
             and args[1].kind == "literal"
             and args[1].text.startswith('"')
             and (key := global_identifier(args[1].text[1:-1].encode(), grammar))

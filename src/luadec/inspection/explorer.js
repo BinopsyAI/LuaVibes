@@ -7,6 +7,7 @@
   const allSource=doc.frames.flatMap(f=>f.sourceRows).sort((a,b)=>a.generated_line-b.generated_line);
   const version = /^\d/.test(doc.version) ? "Lua " + doc.version : doc.version;
   const tabs = ["Bytecode","Source","Flow","Constants","Calls","Locals"];
+  if(doc.patterns)tabs.splice(2,0,"Patterns");
   const plural = (n, word) => n.toLocaleString("en-US")+" "+word+(n===1 ? "" : "s");
   const str = x => x === null || x === undefined ? "–" : String(x);
   const hex = x => "0x"+x.toString(16);
@@ -54,13 +55,26 @@
   };
   const history=[];
   let frame, pc=1, tab="Bytecode", page=0, perPage=100, selected=null;
-  let refs, targets, pool, lines, block, shown=[], sourceLine;
+  let refs, targets, pool, lines, block, patterns, patternIndex, shown=[], sourceLine;
   function resetFrame(path){
     frame=functions.get(path);
     refs=byKey(frame.refs,"pc");
     targets=byKey(frame.refs,"target");
     pool=new Map(frame.pool.map(v=>[v.id,v]));
     lines=byKey(frame.sourceRows,"pc");
+    patterns=[...(frame.patterns||[])];
+    patternIndex=byKey(patterns,"pc");
+    if(path==="main"&&doc.patterns?.program.status==="observed"){
+      const group=doc.patterns.program;
+      const count=group.alternatives.length;
+      patterns.unshift({
+        level:group.ambiguous?"ambiguous":"example",
+        sources:group.alternatives.map(item=>item.source),
+        detail:count===1?"One reference example matches the complete decoded program.":
+          plural(count,"source form")+" match the complete decoded program.",
+        pc:null
+      });
+    }
     block=[];
     for(const b of frame.flow?.blocks||[])
       for(let i=b.start_pc;i<=b.end_pc;i++)block[i]=b;
@@ -167,6 +181,13 @@
       const section=panel(details,"Suggested name");
       pair(section,"R"+hint.register,hint.name);
       element("p","muted",hint.reason,section);
+    }
+    for(const fact of patternIndex.get(pc)||[]){
+      const group=panel(details,"Compiler evidence");
+      element("p","",fact.detail,group);
+      element("p","muted","Reference examples for "+doc.patterns.profile,group);
+      for(const id of [fact.probe,fact.contrast])element("pre","",doc.patterns.probes[id].source,group);
+      element("div","muted",fact.signature,group);
     }
     const loc=panel(details,"Location");
     pair(loc,"Offset",hex(row.offset));
@@ -334,6 +355,34 @@
       c.definition?"Created at PC "+c.definition:"Unresolved";
     return [input,target,state];
   }
+  function patternView(items){
+    const hint=element("div","patterns-intro",undefined,view);
+    element("b","",doc.patterns.profile,hint);
+    element("span","","Reference examples show what a compiler can emit. Several sources may give identical instructions.",hint);
+    const t=table("patterns",["PC","Evidence","What survives compilation","Reference examples"]);
+    for(const item of items){
+      const tr=t.insertRow();
+      if(item.pc!==null)pick(tr,item.pc);
+      pcCell(tr,item.pc);
+      if(item.pc!==null)tr.cells[0].querySelector("button").setAttribute("aria-label","Go to PC "+item.pc);
+      else tr.cells[0].textContent="All";
+      const origin=cell(tr,"");
+      element("span","origin "+item.level,item.level,origin);
+      const reason=cell(tr,item.detail,"reason");
+      if(item.pc!==null){
+        const ops=frame.rows.slice(item.first-1,item.last).map(v=>v.name).join("  ");
+        element("div","mn",ops,reason);
+      }
+      const refs=cell(tr,"","examples");
+      if(item.pc===null){
+        for(const src of item.sources)element("pre","",src,refs);
+      }
+      else for(const id of [item.probe,item.contrast]){
+        const ex=element("pre","",doc.patterns.probes[id].source,refs);
+        ex.title=id;
+      }
+    }
+  }
   function calls(items){
     const t=table("",["PC","Operation","Input","Target","Status"]);
     for(const c of items){
@@ -446,6 +495,7 @@
       Bytecode:[frame.rows,instructions,"instructions",frame.rows[pc-1]],
       Source:[allSource,sourceView,"lines",sourceLine||frame.sourceRows[0]],
       Flow:[frame.flow?.blocks||[],flow,"blocks",block[pc]],
+      Patterns:[patterns,patternView,"patterns",patternIndex.get(pc)?.[0]],
       Constants:[frame.pool,constants,"constants"],
       Calls:[frame.calls,calls,"calls",frame.calls.find(x=>x.pc===pc)],
       Locals:[[...doc.hints.filter(v=>v.function===frame.path),...(frame.scopes?.locals||[]),...(frame.scopes?.events||[]),...(frame.scopes?.values||[])],locals,"records"],
@@ -459,6 +509,10 @@
       if(tab==="Bytecode")return lo([item.pc,item.name,item.operands,item.comment,item.raw].join(" ")).includes(q);
       if(tab==="Flow")return frame.rows.slice(item.start_pc-1,item.end_pc).some(r=>lo(r.name+" "+r.operands).includes(q));
       const fields=Object.values(item);
+      if(tab==="Patterns"&&item.pc!==null){
+        fields.push(doc.patterns.probes[item.probe].source,doc.patterns.probes[item.contrast].source);
+        fields.push(...frame.rows.slice(item.first-1,item.last).map(v=>v.name));
+      }
       if(tab==="Calls")fields.push(...callFields(item));
       if(tab==="Locals")fields.push(localOrigin(item),localSlot(item));
       if(tab==="Constants"){
@@ -508,6 +562,11 @@
     ["Byte order",doc.header.endian],["Start",hex(doc.offset)],["Bytes",doc.length],
     ["Included functions",doc.frames.length],["Debug metadata",doc.stripped?"Stripped":"Present"],
     ["Imported symbols",doc.symbols?"Candidates":"None"]])pair(file,k,v);
+  if(doc.patterns){
+    pair(file,"Compiler profile",doc.patterns.profile);
+    pair(file,"Recovery rules",doc.patterns.rules);
+    pair(file,"Conflicts excluded",doc.patterns.excluded_conflicts);
+  }
   if(doc.sha256){
     element("h3","","Chunk SHA-256",file);
     element("div","hash",doc.sha256,file);

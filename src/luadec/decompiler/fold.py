@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 
 from ..analysis import SSA
+from ..patterns.policy import Guidance
 from .ast import Expr, Statement
 
 
@@ -40,8 +41,10 @@ class Folder:
         local_names: set[str],
         targets: set[int],
         *,
+        guidance: Guidance,
         stack_version: str | None = None,
     ):
+        self.guidance = guidance
         self.stack_version = stack_version
         self.ssa = ssa
         self.captured = captured
@@ -109,6 +112,10 @@ class Folder:
         if len(matches) != 1 or not self._single_use(prev, reg, matches[0]):
             return False
         target = matches[0]
+        edge = (prev.pc, target.pc)
+        if edge in self.guidance.retain:
+            self.guidance.record(self.guidance.retain[edge], "retain-binding")
+            return False
         if self.stack_version:
             # Before 5.0 parentheses around a final call do not force a
             # single return. Preserve the assignment that fixes its arity.
@@ -146,6 +153,7 @@ class Folder:
         ):
             # Both registers of a Luau AND/OR have already been evaluated.
             return False
+        literal_operation = False
         if value.kind == "literal":
             # Folding a constant across a test or into a constant-only
             # operation lets the next compiler delete that entire operation.
@@ -174,8 +182,26 @@ class Folder:
                         and any(a is target for a in part.args)
                         and any(a.kind == "literal" for a in part.args)
                     ):
+                        # Historical compilers retain operations on small
+                        # literals. Restrict the exception to the tested
+                        # numeric domain and only a direct instruction.
+                        if (
+                            target.pc in self.guidance.literal
+                            and self.stack_version
+                            and part.text in ("+", "*", "/")
+                            and all(
+                                x.text.isdecimal() and 0 < int(x.text) <= 255
+                                for x in (value, *(a for a in part.args if a is not target))
+                            )
+                        ):
+                            literal_operation = True
+                            continue
                         return False
         mutable = value.kind == "name" or (value.kind == "reg" and value.text in self.captured)
+        # A paired compiler example can establish eager evaluation of a
+        # global lookup. Never generalize this to a local or upvalue read,
+        # which can be deferred across a call in the right operand.
+        eager_global = False
         if mutable:
             # Compilers can use an existing slot for the left operand of a
             # binary operator, table access or constructor pair. A call or
@@ -188,6 +214,14 @@ class Folder:
                         and part.args[0] is target
                         and part.args[1].kind not in ("literal", "reg")
                     ):
+                        if (
+                            part.kind == "bin"
+                            and value.kind == "name"
+                            and part.args[1].kind in ("name", "call")
+                            and edge in self.guidance.ordered
+                        ):
+                            eager_global = True
+                            continue
                         return False
         if value.kind != "literal" and not (
             value.kind == "reg" and value.text not in self.captured
@@ -222,6 +256,10 @@ class Folder:
                     return False
             s.lhs = tuple(e.substitute(target, value) for e in s.lhs)
         s.rhs = tuple(e.substitute(target, value) for e in s.rhs)
+        if literal_operation:
+            self.guidance.record(target.pc, "literal-operation")
+        if eager_global:
+            self.guidance.record(target.pc, "inline-global")
         return True
 
     def _method(self, prev: Statement, s: Statement) -> bool:

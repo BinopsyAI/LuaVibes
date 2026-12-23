@@ -14,6 +14,8 @@ from .inspection.locals import lifetimes
 from .inspection.references import calls, constants, references
 from .inspection.selection import functions
 from .opcodes import OpcodeTable
+from .patterns.catalog import pattern_catalog
+from .patterns.report import compiler_patterns
 from .symbols import apply_symbols, symbol_map
 from .verify import Verification, compare_chunks, verify
 
@@ -33,6 +35,7 @@ __all__ = [
     "assembly",
     "calls",
     "compare_chunks",
+    "compiler_patterns",
     "constants",
     "control_flow",
     "decompile",
@@ -45,6 +48,7 @@ __all__ = [
     "listing",
     "load",
     "load_luau",
+    "pattern_catalog",
     "reconstruct",
     "references",
     "scan",

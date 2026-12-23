@@ -10,6 +10,7 @@ from typing import Any
 from ..analysis import dump_ssa
 from ..chunk.prototype import Chunk
 from ..opcodes import OpcodeTable
+from ..patterns.report import compiler_patterns, pattern_text
 from .flow import control_flow, graphviz
 from .locals import lifetimes, locals_text
 from .references import (
@@ -24,6 +25,10 @@ from .references import (
 from .selection import function_text, functions
 
 VIEWS = {
+    "patterns": (
+        ".patterns.txt",
+        "explain compiler optimizations, source ambiguities and recovery choices",
+    ),
     "cfg": (".cfg.dot", "show per-function control flow as Graphviz DOT"),
     "calls": (".calls.txt", "locate calls and report locally resolved targets"),
     "callgraph": (".calls.dot", "show reachable call sites as Graphviz DOT"),
@@ -70,7 +75,10 @@ def show(chunk: Chunk, table: OpcodeTable | None, args: argparse.Namespace) -> s
     mode = args.mode
     render: Callable[[dict[str, Any]], str]
     key, children = args.function, not args.no_children
-    if mode == "functions":
+    if mode == "patterns":
+        info = compiler_patterns(chunk, function=key, children=children, table=table)
+        render = pattern_text
+    elif mode == "functions":
         info = functions(chunk, function=key, children=children)
         render = function_text
     elif mode == "cfg":

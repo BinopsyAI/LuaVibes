@@ -9,6 +9,7 @@ from typing import Any
 from ..chunk.prototype import Chunk, Prototype
 from ..errors import ReconstructionError
 from ..inspection.selection import selected
+from ..patterns.policy import Evidence
 from ..stack.model import StackPrototype
 from .ast import Statement
 from .hints import NameHint
@@ -40,6 +41,7 @@ class Reconstruction:
     captures: tuple[str, ...] = ()
     capture_table: bool = False
     inferred_names: tuple[NameHint, ...] = ()
+    pattern_evidence: tuple[Evidence, ...] = ()
 
     def require_strict(self) -> None:
         warnings = [str(d) for d in self.diagnostics if d.severity == "warning"]

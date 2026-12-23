@@ -40,4 +40,5 @@ check_untyped_defs = true
 
 [tool.setuptools.package-data]
 "luadec" = ["py.typed"]
+"luadec.patterns" = ["catalog.json", "programs.json", "rules.json"]
 "luadec.inspection" = ["explorer.html", "explorer.css", "explorer.js"]

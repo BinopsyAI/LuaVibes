@@ -1,0 +1,344 @@
+#!/usr/bin/env python3
+"""Mine paired text examples using the verified offline reference compilers."""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import hashlib
+import json
+from collections import defaultdict
+from collections.abc import Iterator
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+from pattern_compilers import Compiler, compilers
+from pattern_probes import Probe
+from targets import ROOT
+
+from luadec import Chunk, listing
+from luadec.analysis import analyze
+from luadec.inspection.native import native
+from luadec.jit.lower import IR_TABLE as jit_table
+from luadec.jit.lower import lower as lower_jit
+from luadec.luau.lower import IR_TABLE as luau_table
+from luadec.luau.lower import lower as lower_luau
+from luadec.opcodes.tables import COMPARE
+from luadec.patterns.features import features
+from luadec.patterns.signatures import decoded, fingerprint, profile
+from luadec.patterns.windows import copied_values, windows
+from luadec.stack.lower import IR_TABLE as stack_table
+from luadec.stack.lower import lower as lower_stack
+
+DEST = ROOT / "src/luadec/patterns"
+Record = dict[str, Any]
+Action = tuple[int, bool, bool, bool, bool, bool]
+
+
+@dataclass(slots=True)
+class Run:
+    name: str
+    producer: Record
+    programs: dict[str, str]
+    traces: dict[str, Record]
+    examples: dict[str, Record]
+    votes: dict[str, list[tuple[Action, str, str]]]
+    signals: dict[str, tuple[str, str, str]]
+
+
+# Match an observation only if the pair really collides, or the second
+# program genuinely lacks the distinguishing operand signature.
+CONTROLS = (
+    ("literal", "constant.literal", "constant.product", "fold", True),
+    ("literal", "constant.other", "constant.other-sum", "fold", True),
+    ("key", "constructor.field", "constructor.key", "field", True),
+    ("negative", "immediate.subtract", "immediate.negative", "add-negative", True),
+    ("immediate", "immediate.subtract", "immediate.negative", "subtraction", False),
+    ("immediate", "immediate.negative", "immediate.subtract", "addition", False),
+    ("immediate", "immediate.sub-zero", "immediate.add-zero", "subtraction", False),
+    ("immediate", "immediate.commute", "immediate.add", "flipped-add", False),
+    ("immediate", "shift.left", "shift.negative", "left-shift", False),
+    ("immediate", "shift.negative", "shift.left", "right-shift", False),
+    ("immediate", "shift.flipped", "shift.left", "left-literal", False),
+    ("tail", "idiom.tail", "call.adjust", "tail", False),
+    ("call", "call.adjust", "idiom.tail", "one-call", False),
+    ("call", "idiom.pair", "idiom.last", "open-call", False),
+    ("arguments", "vararg.all", "vararg.fixed", "open-arguments", False),
+    ("arguments", "vararg.fixed", "vararg.all", "one-argument", False),
+    ("builtin", "idiom.math", "idiom.tail", "builtin", False),
+)
+OBSERVE = {name for _, a, b, _, _ in CONTROLS for name in (a, b)}
+
+
+def training(c: Chunk, example: Probe) -> tuple[str, Action] | None:
+    """Infer which inputs the source materialized, and which test the compiler reversed."""
+    if example.bound is None or c.inspection_only:
+        return None
+    table = None
+    if c.is_stack:
+        c, table = lower_stack(c), stack_table
+    elif c.is_jit:
+        c, table = lower_jit(c), jit_table
+    elif c.is_luau:
+        c, table = lower_luau(c), luau_table
+    ssa = analyze(c.main, c.version, table, header=c.header)
+    candidates = []
+    for span in windows(c.main, ssa):
+        i = ssa.cfg.code[span.pc]
+        if (i.semantic == "RETURN") == (example.operator == ""):
+            candidates.append(span)
+    if len(candidates) != 1:
+        return None
+    w = candidates[0]
+    op = ssa.cfg.code[w.pc]
+    # Only source expressions with two ordered producers can demonstrate
+    # reversal. Never derive a complement such as not (a < b) -> a >= b.
+    reverse = (
+        w.reversed
+        and example.bound == 0
+        and op.semantic in COMPARE
+        and (COMPARE[op.semantic], example.operator) in (("<", ">"), ("<=", ">="))
+    )
+    # If propagation removed a constant local, only the surviving prefix
+    # can be accounted for. A dead variable has no binding to reconstruct.
+    bound = min(example.bound, len(w.registers))
+    # A true global lookup is read before the second effect. Do not give
+    # the same permission to a deferred read of an upvalue or local.
+    ordered = (
+        bound == 0
+        and len(w.registers) == 2
+        and (not w.reversed or reverse)
+        and ssa.cfg.code[w.definitions[0]].name in ("GETGLOBAL", "GETTABUP")
+        and ssa.cfg.code[w.definitions[1]].name in ("GETGLOBAL", "GETTABUP", "CALL")
+        and example.operator != "[]"
+    )
+    brackets = example.operator == "[]" and example.name == "constructor.key"
+    literal = example.topic == "literal-arithmetic" and bound == 0
+    return w.key, (bound, reverse, ordered, brackets, literal, False)
+
+
+def _trace(c: Chunk) -> Record:
+    """Preserve the words as well as the native mnemonic and operand spelling."""
+    doc = decoded(c)
+    for (path, data), f in zip(doc["functions"], listing(c)["functions"], strict=True):
+        if f["path"] != path:
+            raise ValueError("inconsistent function order")
+        data["listing"] = [f"{r['name']} {r['operands']}".rstrip() for r in f["instructions"]]
+    return doc
+
+
+def _case(p: Probe) -> str:
+    # Some language generations use the same probe name with different
+    # grammar. Give each source its own stable key.
+    h = hashlib.sha256(p.source.encode()).hexdigest()
+    return f"{p.name}@{h[:10]}"
+
+
+def mine(compiler: Compiler) -> Run:
+    run = Run(compiler.name, compiler.provenance(), {}, {}, {}, {}, {})
+    observed: dict[str, set[str]] = {}
+    copy_pairs = {"capture.read": "capture.write", "idiom.copy": "idiom.closure"}
+    copies: dict[str, set[str]] = {}
+    by_name = {}
+    proposals: list[tuple[Probe, str, Action]] = []
+    for example in compiler.examples():
+        try:
+            if example.name in by_name:
+                raise ValueError("duplicate probe")
+            c = compiler.compile(example.source)
+            if run.producer.setdefault("profile", profile(c)) != profile(c):
+                raise ValueError("producer changed wire profile")
+            key = _case(example)
+            by_name[example.name] = key
+            run.examples[key] = asdict(example)
+            sha = fingerprint(c)
+            run.programs[key] = sha
+            if sha not in run.traces:
+                run.traces[sha] = _trace(c)
+            if (
+                c.is_luau
+                and not c.inspection_only
+                and (example.name in copy_pairs or example.name in copy_pairs.values())
+            ):
+                lowered = lower_luau(c)
+                copies[example.name] = {
+                    w.key
+                    for _, p in lowered.main.walk()
+                    for w in copied_values(
+                        p, analyze(p, lowered.version, luau_table, header=lowered.header)
+                    )
+                }
+            if example.name in OBSERVE:
+                rows = native(c)["functions"][0]["instructions"]
+                observed[example.name] = {key for _, _, key in features(c, c.main, rows)}
+            if vote := training(c, example):
+                proposals.append((example, *vote))
+        except Exception as exc:
+            raise ValueError(f"{compiler.name} {example.name}: {exc}") from exc
+    for positive, negative in copy_pairs.items():
+        for sig in sorted(copies.get(positive, set()) - copies.get(negative, set())):
+            run.votes.setdefault(sig, []).append(
+                ((0, False, False, False, False, True), by_name[positive], by_name[negative])
+            )
+    for kind, source, contrast, tag, collision in CONTROLS:
+        if source not in observed or contrast not in observed:
+            continue
+        a, b = by_name[source], by_name[contrast]
+        if (run.programs[a] == run.programs[b]) != collision:
+            continue
+        for sig in sorted(observed[source]):
+            if sig.startswith(kind + "/") and (sig in observed[contrast]) == collision:
+                run.signals.setdefault(sig, (tag, a, b))
+    for example, signature, action in proposals:
+        key = by_name[example.name]
+        prefix, _, choice = example.name.rpartition(".")
+        others = {"call": ("adjust", "save"), "constructor": ("field", "key")}.get(
+            prefix, ("direct", "first", "both")
+        )
+        # Keep even a negative vote. If different allocations yield the
+        # same signature, the signature cannot be used to choose between them.
+        other = next(
+            (
+                by_name[prefix + "." + x]
+                for x in others
+                if x != choice
+                and prefix + "." + x in by_name
+                and run.programs[by_name[prefix + "." + x]] != run.programs[key]
+            ),
+            "",
+        )
+        run.votes.setdefault(signature, []).append((action, key, other))
+    return run
+
+
+def _lines(data: Record) -> bytes:
+    """One stable, compact line per top-level record for reviewable Git diffs."""
+
+    def dump(row: object) -> str:
+        return json.dumps(
+            row, ensure_ascii=True, allow_nan=False, sort_keys=True, separators=(",", ":")
+        )
+
+    rows = []
+    for field, value in sorted(data.items()):
+        if isinstance(value, dict):
+            items = [f"    {dump(k)}: {dump(v)}" for k, v in sorted(value.items())]
+            rows.append(f"  {dump(field)}: {{\n" + ",\n".join(items) + "\n  }")
+        else:
+            rows.append(f"  {dump(field)}: {dump(value)}")
+    return ("{\n" + ",\n".join(rows) + "\n}\n").encode("ascii")
+
+
+def _intern(values: dict[str, Any], value: Any) -> str:
+    data = json.dumps(value, sort_keys=True, separators=(",", ":"))
+    key = hashlib.sha256(data.encode()).hexdigest()[:16]
+    if values.setdefault(key, value) != value:
+        raise ValueError("index key collision")
+    return key
+
+
+def combine(runs: Iterator[Run]) -> tuple[bytes, bytes, bytes, Record]:
+    profiles: Record = {}
+    ballots: dict[str, dict[str, list[tuple[Action, str, str]]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+    signals: dict[str, dict[str, tuple[str, str, str]]] = defaultdict(dict)
+    producers: Record = {}
+    series: Record = {}
+    traces: Record = {}
+    examples: Record = {}
+    observations = 0
+    for run in runs:
+        if run.name in producers:
+            raise ValueError("duplicate producer")
+        for k, v in run.examples.items():
+            if examples.setdefault(k, v) != v:
+                raise ValueError("probe key collision")
+        traces.update(run.traces)
+        observations += len(run.programs)
+        producers[run.name] = run.producer | {"series": _intern(series, run.programs)}
+        for sig, signal in run.signals.items():
+            target = signals[run.producer["profile"]]
+            if target.setdefault(sig, signal)[0] != signal[0]:
+                raise ValueError(f"contradictory observation {sig}")
+        for signature, votes in run.votes.items():
+            ballots[run.producer["profile"]][signature].extend(votes)
+    sets: Record = {}
+    for label in sorted({x["profile"] for x in producers.values()}):
+        rules: Record = {}
+        conflicts = 0
+        for key, votes in sorted(ballots[label].items()):
+            actions = {a for a, _, _ in votes}
+            if len(actions) != 1:
+                conflicts += 1
+                continue
+            action = actions.pop()
+            proof = sorted({(positive, negative) for _, positive, negative in votes if negative})
+            if not any(action) or not proof:
+                continue
+            rules[key] = [*action, *proof[0]]
+        profiles[label] = dict(rules=_intern(sets, rules), count=len(rules), conflicts=conflicts)
+    policy = _lines(
+        dict(schema="luadec.rules.v1", profiles=profiles, sets=sets, signals=dict(signals))
+    )
+    info = dict(
+        profiles=len(profiles),
+        producers=len(producers),
+        examples=len(examples),
+        compilations=observations,
+        programs=len(traces),
+        series=len(series),
+        observations=sum(len(group) for group in signals.values()),
+        rules=sum(x["count"] for x in profiles.values()),
+        abstentions=sum(x["conflicts"] for x in profiles.values()),
+    )
+    programs = _lines(dict(schema="luadec.programs.v1", programs=traces))
+    catalogue = _lines(
+        dict(
+            schema="luadec.catalog.v1",
+            counts=info,
+            max_words=max(
+                sum(len(f["listing"]) for _, f in t["functions"]) for t in traces.values()
+            ),
+            producers=producers,
+            examples=examples,
+            series=series,
+            programs_sha256=hashlib.sha256(programs).hexdigest(),
+            rules_sha256=hashlib.sha256(policy).hexdigest(),
+        )
+    )
+    return catalogue, programs, policy, info
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--check", action="store_true", help="compare both resources without writing"
+    )
+    parser.add_argument("--directory", type=Path, default=DEST)
+    parser.add_argument("-j", "--jobs", type=int, default=5)
+    args = parser.parse_args()
+    if args.jobs < 1:
+        parser.error("jobs must be positive")
+    with concurrent.futures.ProcessPoolExecutor(args.jobs) as pool:
+        data, programs, policy, info = combine(pool.map(mine, compilers()))
+    if not args.check:
+        args.directory.mkdir(parents=True, exist_ok=True)
+    for name, content in (
+        ("catalog.json", data),
+        ("programs.json", programs),
+        ("rules.json", policy),
+    ):
+        path = args.directory / name
+        if args.check:
+            if not path.is_file() or path.read_bytes() != content:
+                raise SystemExit(f"stale compiler evidence in {path}")
+        else:
+            path.write_bytes(content)
+        print(name, hashlib.sha256(content).hexdigest(), len(content), "bytes")
+    print(json.dumps(info, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()

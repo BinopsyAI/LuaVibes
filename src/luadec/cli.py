@@ -25,6 +25,7 @@ from .inspection.diff import difference, difference_text
 from .inspection.explorer import explorer
 from .jit import MAGIC as JIT_MAGIC
 from .opcodes import OpcodeTable
+from .patterns.catalog import catalog_text, pattern_catalog
 from .symbols import MissingSymbols, symbol_file, symbol_map
 
 
@@ -38,6 +39,18 @@ def parser() -> argparse.ArgumentParser:
         "input", type=Path, nargs="?", help="chunk, container, directory or - for standard input"
     )
     mode = p.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--pattern-catalog",
+        nargs="?",
+        const="",
+        metavar="PROBE",
+        help="list compiler profiles or show native listings for a probe, prefix or topic",
+    )
+    p.add_argument(
+        "--pattern-profile",
+        metavar="PROFILE",
+        help="limit --pattern-catalog to one wire profile, e.g. 'Lua 5.4'",
+    )
     mode.add_argument(
         "--dec",
         dest="mode",
@@ -150,6 +163,11 @@ def parser() -> argparse.ArgumentParser:
         help="inspect standalone Luau bytecode (1 through 14 and experimental 100)",
     )
     p.add_argument("--opcode-table", type=Path, help="external opcode mapping")
+    p.add_argument(
+        "--no-patterns",
+        action="store_true",
+        help="disable compiler-derived reconstruction rules for comparison",
+    )
     p.add_argument("--annotate", action="store_true", help="add instructions as Lua comments")
     p.add_argument(
         "--symbols",
@@ -511,7 +529,10 @@ class _Run:
             source_map=bool(a.source_map or a.verify),
             function=a.function,
             infer_names=a.infer_names,
+            use_patterns=not a.no_patterns,
         )
+        if result.pattern_evidence:
+            receipt["pattern_evidence"] = [asdict(e) for e in result.pattern_evidence]
         if a.infer_names:
             receipt["inferred_names"] = [asdict(h) for h in result.inferred_names]
             if result.inferred_names:
@@ -779,6 +800,33 @@ def _process(
 def main(argv: list[str] | None = None) -> int:
     cli = parser()
     args = cli.parse_args(argv)
+    if args.pattern_catalog is not None:
+        allowed = {"output", "json", "pattern_catalog", "pattern_profile"}
+        if any(
+            key not in allowed and val != cli.get_default(key) for key, val in vars(args).items()
+        ):
+            cli.error("--pattern-catalog accepts a probe, --pattern-profile, --json and -o")
+        try:
+            catalog = pattern_catalog(args.pattern_catalog, profile=args.pattern_profile)
+            result = (
+                json.dumps(catalog, indent=2, allow_nan=False)
+                if args.json
+                else catalog_text(catalog)
+            )
+            output = None if args.output == Path("-") else args.output
+            if output:
+                root = Path(__file__).parent / "patterns"
+                _protect(
+                    output,
+                    tuple(root / name for name in ("catalog.json", "rules.json", "programs.json")),
+                )
+            _output(output, result, Path(__file__))
+            return 0
+        except (OSError, ValueError, OverflowError) as exc:
+            print(f"luadec: {exc}", file=sys.stderr)
+            return 1
+    if args.pattern_profile is not None:
+        cli.error("--pattern-profile requires --pattern-catalog")
     commands.configure(args, cli)
     if args.input is None and isinstance(args.source_map, Path):
         args.input, args.source_map = args.source_map, True
@@ -827,6 +875,7 @@ def main(argv: list[str] | None = None) -> int:
                     or args.source_map
                     or args.strict
                     or args.infer_names
+                    or args.no_patterns
                 )
                 else "dis"
             )
@@ -843,6 +892,8 @@ def main(argv: list[str] | None = None) -> int:
         and args.mode not in commands.SUFFIXES
     ):
         cli.error("--no-children requires a prototype inspection mode")
+    if args.no_patterns and not dec:
+        cli.error("--no-patterns requires source output")
     if args.infer_names and not dec and args.mode != "html":
         cli.error("--infer-names requires source or HTML output")
     if not dec and (args.source_map or args.strict or args.verify):

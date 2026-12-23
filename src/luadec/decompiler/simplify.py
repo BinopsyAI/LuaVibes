@@ -87,7 +87,13 @@ def _diamonds(items: list[Statement], counts: Counter[int], volatile: set[str]) 
             at += 1
 
 
-def _group(items: list[Statement], volatile: set[str], named: set[str], historical: bool) -> None:
+def _group(
+    items: list[Statement],
+    volatile: set[str],
+    named: set[str],
+    historical: bool,
+    retained: set[tuple[int, int]],
+) -> None:
     result: list[Statement] = []
     for s in items:
         if s.kind == "if" and not s.other and len(s.body) == 1 and _assignment(s.body[0]):
@@ -119,6 +125,7 @@ def _group(items: list[Statement], volatile: set[str], named: set[str], historic
             and _assignment(result[-1])
             and _same(result[-1].lhs[0], s.rhs[0])
             and not (historical and result[-1].rhs[0].kind in ("call", "method"))
+            and (result[-1].pc, s.pc) not in retained
             and s.rhs[0].text not in named
             and s.rhs[0].text not in volatile
         ):
@@ -146,7 +153,12 @@ def _group(items: list[Statement], volatile: set[str], named: set[str], historic
 
 
 def simplify(
-    items: list[Statement], volatile: set[str], named: set[str], *, historical: bool = False
+    items: list[Statement],
+    volatile: set[str],
+    named: set[str],
+    *,
+    retained: set[tuple[int, int]],
+    historical: bool = False,
 ) -> set[int]:
     counts = Counter(
         s.dest for item in items for s in item.walk() if s.kind == "goto" and s.dest is not None
@@ -159,7 +171,7 @@ def simplify(
             if stmt.other:
                 visit(stmt.other)
         _diamonds(body, counts, volatile)
-        _group(body, volatile, named, historical)
+        _group(body, volatile, named, historical, retained)
 
     visit(items)
     return {

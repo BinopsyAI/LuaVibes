@@ -12,6 +12,7 @@ from ..ir import captures
 from ..literals import global_identifier, identifier, literal
 from ..opcodes import Instruction
 from ..opcodes.tables import BINARY, COMPARE, MM, STACK_COMPARE, TESTS, UNARY
+from ..patterns.policy import Guidance, matches
 from .ast import Expr, Statement, invert
 from .fold import Folder
 from .names import Names
@@ -35,6 +36,7 @@ class Lifter:
         names: Names,
         ups: list[str],
         child: ChildEmitter,
+        compiler_profile: str | None,
     ):
         self.p = p
         self.ssa = ssa
@@ -171,8 +173,25 @@ class Lifter:
                     initial.discard(op.a)
                 if p.templates.get(op.pc):
                     retained.add(names.regs[op.a])
+        self.guidance = Guidance()
+        if compiler_profile is not None:
+            for match in matches(compiler_profile, p, ssa):
+                span = match.span
+                # Explicit lifetimes, old captured cells and wide-frame
+                # spill slots take precedence over allocation heuristics.
+                if any(
+                    r in self.captured or r in self.spilled or names.at(pc, r, True) in retained
+                    for pc, r in zip(span.definitions, span.registers, strict=True)
+                ):
+                    continue
+                self.guidance.add(match)
         self.folder = Folder(
-            ssa, self.volatile, retained, self.targets, stack_version=p.stack_version
+            ssa,
+            self.volatile,
+            retained,
+            self.targets,
+            stack_version=p.stack_version,
+            guidance=self.guidance,
         )
 
     def index_text(self, n: int) -> str:
@@ -294,6 +313,16 @@ class Lifter:
                     recursive = recursive or self.names.allocate("recursive")
                     bound.append(recursive)
                     continue
+                if (
+                    i.pc in self.guidance.direct
+                    and u.index not in self.spilled
+                    and u.index not in self.cells
+                ):
+                    value = self.reg(u.index).text
+                    references.append(Expr("capture", value, reg=u.index, pc=i.pc))
+                    bound.append(value)
+                    self.guidance.record(i.pc, "immutable-capture")
+                    continue
                 # VAL observes the current value even if the original register
                 # is later reused. The wrapper receives it exactly once.
                 value = self.reg(u.index).text
@@ -350,7 +379,15 @@ class Lifter:
                     right = Expr("literal", str(float(i.sb)) if i.c else str(i.sb))
                 else:
                     right = self.rk(i.b, n == "EQK")
-            test = Expr("bin", COMPARE[i.semantic], (left, right))
+            symbol = COMPARE[i.semantic]
+            if i.pc in self.guidance.reversed and symbol in ("<", "<="):
+                # The compiler emitted LT/LE with reversed operands after
+                # evaluating the source from left to right. Preserve its test
+                # polarity, including in the presence of NaN and tag methods.
+                symbol = ">" if symbol == "<" else ">="
+                left, right = right, left
+                self.guidance.record(i.pc, "restore-comparison")
+            test = Expr("bin", symbol, (left, right))
         return test if take else invert(test)
 
     def arithmetic(self, i: Instruction) -> Expr:
@@ -712,7 +749,11 @@ class Lifter:
                 n in ("GETFIELD", "GETTABUP") or (n == "SELF" and (bool(i.k) or self.v == "5.5"))
             )
             key = Expr("literal", str(c)) if n == "GETI" else self.rk(c, iskey)
-            value = self.field(base, key)
+            if pc in self.guidance.brackets:
+                value = Expr("index", "[]", (base, key))
+                self.guidance.record(pc, "preserve-key")
+            else:
+                value = self.field(base, key)
             if n == "SELF":
                 return Statement("self", pc, self.regs(a, a + 2, True), (value, base))
         elif n == "NEWTABLE":
