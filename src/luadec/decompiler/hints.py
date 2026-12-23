@@ -10,6 +10,7 @@ from ..analysis.ssa import SSA
 from ..chunk.prototype import Prototype
 from ..literals import RESERVED
 from ..opcodes import Instruction
+from .ast import Statement
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,6 +134,13 @@ def suggestions(p: Prototype, ssa: SSA) -> dict[int, tuple[str, int, str]]:
                 why = "function assignment"
         elif op.name == "LEN" and len(uses) > 1:
             hint, why = "length", "reused length"
+        elif op.name == "LEN" and code[uses[0]].name == "FORPREP" and reg == code[uses[0]].a + 1:
+            # After conversion FORLOOP reads a new SSA value, but the
+            # original length still supplies the numeric loop's limit.
+            hint, why = "length", "numeric loop limit"
+        elif op.name == "FORPREP" and all(code[use].name == "FORLOOP" for use in uses):
+            # Internal loop bookkeeping does not create a second visible binding.
+            continue
         if hint:
             candidates[reg].append((hint, pc, why))
         elif len(uses) > 1 or any(ssa.cfg.owner[pc] != ssa.cfg.owner[k] for k in uses):
@@ -142,3 +150,35 @@ def suggestions(p: Prototype, ssa: SSA) -> dict[int, tuple[str, int, str]]:
         for reg, hints in candidates.items()
         if len(hints) == 1 and reg not in ambiguous
     }
+
+
+def surviving_slots(items: list[Statement], ssa: SSA, registers: list[str]) -> dict[int, set[int]]:
+    """Identify definitions that still have a binding after folding.
+
+    A getter result folded into a condition must not name a later use of
+    the same physical slot. Track reads as well as writes, including the
+    bindings needed by embedded closures.
+    """
+    definitions = {v: pc for pc, row in enumerate(ssa.writes) for v in row.values()}
+    result: dict[int, set[int]] = defaultdict(set)
+    for item in items:
+        for stmt in item.walk():
+            for root in (*stmt.lhs, *stmt.rhs):
+                for expr in root.walk():
+                    reg = expr.reg
+                    if reg < 0 or expr.text != registers[reg]:
+                        continue
+                    pc = expr.pc
+                    if not 0 <= pc < len(ssa.reads):
+                        result[reg].add(-1)
+                        continue
+                    code = ssa.cfg.code[pc]
+                    write = (
+                        root is expr and any(root is x for x in stmt.lhs) and stmt.kind == "assign"
+                    ) or (expr.kind == "capture" and code.name == "CLOSURE" and code.a == reg)
+                    if write and code.test_copy:
+                        pc += 1
+                    access = ssa.writes if write else ssa.reads
+                    value = access[pc].get(reg) if pc < len(access) else None
+                    result[reg].add(definitions.get(value, -1) if value is not None else -1)
+    return result

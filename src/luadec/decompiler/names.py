@@ -100,6 +100,21 @@ class Names:
         ]
         self.params = [self.values.get((r, 0), self.regs[r]) for r in range(p.stack)]
 
+        # An empty function can have parameter names with no active PCs.
+        # Their order is still the parameter order. Do not infer a live
+        # local or extend its recorded range.
+        if (
+            p.params
+            and not p.local_registers
+            and len(ssa.cfg.code) == 1
+            and ssa.cfg.code[0].name in ("RETURN", "RETURN0")
+            and len(p.locals) >= p.params
+            and all(v.start == v.end == 0 for v in p.locals[: p.params])
+        ):
+            for reg, param in enumerate(p.locals[: p.params]):
+                if (label := identifier(param.name)) and len(label) <= 100:
+                    self.params[reg] = self.allocate(label)
+
         # Lua 5.0 reuses the loop variable itself as control storage, including
         # the final nil written by TFORLOOP. Its closures share that binding.
         # A loop variable has a known scope even in a stripped dump.

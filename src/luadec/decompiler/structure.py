@@ -109,7 +109,9 @@ def _test_pair(test: Expr, yes: list[Statement], no: list[Statement], pc: int) -
                 ("false", "true"),
             ):
                 value = truth(test if x.text == "true" else invert(test))
-            elif test.kind == "reg" and x.reg == test.reg:
+            elif (
+                test.kind == "reg" and x.reg == test.reg and (y.reg != test.reg or x.pc == test.pc)
+            ):
                 value = Expr("bin", "or", (test, y.single()))
             elif test.kind == "reg" and y.reg == test.reg:
                 value = Expr("bin", "and", (test, x.single()))
@@ -166,8 +168,59 @@ class Structurer:
             elif s.kind == "close":
                 self.region_ends[i] = self._scope_end(i + 1, code[s.pc].a)
         self.region_starts = list(self.region_ends)
+        if not rotated_while:
+            self._shared_latches()
 
-    def _closed(self, lo: int, hi: int, parent: int = -1) -> bool:
+    def _shared_latches(self) -> None:
+        """Treat identical jumps to one loop header as the same continuation.
+
+        In an if/elseif chain the compiler can jump from each arm straight
+        to the loop header. An earlier jump can instead reach the final
+        jump if it has no scope-closing action. This changes only the
+        region walk, never the recorded native control flow or SSA.
+        """
+        redirects = {}
+        redundant = set()
+        for head, edges in self.back.items():
+            if len(edges) <= 1 or self.flat[head].pc in self.unreachable:
+                continue
+            last = edges[-1]
+            latch = self.flat[last]
+            if latch.kind != "jump" or latch.body or not self._closed(head + 1, last + 1, head):
+                continue
+            op = self.code[latch.pc]
+            if op.name != "JMP" or (op.version in ("5.2", "5.3") and op.a):
+                continue
+            # A compiler-supplied loop jump immediately after a break
+            # may be dead. A live back edge already defines the loop.
+            if (
+                latch.pc in self.unreachable
+                and not self.incoming.get(last)
+                and self.flat[last - 1].kind == "jump"
+                and self.edges.get(last - 1) == last + 1
+                and any(self.flat[at].pc not in self.unreachable for at in edges[:-1])
+            ):
+                redundant.add(last)
+                continue
+            for at in edges[:-1]:
+                if at != head and self.flat[at].kind == "jump":
+                    redirects[at] = last
+        if not redirects and not redundant:
+            return
+        for at in redundant:
+            self.flat[at] = replace(self.flat[at], kind="nop", dest=None)
+            del self.edges[at]
+        self.edges.update(redirects)
+        self.incoming.clear()
+        self.back.clear()
+        for at, dest in self.edges.items():
+            if self.flat[at].kind in _TRANSFERS:
+                self.incoming[dest].append(at)
+                if dest <= at:
+                    self.back[dest].append(at)
+        self.entries = sorted(self.incoming)
+
+    def _closed(self, lo: int, hi: int, parent: int = -1, last_test: int = -1) -> bool:
         """No external edge may enter a newly nested lexical block."""
         # A new block must contain the whole loop or to-be-closed lifetime.
         # The first instruction of a proposed loop can itself open a scope.
@@ -181,7 +234,12 @@ class Structurer:
             if self.budget < 0:
                 raise ReconstructionError("control-flow region limit exceeded")
             for edge in self.incoming[self.entries[j]]:
-                if edge != parent and not lo <= edge < hi:
+                if edge == parent or lo <= edge < hi:
+                    continue
+                # All tests folded into one condition can enter the first
+                # statement of its arms. A jump into the interior still
+                # prevents creating a lexical block.
+                if self.entries[j] != lo or not parent < edge <= last_test:
                     return False
         return True
 
@@ -376,10 +434,21 @@ class Structurer:
                 latch = self.flat[tail]
                 post = tail + 1
                 if latch.kind == "branch" and not latch.body:
-                    body = self._body(i, tail, {tail}, post)
-                    if tail in self.labels:
-                        body.append(Statement("nop", latch.pc, start=latch.start))
-                    loop = Statement("repeat", pc, rhs=(invert(latch.rhs[0]),), body=body)
+                    # Adjacent tests that return to the same header
+                    # implement one short-circuit repeat condition.
+                    first = tail
+                    until_test = invert(latch.rhs[0])
+                    while first > i and not self.incoming.get(first):
+                        prior = self.flat[first - 1]
+                        if prior.kind != "branch" or prior.body or self.edges[first - 1] != i:
+                            break
+                        until_test = Expr("bin", "and", (invert(prior.rhs[0]), until_test))
+                        first -= 1
+                    latch = replace(latch, start=self.flat[first].start)
+                    body = self._body(i, first, {first}, post)
+                    if first in self.labels:
+                        body.append(Statement("nop", self.flat[first].pc, start=latch.start))
+                    loop = Statement("repeat", pc, rhs=(until_test,), body=body)
                 elif latch.kind == "jump":
                     body = self._body(i, tail, {i, tail}, post)
                     if tail in self.labels:
@@ -477,7 +546,9 @@ class Structurer:
                     body = [*s.body, Statement("break", pc, last=condition_end)]
                     node = Statement("if", pc, rhs=(cond,), body=body)
                 elif (
-                    i < end <= hi and (end < hi or dest in follow) and self._closed(i + 1, end, at)
+                    i < end <= hi
+                    and (end < hi or dest in follow)
+                    and self._closed(i + 1, end, at, i)
                 ):
                     last = self.flat[end - 1]
                     out = self.edges.get(end - 1, -1)
@@ -487,8 +558,14 @@ class Structurer:
                         and end < join <= hi
                         and (join < hi or out in follow)
                         and last.kind in ("jump", "assignjump")
-                        and not self.incoming.get(end - 1)
-                        and self._closed(end, join, at)
+                        and (
+                            not self.incoming.get(end - 1)
+                            or (
+                                end == i + 2
+                                and all(at <= src <= i for src in self.incoming[end - 1])
+                            )
+                        )
+                        and self._closed(end, join, at, i)
                     ):
                         yes = self._body(i + 1, end - 1, {end - 1, out}, exit_loop)
                         if last.kind == "assignjump":

@@ -54,6 +54,7 @@ class Folder:
         stack_version: str | None = None,
         jit: Prototype | None = None,
         delayed_method: bool = False,
+        first_capture: dict[int, int] | None = None,
     ):
         # Luau emits NAMECALL after argument setup. PUC-Lua and LuaJIT
         # look up the method before the arguments, potentially invoking Lua.
@@ -72,18 +73,29 @@ class Folder:
         )
         self.ssa = ssa
         self.captured = captured
+        self.first_capture = first_capture or {}
         self.local_names = local_names
         self.targets = targets
         self.output: list[Statement] = []
         self.consumed: set[tuple[int, int]] = set()
         self.table_keys: dict[int, set[str | None]] = {}
+        self.delayed_tables: dict[int, tuple[int, ...]] = {}
         self.list_sizes: dict[int, int] = {}
+
+    def _observed(self, ref: Expr, pc: int) -> bool:
+        """Could a closure already see writes to this named slot?"""
+        return ref.text in self.captured and pc >= self.first_capture.get(ref.reg, 0)
 
     def _single_use(self, prev: Statement, reg: int, target: Expr) -> bool:
         value = self.ssa.writes[prev.pc].get(reg)
         # A capture is a binding, not a replaceable expression in the child.
         # Its displayed name can differ from the slot name after spilling.
-        if target.kind != "reg" or value is None or target.text in self.captured or target.pc < 0:
+        if (
+            target.kind != "reg"
+            or value is None
+            or self._observed(target, target.pc)
+            or target.pc < 0
+        ):
             return False
         if self.ssa.reads[target.pc].get(reg) != value:
             return False
@@ -308,6 +320,9 @@ class Folder:
                 if mutable and not direct_method:
                     return False
             s.lhs = tuple(e.substitute(target, value) for e in s.lhs)
+        if s.kind == "setlist" and value.pc < 0:
+            # A wide list may later be printed across several lines.
+            value = replace(value, pc=prev.pc)
         if self.jit and value.kind == "table":
             value = self.complete_table(prev.pc, value)
         s.rhs = tuple(e.substitute(target, value) for e in s.rhs)
@@ -422,7 +437,7 @@ class Folder:
                 method, receiver = call.args[:2]
                 if (method.reg, receiver.reg) != (first.reg, second.reg):
                     continue
-                if first.text in self.captured or second.text in self.captured:
+                if self._observed(first, method.pc) or self._observed(second, receiver.pc):
                     return False
                 if not self._single_use(prev, method.reg, method) or not self._single_use(
                     saved or prev, receiver.reg, receiver
@@ -488,7 +503,7 @@ class Folder:
         if s.kind not in ("store", "setlist", "setmap"):
             return False
         reg = prev.lhs[0].reg
-        if prev.lhs[0].text in self.captured:
+        if self._observed(prev.lhs[0], s.pc):
             return False
         base = s.lhs[0]
         table = prev.rhs[0]
@@ -584,7 +599,7 @@ class Folder:
         """
         base = flush.lhs[0]
         reg = base.reg
-        if self.jit or self.stack_version or reg < 0 or base.text in self.captured:
+        if self.jit or self.stack_version or reg < 0 or self._observed(base, flush.pc):
             return False
         owner = self.ssa.reads[flush.pc].get(reg)
         if owner is None:
@@ -655,6 +670,72 @@ class Folder:
         del self.output[start:]
         return True
 
+    def open_constructors(self) -> None:
+        """Join an unobserved empty allocation and its first open list flush.
+
+        A short circuit while computing a field can prevent local folding.
+        Leave the computations and any effects in place. Only the fresh,
+        private table itself can move to the final constructor expression.
+        """
+        if self.stack_version:
+            return
+        if not any(s.kind == "setlist" and s.rhs and s.rhs[-1].expand for s in self.output):
+            return
+        cfg = self.ssa.cfg
+        fresh: dict[int, Statement] = {}
+        for stmt in self.output:
+            if (
+                stmt.kind == "assign"
+                and len(stmt.lhs) == len(stmt.rhs) == 1
+                and stmt.rhs[0].kind == "table"
+                and not stmt.rhs[0].args
+                and cfg.code[stmt.pc].name == "NEWTABLE"
+                and (not self.jit or stmt.pc not in self.jit.templates)
+            ):
+                fresh[stmt.lhs[0].reg] = stmt
+                continue
+            if stmt.kind != "setlist" or stmt.dest != 0 or not stmt.rhs or not stmt.rhs[-1].expand:
+                continue
+            base = stmt.lhs[0]
+            reg = base.reg
+            init = fresh.pop(reg, None)
+            if init is None or init.lhs[0].text != base.text or self._observed(base, stmt.pc):
+                continue
+            value = self.ssa.reads[stmt.pc].get(reg)
+            if (
+                value is None
+                or self.ssa.writes[init.pc].get(reg) != value
+                or any(at < stmt.pc for at in self.ssa.uses[value])
+                or any(node.reg == reg for item in stmt.rhs for node in item.walk())
+            ):
+                continue
+            # Every path must reach the fill. No intervening write, loop,
+            # escaping branch or independent entry may cross the region.
+            if not self._private_fill(init.pc, stmt.pc, reg):
+                continue
+            stmt.kind, stmt.dest = "assign", None
+            stmt.lhs, stmt.rhs = init.lhs, (replace(init.rhs[0], args=stmt.rhs),)
+            self.delayed_tables[init.pc] = tuple(range(init.pc, init.last + 1))
+            init.kind, init.lhs, init.rhs = "nop", (), ()
+
+    def _private_fill(self, start: int, stop: int, reg: int) -> bool:
+        cfg = self.ssa.cfg
+        for pc in range(start + 1, stop + 1):
+            if pc != stop and (reg in self.ssa.writes[pc] or cfg.code[pc].name in ("TBC", "CLOSE")):
+                return False
+            if cfg.owner[pc] == pc:
+                block = cfg.blocks[pc]
+                if any(pred < cfg.owner[start] or pred >= pc for pred in block.predecessors):
+                    return False
+            if pc == stop:
+                break
+            current = cfg.blocks[cfg.owner[pc]]
+            if pc == current.stop - 1 and (
+                not current.successors or any(dst <= pc or dst > stop for dst in current.successors)
+            ):
+                return False
+        return True
+
     def guarded_methods(self, items: list[Statement]) -> None:
         """Retry a saved method after structuring its short-circuit argument."""
         if self.stack_version or self.delayed_method:
@@ -677,25 +758,70 @@ class Folder:
         items[:] = output
 
     def _guarded_method(self, output: list[Statement], stmt: Statement) -> None:
-        lookup, guard = output[-2:]
-        target = stmt.rhs[0].args[2]
+        guard = output[-1]
+        args = stmt.rhs[0].args
         if (
             guard.kind != "assign"
             or len(guard.lhs) != 1
             or len(guard.rhs) != 1
             or guard.rhs[0].kind != "bin"
             or guard.rhs[0].text not in ("and", "or")
-            or target.kind != "reg"
-            or target.pc < 0
-            or any(arg.pc != target.pc or arg.kind != "reg" for arg in stmt.rhs[0].args[:2])
-            or (target.reg, target.text) != (guard.lhs[0].reg, guard.lhs[0].text)
-            or target.text in self.captured
-            or target.text in self.local_names
-            or (guard.pc, target.pc) in self.guidance.retain
             or guard.start in self.targets
-            or lookup.last + 1 != guard.start
             or guard.last + 1 != stmt.start
         ):
+            return
+        dest = guard.lhs[0]
+        position = next((i for i in range(2, len(args)) if args[i].reg == dest.reg), -1)
+        if position < 2:
+            return
+        target = args[position]
+        stop = len(output) - (position - 1)
+        if (
+            stop < 1
+            or target.kind != "reg"
+            or target.pc < 0
+            or any(arg.pc != target.pc or arg.kind != "reg" for arg in args[:position])
+            or target.text != dest.text
+            or self._observed(target, target.pc)
+            or target.text in self.local_names
+            or (guard.pc, target.pc) in self.guidance.retain
+        ):
+            return
+        # The compiler can also set up fixed arguments *between* the
+        # receiver lookup and the short circuit. Keep every argument in
+        # order and require its own unshared, successive definition.
+        lookup = output[stop - 1]
+        if lookup.kind != "assign" or not lookup.lhs:
+            return
+        # Only the outer call owns the slot sequence assembled here.
+        # A later argument can itself contain another call.
+        if len(lookup.lhs) == 2:
+            function, receiver = lookup.lhs[1], lookup.lhs[0]
+        elif stop > 1 and len(output[stop - 2].lhs) == 1:
+            function, receiver = lookup.lhs[0], output[stop - 2].lhs[0]
+        else:
+            return
+        if (args[0].reg, args[1].reg) != (function.reg, receiver.reg):
+            return
+        prefix: list[Expr] = []
+        after = lookup.last + 1
+        for part, ref in zip(output[stop:-1], args[2:position], strict=True):
+            if (
+                part.start != after
+                or part.start in self.targets
+                or part.kind != "assign"
+                or len(part.lhs) != 1
+                or len(part.rhs) != 1
+                or part.lhs[0].reg != ref.reg
+                or part.lhs[0].text != ref.text
+                or ref.text in self.local_names
+                or (part.pc, ref.pc) in self.guidance.retain
+                or not self._single_use(part, ref.reg, ref)
+            ):
+                return
+            prefix.append(part.rhs[0].single())
+            after = part.last + 1
+        if after != guard.start:
             return
         # Only consume a local diamond. An outside edge into the merge, a
         # surviving use of the merged result or a capture needs explicit slots.
@@ -708,9 +834,9 @@ class Folder:
             or not all(guard.start < cfg.blocks[pred].stop <= stmt.start for pred in phi.incoming)
         ):
             return
-        if count := self._saved_method(output, len(output) - 1, stmt):
-            start = output[-count - 1].start
-            del output[-count - 1 :]
+        if count := self._saved_method(output, stop, stmt):
+            start = output[stop - count].start
+            del output[stop - count :]
         else:
             if (
                 lookup.kind != "assign"
@@ -723,10 +849,12 @@ class Folder:
             if not self._method(saved, stmt):
                 return
             start = lookup.start
-            del output[-2:]
+            del output[stop - 1 :]
         call = stmt.rhs[0]
         stmt.start = start
-        stmt.rhs = (call.substitute(target, guard.rhs[0]),)
+        stmt.rhs = (
+            replace(call, args=(call.args[0], *prefix, guard.rhs[0], *call.args[position:])),
+        )
         if (
             output
             and start not in self.targets

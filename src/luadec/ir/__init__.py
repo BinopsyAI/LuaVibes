@@ -149,11 +149,17 @@ def effects(p: Prototype, code: list[Instruction], i: Instruction) -> Effects:
         writes.extend(span(a + 2, c + 1))
     elif n in ("FORPREP", "FORLOOP"):
         reads.extend(span(a, 3))
-        writes.append(a)
-        if i.modern:
-            writes.append(a + 1)
-        if n == "FORLOOP" or i.modern:
-            writes.append(a + (2 if i.version == "5.5" else 3))
+        # FORPREP may coerce all three operands in place. Lua 5.4 also
+        # initializes a separate visible index. Lua 5.5 reuses the third
+        # slot for that index and keeps the step in A+1 across iterations.
+        if n == "FORPREP" and not p.stack_version and p.loop_layout is None:
+            writes.extend(span(a, 4 if i.version == "5.4" else 3))
+        else:
+            writes.append(a)
+            if i.version == "5.4":
+                writes.append(a + 1)
+            if n == "FORLOOP" or i.modern:
+                writes.append(a + (2 if i.version == "5.5" else 3))
     elif n == "TFORPREP":
         reads.append(a + 3)
         if i.version == "5.5":

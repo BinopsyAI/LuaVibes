@@ -70,7 +70,12 @@ def effects(p: JitPrototype, i: Op, flags: int) -> dict[str, Any]:
         writes.extend(range(a, min(p.stack, a + b - 1) if b else p.stack))
     elif n in ("FORI", "JFORI", "FORL", "IFORL"):
         reads.extend(range(a, a + 3))
-        writes.extend((a, a + 3))
+        if n in ("FORI", "JFORI"):
+            # String conversion and dual-number normalization can change
+            # every internal slot before the visible index is initialized.
+            writes.extend(range(a, a + 4))
+        else:
+            writes.extend((a, a + 3))
     elif n in ("ITERL", "IITERL"):
         reads.append(a)
         writes.append(a - 1)

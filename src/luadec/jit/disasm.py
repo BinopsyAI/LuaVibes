@@ -92,6 +92,8 @@ def _description(p: JitPrototype, i: Op, row: dict[str, Any]) -> str:
         return f"table R{a - 1}, first index {row['first_index']}, values R{a}..top"
     if "region_end" in row:
         return f"loop hint, region ends at pc {row['region_end']}"
+    if n in ("FORI", "JFORI", "FORL", "IFORL"):
+        return f"read {_registers(row['reads'])}, write {_registers(row['writes'])}"
     if n in ("CAT", "KNIL"):
         text = "write " + _registers(row["writes"])
         return text + (", read " + _registers(row["reads"]) if n == "CAT" else "")

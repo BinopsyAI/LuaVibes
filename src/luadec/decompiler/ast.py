@@ -153,11 +153,20 @@ def invert(test: Expr) -> Expr:
 
 
 def truth(test: Expr) -> Expr:
-    if (test.kind == "un" and test.text == "not ") or (
-        test.kind == "bin" and test.text in ("==", "~=", "<", ">", ">=", "<=")
-    ):
-        return test
-    return Expr("un", "not ", (Expr("un", "not ", (test,)),))
+    # A short circuit returns an operand. It can replace a materialized
+    # boolean only when every possible result is already a boolean.
+    todo = [test]
+    while todo:
+        part = todo.pop()
+        if part.kind == "bin" and part.text in ("and", "or"):
+            todo.extend(part.args)
+        elif not (
+            (part.kind == "un" and part.text == "not ")
+            or (part.kind == "bin" and part.text in ("==", "~=", "<", ">", ">=", "<="))
+            or (part.kind == "literal" and part.text in ("true", "false"))
+        ):
+            return Expr("un", "not ", (Expr("un", "not ", (test,)),))
+    return test
 
 
 @dataclass(slots=True)
@@ -228,16 +237,79 @@ def _line(s: Statement) -> str:
 Record = Callable[[Statement, str, str], None]
 
 
+def _fields(stmt: Statement, text: str) -> tuple[str, tuple[Expr, ...], str, str] | None:
+    """Locate an entire constructor or sibling callbacks in a rendered statement."""
+    if "\n" not in text and ("{" not in text or len(text) <= 112):
+        return None
+    for root in (*stmt.lhs, *stmt.rhs):
+        for expr in root.walk():
+            if expr.kind == "table" and expr.text != "stack":
+                args, left, right, kind = expr.args, "{", "}", "field"
+            elif expr.kind in ("call", "method") and text.count("function(") > 1:
+                args, left, right, kind = expr.args[1:], "(", ")", "argument"
+            else:
+                continue
+            if len(args) < 2:
+                continue
+            body = expr_list(args)
+            if "\n" not in body and (kind == "argument" or len(body) < 92):
+                continue
+            needle = left + body + right
+            before, found, after = text.partition(needle)
+            if found and needle not in after and "\n" not in before and "\n" not in after:
+                return before + left, args, right + after, kind
+    return None
+
+
+def _field_lines(
+    args: tuple[Expr, ...], owner: Statement, role: str
+) -> Iterator[tuple[str, Statement]]:
+    """Group short scalar runs and give each callback its own parent origin."""
+    group: list[Expr] = []
+    line = ""
+    for index, item in enumerate(args):
+        last = index == len(args) - 1
+        chunk = bare(item, last=last) + ("" if last else ",")
+        group.append(item)
+        line = (line + " " if line else "") + chunk
+        if (
+            not last
+            and role == "field"
+            and len(line) < 75
+            and len(group) < 10
+            and item.kind in ("literal", "reg", "name")
+            and args[index + 1].kind in ("literal", "reg", "name")
+            and len(line) + len(args[index + 1].text) < 95
+        ):
+            continue
+        parts = [node for arg in group for node in arg.walk() if node.pc >= 0]
+        pcs = [part.pc for part in parts]
+        first = min(pcs, default=owner.start)
+        last_pc = max(pcs, default=first)
+        pc = next((node.pc for node in parts if node.kind in ("function", "wrapped")), first)
+        yield line, Statement(role, pc, rhs=tuple(group), start=first, last=last_pc)
+        group, line = [], ""
+
+
 def render(stmts: list[Statement], indent: int = 0, record: Record | None = None) -> list[str]:
     result: list[str] = []
 
-    def emit(text: str, stmt: Statement, role: str, *, split: bool = False) -> None:
+    def write(text: str, stmt: Statement, role: str, padding: str) -> None:
         if record:
             record(stmt, text, role)
-        if split:
-            result.extend(pad + row for row in text.split("\n"))
-        else:
-            result.append(pad + text)
+        # A condition or loop header may itself contain a multiline closure.
+        result.extend(padding + row for row in text.split("\n"))
+
+    def emit(text: str, stmt: Statement, role: str) -> None:
+        layout = _fields(stmt, text)
+        if layout is None:
+            write(text, stmt, role, pad)
+            return
+        opener, args, closer, kind = layout
+        write(opener, stmt, role, pad)
+        for line, field_stmt in _field_lines(args, stmt, kind):
+            write(line, field_stmt, kind, pad + "  ")
+        write(closer, stmt, "delimiter", pad)
 
     pad = "  " * indent
     if indent > 150:
@@ -278,5 +350,5 @@ def render(stmts: list[Statement], indent: int = 0, record: Record | None = None
                 s.kind in ("return", "break") and index + 1 < len(stmts)
             ):
                 text = "do " + text + " end"
-            emit(text, s, s.kind, split=True)
+            emit(text, s, s.kind)
     return result

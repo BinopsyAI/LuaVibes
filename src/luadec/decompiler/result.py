@@ -97,7 +97,16 @@ class LineMap:
             at = native(p, pc)
             first = native(p, start) if 0 <= start <= pc else at
             end = native(p, last) if pc <= last < len(p.code) else at
-            extra = (p.native_copies[at],) if at in p.native_copies else ()
+            extra: tuple[int, ...] = (p.native_copies[at],) if at in p.native_copies else ()
+            if delayed := self.lift.folder.delayed_tables:
+                extra += tuple(
+                    native(p, pos)
+                    for expr in s.rhs
+                    for part in expr.walk()
+                    if part.kind == "table"
+                    for pos in delayed.get(part.pc, ())
+                    if not start <= pos <= last
+                )
             self.rows.append(Origin(self.path, role, at, first, end, extra))
         else:
             self.rows.append(Origin(self.path, role))

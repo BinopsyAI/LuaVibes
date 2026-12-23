@@ -12,7 +12,7 @@ from ..errors import ReconstructionError
 from ..ir import captures, delayed_lookup, list_offset
 from ..literals import global_identifier, identifier, literal
 from ..opcodes import Instruction
-from ..opcodes.tables import BINARY, COMPARE, MM, STACK_COMPARE, TESTS, UNARY
+from ..opcodes.tables import BINARY, COMPARE, MM, RETURNS, STACK_COMPARE, TESTS, UNARY
 from ..patterns.policy import Guidance, matches
 from .ast import Expr, Statement, invert
 from .fold import Folder
@@ -120,16 +120,20 @@ class Lifter:
                 (r for r in reversed(range(p.params)) if r not in touched), p.params - 1
             )
             names.spill = names.params[self.spill_parameter]
+        first_capture: dict[int, int] = {}
+        after_exit = False
         for i in self.code:
+            dead = ssa.cfg.owner[i.pc] not in ssa.cfg.idom
+            if not dead:
+                after_exit = i.name in RETURNS or (
+                    i.name == "JMP" and i.target is not None and i.target <= i.pc
+                )
             # Lua can leave dead boolean materializers and CLOSE instructions
             # behind a jump. They do not belong to the preceding branch.
-            if ssa.cfg.owner[i.pc] not in ssa.cfg.idom and i.name in (
-                "LFALSESKIP",
-                "LOADBOOL",
-                "LOADTRUE",
-                "LOADFALSE",
-                "CLOSE",
-                "TBC",
+            # A retained dead region after a return or loop back edge can
+            # itself read these booleans. Keep its complete data flow.
+            if dead and (
+                i.name in ("CLOSE", "TBC") or (i.semantic == "LOADBOOL" and not after_exit)
             ):
                 self.skip.add(i.pc)
             if (
@@ -159,6 +163,8 @@ class Lifter:
                             self.reference_bindings.add(names.capture(i.pc, uv.index))
                 for reg in ssa.cfg.effects[i.pc].reads:
                     self.captured.add(reg)
+                    if not p.stack_version and variant != "luau-ir":
+                        first_capture.setdefault(reg, i.pc)
                     source = names.at(i.pc, reg) if p.stack_version else names.capture(i.pc, reg)
                     capture_names.setdefault(reg, set()).add(source)
             if i.target is not None:
@@ -259,6 +265,22 @@ class Lifter:
                 ):
                     continue
                 self.guidance.add(match)
+        # Earlier values can use the same slot as a later capture. A
+        # backward edge can carry an open binding to an earlier instruction.
+        # Walk edges in reverse PC order to include chained back edges.
+        if first_capture:
+            for src, dest in sorted(
+                (
+                    (b.stop - 1, d)
+                    for b in ssa.cfg.blocks.values()
+                    for d in b.successors
+                    if d <= b.start
+                ),
+                reverse=True,
+            ):
+                for reg, cutoff in first_capture.items():
+                    if dest < cutoff <= src:
+                        first_capture[reg] = dest
         self.folder = Folder(
             ssa,
             self.volatile,
@@ -267,6 +289,7 @@ class Lifter:
             stack_version=p.stack_version,
             jit=p if variant == "normalized" else None,
             delayed_method=variant == "luau-ir",
+            first_capture=first_capture,
             guidance=self.guidance,
         )
 
@@ -960,7 +983,7 @@ class Lifter:
                                 "pair", args=(Expr("literal", literal(template_key, self.v)), entry)
                             )
                         )
-            value = Expr("table", args=tuple(fields))
+            value = Expr("table", args=tuple(fields), pc=pc)
         elif n == "CLOSURE":
             value = self._shared_use(i) if i.bx in self.shared else self.closure(i)
             if self.v <= "5.1":
@@ -1070,6 +1093,7 @@ class Lifter:
                         )
         if self.open_values:
             self.fail("unconsumed open results")
+        self.folder.open_constructors()
         for stmt in self.folder.output:
             if self.folder.jit and len(stmt.rhs) == 1 and stmt.rhs[0].kind == "table":
                 stmt.rhs = (self.folder.complete_table(stmt.pc, stmt.rhs[0]),)

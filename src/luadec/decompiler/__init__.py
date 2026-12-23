@@ -15,7 +15,7 @@ from ..opcodes import OpcodeTable, instructions
 from ..patterns.policy import Evidence
 from ..patterns.signatures import profile
 from .ast import Expr, Statement, render
-from .hints import NameHint, suggestions
+from .hints import NameHint, suggestions, surviving_slots
 from .iterators import restore_initializers
 from .lift import Lifter
 from .names import ChunkNames, Names
@@ -203,7 +203,9 @@ def _declarations(
     if fixed:
         prelude.append("local " + ", ".join(lift.names.regs[:fixed]))
         declared.update(lift.names.regs[:fixed])
-    if (lift.v == "5.1" and lift.p.flags & 4) or (lift.v == "5.0" and lift.p.flags):
+    if ((lift.v == "5.1" and lift.p.flags & 4) or (lift.v == "5.0" and lift.p.flags)) and any(
+        lift.p.params in (*e.reads, *e.writes) for e in lift.ssa.cfg.effects
+    ):
         var = lift.names.params[lift.p.params]
         if lift.compact and lift.p.params in lift.spilled:
             lift.auxiliary_table = True
@@ -371,6 +373,39 @@ def reconstruct(
     use_patterns: bool = True,
 ) -> Reconstruction:
     """Reconstruct source and optional native PC mappings, without running a VM."""
+    rejected: set[tuple[str, int]] = set()
+    # A nested closure may already contain a proposed parent name when
+    # folding reveals that the physical slot serves multiple bindings.
+    # Re-render from the original chunk with ambiguous suggestions excluded.
+    while True:
+        before = len(rejected)
+        result = _reconstruct(
+            chunk,
+            table=table,
+            annotate=annotate,
+            strict=strict,
+            source_map=source_map,
+            function=function,
+            infer_names=infer_names,
+            use_patterns=use_patterns,
+            excluded=rejected,
+        )
+        if len(rejected) == before:
+            return result
+
+
+def _reconstruct(
+    chunk: Chunk,
+    *,
+    table: OpcodeTable | None,
+    annotate: bool,
+    strict: bool,
+    source_map: bool,
+    function: str | None,
+    infer_names: bool,
+    use_patterns: bool,
+    excluded: set[tuple[str, int]],
+) -> Reconstruction:
     if chunk.inspection_only:
         raise ReconstructionError(f"source recovery unavailable for {chunk.version}, use --disasm")
     whole = chunk
@@ -568,7 +603,11 @@ def reconstruct(
             bound_names.update(name.removeprefix("%") for name in bindings)
             bound_names.update(occupied)
         names = Names(p, ssa, scope, bound_names, depth)
-        proposals = suggestions(p, ssa) if infer_names else {}
+        proposals = (
+            {reg: hint for reg, hint in suggestions(p, ssa).items() if (path, reg) not in excluded}
+            if infer_names
+            else {}
+        )
         for reg, (suggestion, _, _) in proposals.items():
             proposed = names.allocate(suggestion, avoid=global_keys)
             names.declaration_order[proposed] = names.regs[reg]
@@ -643,10 +682,13 @@ def reconstruct(
         _loop_variables(items, lift)
         if proposals:
             used = _nested_names(items)
+            observed = surviving_slots(items, ssa, names.regs)
             origin = luau_paths.get(path, root + path[4:])
             for reg, (_, pc, reason) in proposals.items():
                 label = names.regs[reg]
-                if label in used:
+                if label in used and observed.get(reg) != {pc}:
+                    excluded.add((path, reg))
+                elif label in used:
                     hints.append(NameHint(origin, reg, label, native(p, pc) + 1, reason))
         params = names.params[: p.params]
         if p.variadic(version):
