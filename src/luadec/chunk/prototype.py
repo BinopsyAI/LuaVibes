@@ -27,6 +27,15 @@ class Upvalue:
     name: bytes | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class TableHint:
+    """LuaJIT allocation evidence retained only in the normalized frame."""
+
+    capacity: int
+    previous_object_pc: int = -1
+    keep_nil: bool = False
+
+
 @dataclass(slots=True)
 class Prototype:
     source: bytes | None
@@ -46,6 +55,7 @@ class Prototype:
     # prototypes use contiguous arguments and inline table initializers.
     call_gap: int = 0
     list_offsets: dict[int, int] = field(default_factory=dict)
+    jit_tables: dict[int, TableHint] = field(default_factory=dict)
     templates: dict[int, list[tuple[Constant, Constant]]] = field(default_factory=dict)
     extended_literals: dict[int, str] = field(default_factory=dict)
 

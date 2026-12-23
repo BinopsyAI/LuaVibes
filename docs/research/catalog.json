@@ -1,17 +1,17 @@
 {
  "schema": "luadec.research.v1",
- "date_utc": "2026-12-22",
+ "date_utc": "2026-12-23",
  "scope": "Public Lua bytecode language tools, compiler references, ports and mirrors. See research.md for the methodology and coverage limits.",
  "summary": {
   "queries": 101,
   "github_candidates": 780,
-  "archives": 445,
-  "bytes": 777152430,
-  "with_source": 419,
-  "source_trees": 372,
-  "source_files": 77339,
+  "archives": 446,
+  "bytes": 777583618,
+  "with_source": 420,
+  "source_trees": 373,
+  "source_files": 77392,
   "providers": {
-   "GitHub": 412,
+   "GitHub": 413,
    "GitLab": 21,
    "OpenPunk": 1,
    "Google Code": 1,
@@ -19,23 +19,23 @@
    "SourceForge": 4
   },
   "signals": {
-   "captures": 364,
-   "constants": 206,
-   "decompilation": 302,
-   "jit": 130,
+   "captures": 365,
+   "constants": 207,
+   "decompilation": 303,
+   "jit": 131,
    "comparison": 173,
-   "debug": 292,
-   "disassembly": 254,
+   "debug": 293,
+   "disassembly": 255,
    "assembly": 129,
-   "flow": 155,
-   "lifetimes": 146,
-   "luau": 72,
-   "ssa": 39,
-   "graph": 29
+   "flow": 156,
+   "lifetimes": 147,
+   "luau": 73,
+   "ssa": 40,
+   "graph": 30
   },
-  "unique_downloads": 415,
-  "verified_members": 106053,
-  "revision_archives": 434
+  "unique_downloads": 416,
+  "verified_members": 106131,
+  "revision_archives": 435
  },
  "unavailable_github": [
   "0x1437/luau-bytecode-diassembler",
@@ -5492,6 +5492,44 @@
    "discovery_sha256": "223177c97b04dcab4583e25ed4f8f7c1dfb1b86cd51567cf4fd9175c8eaf0565",
    "verified_members": 124,
    "members_sha256": "07631689c053ba9a5bcb4424257ccd5d8af16555c4936af5989da7b5fe988f64"
+  },
+  {
+   "name": "jte/lua-decompiler",
+   "host": "GitHub",
+   "project": "https://github.com/jte/lua-decompiler/tree/feef0240126d8b0e34db0dff4c63608ccb2aa265",
+   "revision": "feef0240126d8b0e34db0dff4c63608ccb2aa265",
+   "file": "jte@lua-decompiler.zip",
+   "download": "https://codeload.github.com/jte/lua-decompiler/zip/feef0240126d8b0e34db0dff4c63608ccb2aa265",
+   "sha256": "439c4e84d8ae433fd90ddb96353798e4071f22fa150180bce73d4b64232fb130",
+   "bytes": 431188,
+   "tree": 373,
+   "source_files": 53,
+   "extensions": [
+    ".rs",
+    ".js",
+    ".mjs"
+   ],
+   "license_hint": "Apache-2.0",
+   "license_files": [
+    "LICENSE-APACHE",
+    "LICENSE-MIT"
+   ],
+   "signals": [
+    "captures",
+    "constants",
+    "debug",
+    "decompilation",
+    "disassembly",
+    "flow",
+    "graph",
+    "jit",
+    "lifetimes",
+    "luau",
+    "ssa"
+   ],
+   "discovery_sha256": "25b3fcbc09e6a2d33b13f9cd544102af24abb8e2ec09bd4b1f292c8e520eff28",
+   "verified_members": 78,
+   "members_sha256": "8eccf5652372cf0ed26aca14fe71708fc54ec82b025c31166a068125994e82f4"
   },
   {
    "name": "JustinFreeburn/LUA-4.0-decompiler",

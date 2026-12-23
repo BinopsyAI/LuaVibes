@@ -12,6 +12,21 @@ FIXTURES = ROOT / "tests/fixtures/compiler-patterns.json"
 
 # These are parse-only examples. No file, including a generated chunk, is ever run.
 SNAPSHOTS = {
+    **{
+        f"method-{kind}": (
+            f"luajit/{kind}/x86_64/strip",
+            "return Build():render(Input()):finish(...)",
+        )
+        for kind in ("luajit-v2.0", "luajit-fr1", "luajit-v2.1")
+    },
+    "explicit-receiver": ("luajit/luajit-v2.1/x86_64/strip", "local t=... return t.render(t, ...)"),
+    "mixed-50": ("legacy/5.0.3/x86_64/strip", "return {First(), tag=2, Last()}"),
+    "mixed-51": ("puc/5.1.5/x86_64/strip", "return {First(), tag=2, Last()}"),
+    "mixed-54": ("puc/5.4.9/x86_64/strip", "return {First(), tag=2, Last()}"),
+    "mixed-luau": ("luau/luau-14/x86_64/O1g0c0", "return {First(), tag=2, Last()}"),
+    "mixed-jit": ("luajit/luajit-v2.1/x86_64/strip", "return {First(), tag=2, Last()}"),
+    "open-jit": ("luajit/luajit-fr1/x86_64/strip", "return {nil, First(), 7, Next(), ...}"),
+    "closed-jit": ("luajit/luajit-v2.0/x86_64/strip", "return {First(), (Last())}"),
     "number32": ("float32/5.4.9/x86_64/strip", "return 16777217.0"),
     "numeric32-op": ("float32/5.2.4/x86_64/strip", "return Start()>Finish()"),
     "number64": ("puc/5.4.9/x86_64/strip", "return 16777217.0"),
@@ -103,6 +118,8 @@ def independent(c: Compiler) -> Iterator[tuple[str, str]]:
     )
     yield "scope", "local amount=Price\nreturn function() return amount end"
     yield "mutable", "local line=Record\nreturn function() line = Replace(line) return line end"
+    yield "mixed-fields", "return {Open(), label=Name(), 2, Read()}"
+    yield "methods", "return Builder():open(First()):close(Last())"
     yield "metacall", "return Read:fetch(12), Next:fetch(19)"
     if c.version >= "5.1" or c.family != "legacy":
         yield "vararg", "local value = ...\nreturn value - 93"
@@ -155,6 +172,13 @@ print(Empty and Trigger() or 29)
     )
     if c.family == "legacy" and c.version < "5":
         return
+    yield (
+        "mixed-fields",
+        """function Trace(id) print(id) return id,nil,id+1 end
+local row={Trace(1),label=Trace(2),3,Trace(4)}
+print(row[1],row.label,row[2],row[3],row[4],row[5])
+""",
+    )
     yield (
         "saved",
         """Input=14

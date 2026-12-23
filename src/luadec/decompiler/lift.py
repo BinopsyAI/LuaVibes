@@ -7,7 +7,7 @@ from math import copysign
 from typing import NoReturn
 
 from ..analysis import SSA
-from ..chunk.prototype import Prototype
+from ..chunk.prototype import Constant, Prototype
 from ..errors import ReconstructionError
 from ..ir import captures
 from ..literals import global_identifier, identifier, literal
@@ -16,6 +16,7 @@ from ..opcodes.tables import BINARY, COMPARE, MM, STACK_COMPARE, TESTS, UNARY
 from ..patterns.policy import Guidance, matches
 from .ast import Expr, Statement, invert
 from .fold import Folder
+from .jit_tables import initialized_keys
 from .names import Names
 
 ChildEmitter = Callable[[Prototype, list[str], set[str]], str]
@@ -75,6 +76,7 @@ class Lifter:
         self.open_values: tuple[int, Expr] | None = None
         self.open_start = -1
         self.pending_results: str | None = None
+        self.nil_fields: dict[int, list[Constant]] = {}
         self.helper: str | None = None
         self.shared: dict[int, Expr] = {}
         self.shared_definitions: list[Statement] = []
@@ -264,6 +266,7 @@ class Lifter:
             retained,
             self.targets,
             stack_version=p.stack_version,
+            jit=p if variant == "normalized" else None,
             guidance=self.guidance,
         )
 
@@ -949,10 +952,20 @@ class Lifter:
                 self.skip.add(last)
             fields = []
             next_index = 1
-            for template_key, item in self.p.templates.get(pc, ()):
-                # Nil hash slots are emitted immediately after the constructor.
+            template = self.p.templates.get(pc, ())
+            hint = self.p.jit_tables.get(pc)
+            filled = (
+                initialized_keys(self.p, self.ssa, pc)
+                if hint and a not in self.captured and any(v is None for _, v in template)
+                else set()
+            )
+            for template_key, item in template:
                 if item is None:
-                    continue
+                    if template_key in filled:
+                        continue
+                    if not hint or not hint.keep_nil:
+                        self.nil_fields.setdefault(pc, []).append(template_key)
+                        continue
                 entry = Expr("literal", literal(item, self.v))
                 if type(template_key) is int and template_key == next_index:
                     fields.append(entry)
@@ -1084,17 +1097,14 @@ class Lifter:
             if i.pc in self.p.templates:
                 # LuaJIT 2.0 can discard a nil hash key when a template
                 # is recompiled, even if the literal appeared in source.
-                for key, value in self.p.templates[i.pc]:
-                    if value is None:
-                        target = self.field(
-                            self.reg(i.a, True), Expr("literal", literal(key, self.v))
-                        )
-                        self.folder.add(
-                            Statement("store", i.pc, (target,), (Expr("literal", "nil"),))
-                        )
+                for key in self.nil_fields.pop(i.pc, ()):
+                    target = self.field(self.reg(i.a, True), Expr("literal", literal(key, self.v)))
+                    self.folder.add(Statement("store", i.pc, (target,), (Expr("literal", "nil"),)))
         if self.open_values:
             self.fail("unconsumed open results")
         for stmt in self.folder.output:
+            if self.folder.jit and len(stmt.rhs) == 1 and stmt.rhs[0].kind == "table":
+                stmt.rhs = (self.folder.complete_table(stmt.pc, stmt.rhs[0]),)
             if (
                 stmt.kind == "assign"
                 and len(stmt.lhs) > 64

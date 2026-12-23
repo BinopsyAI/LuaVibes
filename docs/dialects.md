@@ -37,6 +37,10 @@ LuaJIT uses little-significance-first base-128 integers, a postorder prototype s
 
 The native disassembler operates directly on the dump. For SSA and source reconstruction the translator maps LuaJIT operations into the register semantics used by LuaDec, records PC relocations, preserves the FR2 argument gap and handles table templates, open results and captures. A LuaJIT close instruction can branch to an appended copy of a return instruction. The translator reconnects that return to its original expression. The lifted instruction sequence is internal and is never sent to a Lua VM. `--ssa-dump` labels its normalized PC numbering explicitly.
 
+LuaJIT method recovery checks the definition read by both the receiver copy and field lookup. It also checks the two call operands, register lifetimes and the FR1 or FR2 argument position. A long constant pool can require `KSTR` followed by `TGETV` in place of `TGETS`. Both forms can recover `Build():render(Input()):finish(...)`. An ordinary `t.render(t, ...)` can observe a different receiver after an effectful lookup, so LuaDec keeps its original operation order.
+
+A literal can be split among a template, individual field stores and an open result list. LuaDec uses the template's pool position as a clue to where the constant fields belong and reads the list offset from `TSETM`. The compiler can discard the placement of isolated `nil` entries and the order of unrelated constant fields. Where that information is ambiguous, equivalent source can produce a different pool layout. LuaDec preserves the order of dynamic expressions. Conflicting keys or very sparse positions can still require separate assignments or a helper.
+
 PUC-Lua custom opcode tables and `--lua-version` overrides do not apply to LuaJIT. Unknown instructions retain diagnostic words in listings. Runtime-only trace operations, private dump revisions, non-literal complex cdata and some unusual control flow can be unavailable for source recovery. Recovered FFI literals or newer bitwise syntax require a compatible LuaJIT compiler. The bytecode cannot recreate external environment or upvalue contents.
 
 ## Numeric values and global names

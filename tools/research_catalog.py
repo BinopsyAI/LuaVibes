@@ -25,6 +25,7 @@ TEMPLATE = DIRECTORY / "catalog.html.in"
 # Examples discussed in docs/research.md. Keyword matches in other archives
 # do not establish that those implementations support a particular feature.
 NOTES = {
+    "jte/lua-decompiler": "The call and constructor passes informed LuaJIT method recovery, placement of dynamic fields and handling of open result lists. LuaDec checks both frame layouts with compiler and behavior tests.",
     "viruscamp/luadec": "Numbered function selection inspired support for paths such as 0_0 alongside main.0. LuaDec keeps the original offsets in a filtered listing.",
     "Jeong-Min-Cho/unluac": "The separate assembly workflow motivated a reversible listing. LuaDec compares exact rebuilt bytes independently of source verification.",
     "styinx/lua4dec": "The stack parser and its examples informed the Lua 4.0 work. LuaDec tracks heights on each branch and checks recovered source with the historical compiler.",

@@ -1,10 +1,10 @@
 # Lua bytecode research
 
-The [snapshot catalog](research/catalog.json) records 445 public downloads from 6 archives and source hosts. 419 contained recognized source files. Their 77,339 files yielded 372 distinct sets of inspected source paths and bytes. These are counts of snapshots and content sets. A mirror can have additional documentation, and a port can contain an independent implementation of the same algorithm.
+The [snapshot catalog](research/catalog.json) records 446 public downloads from 6 archives and source hosts. 420 contained recognized source files. Their 77,392 files yielded 373 distinct sets of inspected source paths and bytes. These are counts of snapshots and content sets. A mirror can have additional documentation, and a port can contain an independent implementation of the same algorithm.
 
 ## Search the local catalog
 
-Open `luadec-0.4.0-research.html` from the release bundle or build it from the source tree.
+Open `luadec-0.5.0-research.html` from the release bundle or build it from the source tree.
 
 ```sh
 python tools/research_catalog.py --html research.html
@@ -20,13 +20,23 @@ The search covered the web, the GitHub and GitLab public project indexes, Source
 
 A match for “Lua disassembler” can mean a machine-code disassembler implemented in Lua. The review covered tools that read, describe, disassemble, assemble, analyze or decompile Lua bytecode, along with reference compilers, ports, front ends and historical versions. I left out unrelated programs, game source dumps, live instrumentation, protection removal and credential-dependent resources. Some referenced repositories had disappeared or were inaccessible. The catalog lists failed GitHub downloads. SourceForge supplied four public releases of unluac. The Mercurial archive endpoint required authorization, so I used public source mirrors to review the implementation. Some search indexes restrict automated access. This is a dated survey of discoverable public work. It cannot establish an exhaustive list of all tools.
 
-The research checkout retains the revision-specific archives under `.cache/research4/archives/`. The catalog pairs each local filename with a project link, a download URL, a revision when known and a SHA-256 digest. Compare the digest before using a replacement archive. The 445 records have 415 distinct archive digests. The 434 Git snapshots use commit-specific URLs. The original survey used moving branch URLs and recorded the revision from the ZIP. The 106,053 file members in the pinned downloads matched those first copies. The verified member hash covers a sorted JSON list of relative paths without the top directory, uncompressed lengths, ZIP external attributes and individual SHA-256 values. The original ZIP digest remains in `discovery_sha256`. A host may regenerate a ZIP differently. The `license_hint` field is host metadata. The `license_files` array highlights notices found near the root. Missing or ambiguous values should be checked with the author. No external decompiler source, JAR, test suite, model or runtime was added to the package by this survey. The existing fixture provenance is documented in [NOTICE](../NOTICE).
+The research checkout retains the revision-specific archives under `.cache/research4/archives/`. The catalog pairs each local filename with a project link, a download URL, a revision when known and a SHA-256 digest. Compare the digest before using a replacement archive. The 446 records have 416 distinct archive digests. The 435 Git snapshots use commit-specific URLs. The original survey used moving branch URLs and recorded the revision from the ZIP. The 106,131 file members in the pinned downloads matched those first copies. The verified member hash covers a sorted JSON list of relative paths without the top directory, uncompressed lengths, ZIP external attributes and individual SHA-256 values. The original ZIP digest remains in `discovery_sha256`. A host may regenerate a ZIP differently. The `license_hint` field is host metadata. The `license_files` array highlights notices found near the root. Missing or ambiguous values should be checked with the author. No external decompiler source, JAR, test suite, model or runtime was added to the package by this survey. The existing fixture provenance is documented in [NOTICE](../NOTICE).
 
 ### What was reviewed
 
 All downloaded snapshots went through a static inventory. The scan checked member names, common source extensions, documentation, licenses and implementation terms. It filtered common dependency and build directories, binaries, files above 1 MiB and text beyond 32 MiB per archive. A content group (`tree`) hashes sorted relative paths and the SHA-256 of each inspected source file. It ignores the top-level archive name. Equal IDs describe the inspected subset only. An archive without recognized code has a null group. `signals` records keyword and path matches such as `flow` or `ssa`. A match can come from a comment, a test, a library or a partial implementation. It does not establish working support.
 
 The comparison below involved additional manual reading of selected implementations, specifications and examples. I did not run third-party decompilers, connect to hosted analysis services or send user files to project authors. Executable tests use reviewed compilers with local source programs. The integration uses independent Python implementations and the project's existing model.
+
+### Follow-up on JTE
+
+The first search returned [jte/lua-decompiler](https://github.com/jte/lua-decompiler/tree/feef0240126d8b0e34db0dff4c63608ccb2aa265), but the initial selection omitted it. The follow-up checked both the `ast` branch download and its commit snapshot. All 78 member records agreed. GitHub reports Apache 2.0 in its metadata. The project's README offers a choice of Apache 2.0 or MIT.
+
+Two ideas proved useful in the Rust decompiler. Its [call lifting pass](https://github.com/jte/lua-decompiler/blob/feef0240126d8b0e34db0dff4c63608ccb2aa265/decompiler/src/lift.rs#L280-L323) distinguishes a saved receiver from a repeated argument. Its [constructor pass](https://github.com/jte/lua-decompiler/blob/feef0240126d8b0e34db0dff4c63608ccb2aa265/decompiler/src/simplify.rs#L446-L574) considers positions and expression order together. LuaDec implements both ideas independently using its own SSA, source ranges and result counts.
+
+* For LuaJIT, check that `MOV` and the field lookup read the same definition. The two destinations must reach the function and first argument of a single call with the right frame spacing. A lookup followed by a move can read a different receiver if a metamethod updates the binding.
+* For constructors, a `TDUP` template can hold constants while later stores fill gaps. `TSETM` specifies where the final call or varargs expand. LuaDec keeps dynamic writes in evaluation order, bounds padding, and distinguishes a final one-result call from an open result list. Separate writes or a helper remain when the transformation cannot preserve the order.
+* The same [constructor analysis](https://github.com/jte/lua-decompiler/blob/feef0240126d8b0e34db0dff4c63608ccb2aa265/decompiler/src/simplify.rs#L489-L574) helped identify a PUC-Lua case. A named store can interrupt list evaluation before `SETLIST`. LuaDec checks the register definitions used by the flush before placing these expressions back in a mixed literal. Regression tests cover Lua 5.0 through 5.5, Luau, and separate 49, 50 and 51 element list boundaries.
 
 ## Findings and decisions
 

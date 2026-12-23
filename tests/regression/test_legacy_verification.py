@@ -303,15 +303,18 @@ return action, u, First() > Second()"""
 @pytest.mark.parametrize("kind", ["5.1", "lnum32", "lnum64"])
 @pytest.mark.parametrize("strip", [True, False])
 @pytest.mark.parametrize("sign", ["-", ""])
-def test_open_flush_offset_preserves_signed_zero(kind: str, strip: bool, sign: str) -> None:
+@pytest.mark.parametrize("key,helpers", [("x", 0), ("[2]", 1)])
+def test_open_flush_offset_preserves_signed_zero(
+    kind: str, strip: bool, sign: str, key: str, helpers: int
+) -> None:
     root = ARTIFACTS / "x86_64" / kind if kind == "5.1" else OUT / kind
     if not (root / "luac").exists():
         pytest.skip("optional compiler")
-    source = f"local t={{1,x=2,...}}\nprint(t[1],1/{sign}0.0)".encode()
+    source = f"local t={{1,{key}=2,...}}\nprint(t[1],1/{sign}0.0)".encode()
     command = compiler(root / "luac", strip)
     c = load(execute(command, source)[0])
     result = reconstruct(c)
-    assert result.generated_functions == 1
+    assert result.generated_functions == helpers
     engine = [str(root / "lua"), "-"]
     before = execute(engine, source)
     assert before[0] == f"1\t{sign}inf\n".encode()

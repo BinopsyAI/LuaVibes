@@ -10,7 +10,7 @@ import math
 import struct
 from dataclasses import replace
 
-from ..chunk.prototype import Chunk, Constant, Prototype
+from ..chunk.prototype import Chunk, Constant, Prototype, TableHint
 from ..errors import ReconstructionError
 from ..ir.lowering import RegisterBuilder
 from ..opcodes.tables import TABLES
@@ -111,6 +111,18 @@ class Lowerer(RegisterBuilder[JitPrototype]):
                 if not isinstance(obj, Table):
                     raise ReconstructionError("bad template operand")
                 self.p.templates[len(self.p.code)] = list(obj.entries())
+                # The template's pool slot is allocated while parsing the
+                # first constant field. Its predecessor can be introduced
+                # later in the native instruction stream, e.g. by f in
+                # {f(), tag=2, ...}. Preserve that ordering clue.
+                self.p.jit_tables[len(self.p.code)] = TableHint(
+                    len(obj.array),
+                    self.first_object.get(d - 1, -1),
+                    self.chunk.version == "LuaJIT 2.1",
+                )
+            elif d < 0x800:
+                # TNEW with a hash part may only reserve the array for key 0.
+                self.p.jit_tables[len(self.p.code)] = TableHint(d)
             self.emit("NEWTABLE", a)
         elif n == "TSETM":
             val = self.value(i)
@@ -204,6 +216,11 @@ class Lowerer(RegisterBuilder[JitPrototype]):
                 raise ReconstructionError("invalid child prototype")
             p.children.append(Lowerer(self.chunk, child).run())
         self.code = list(decode(self.original, self.chunk.version))
+        self.first_object = {
+            op.arg: op.pc
+            for op in reversed(self.code)
+            if op.modes[2] in ("str", "tab", "func", "cdata")
+        }
         # LuaJIT can discover captures after compiling an early return.
         # Its writer replaces that return with UCLO and appends a copy at
         # the end. Reconnect this copy to its producer, including open calls.

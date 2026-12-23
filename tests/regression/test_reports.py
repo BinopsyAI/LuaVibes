@@ -215,7 +215,10 @@ def test_research_catalog_and_offline_script(tmp_path: Path) -> None:
 
     doc = inventory()
     assert set(NOTES) <= {r["name"] for r in doc["archives"]}
-    assert doc["summary"]["archives"] == 445 and doc["summary"]["source_trees"] == 372
+    assert doc["summary"]["archives"] == 446 and doc["summary"]["source_trees"] == 373
+    jte = next(row for row in doc["archives"] if row["name"] == "jte/lua-decompiler")
+    assert jte["name"] in NOTES and jte["verified_members"] == 78
+    assert set(jte["license_files"]) == {"LICENSE-APACHE", "LICENSE-MIT"}
     html = render(doc)
     assert "<script src=" not in html and "connect-src 'none'" in html
     embedded = json.loads(

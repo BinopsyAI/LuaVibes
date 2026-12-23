@@ -5,12 +5,17 @@ from __future__ import annotations
 from dataclasses import replace
 
 from ..analysis import SSA
+from ..chunk.prototype import Prototype
+from ..literals import global_identifier
 from ..patterns.policy import Guidance
 from .ast import Expr, Statement
+from .jit_tables import place_constants, positional
 
 
 def _before(expr: Expr, target: Expr, volatile: set[str]) -> bool:
     """True if no earlier sibling of target can call Lua or observe a mutable value."""
+    if expr is target:
+        return True
     for part in expr.args:
         if any(node is target for node in part.walk()):
             return _before(part, target, volatile)
@@ -43,9 +48,11 @@ class Folder:
         *,
         guidance: Guidance,
         stack_version: str | None = None,
+        jit: Prototype | None = None,
     ):
         self.guidance = guidance
         self.stack_version = stack_version
+        self.jit = jit
         self.ssa = ssa
         self.captured = captured
         self.local_names = local_names
@@ -278,6 +285,8 @@ class Folder:
                 if mutable and not direct_method:
                     return False
             s.lhs = tuple(e.substitute(target, value) for e in s.lhs)
+        if self.jit and value.kind == "table":
+            value = self.complete_table(prev.pc, value)
         s.rhs = tuple(e.substitute(target, value) for e in s.rhs)
         if literal_operation:
             self.guidance.record(target.pc, "literal-operation")
@@ -285,17 +294,65 @@ class Folder:
             self.guidance.record(target.pc, "inline-global")
         return True
 
-    def _method(self, prev: Statement, s: Statement) -> bool:
+    def _jit_method(self, saved: Statement, lookup: Statement, s: Statement) -> bool:
+        """Match LuaJIT's saved receiver and lookup without rewriting native PCs."""
+        if (
+            self.jit is None
+            or saved.kind != "assign"
+            or lookup.kind != "assign"
+            or saved.pc + 1 != lookup.start
+            or lookup.start in self.targets
+            or self.ssa.cfg.owner[saved.pc] != self.ssa.cfg.owner[lookup.pc]
+            or self.ssa.cfg.code[saved.pc].name != "MOVE"
+            or self.ssa.cfg.code[lookup.pc].name != "GETTABLE"
+        ):
+            return False
+        field = lookup.rhs[0]
+        if field.kind == "index" and not field.text and lookup.pc == lookup.start + 1:
+            # A string outside TGETS's byte-sized pool index uses KSTR
+            # followed by TGETV. The normal folder already proved that the
+            # key load has a single use in this lookup.
+            load = self.ssa.cfg.code[lookup.start]
+            if load.name != "LOADK" or field.args[1].kind != "literal":
+                return False
+            label = global_identifier(self.jit.constants[load.bx], "normalized")
+            if not label:
+                return False
+            lookup = replace(lookup, rhs=(Expr("field", label, (field.args[0],)),))
+        elif field.kind != "field":
+            return False
+        receiver, base = saved.rhs[0], lookup.rhs[0].args[0]
+        if (
+            receiver.kind != "reg"
+            or (receiver.reg, receiver.text) != (base.reg, base.text)
+            or saved.lhs[0].reg != lookup.lhs[0].reg + 1 + self.jit.call_gap
+            or any(x.text in self.local_names for x in (*saved.lhs, *lookup.lhs))
+            or self.ssa.reads[saved.pc].get(receiver.reg) != self.ssa.reads[lookup.pc].get(base.reg)
+        ):
+            return False
+        if not self._method(lookup, s, saved):
+            return False
+        # The expression now reads the receiver once at the lookup. Drop
+        # only the earlier read so that chained method calls can fold too.
+        self.consumed.add((saved.pc, receiver.reg))
+        return True
+
+    def _method(self, prev: Statement, s: Statement, saved: Statement | None = None) -> bool:
+        first, second = prev.lhs[0], (saved.lhs[0] if saved else prev.lhs[1])
         for expr in s.rhs:
             for call in expr.walk():
                 if call.kind != "call" or len(call.args) < 2:
                     continue
                 method, receiver = call.args[:2]
-                if (method.reg, receiver.reg) != tuple(a.reg for a in prev.lhs):
+                if (method.reg, receiver.reg) != (first.reg, second.reg):
                     continue
-                if any(a.text in self.captured for a in prev.lhs):
+                if first.text in self.captured or second.text in self.captured:
                     return False
-                if not all(self._single_use(prev, arg.reg, arg) for arg in (method, receiver)):
+                if not self._single_use(prev, method.reg, method) or not self._single_use(
+                    saved or prev, receiver.reg, receiver
+                ):
+                    return False
+                if saved and not _before(Expr("list", args=s.rhs), call, self.captured):
                     return False
                 field = prev.rhs[0]
                 if field.kind != "field":
@@ -306,6 +363,14 @@ class Folder:
                 s.rhs = tuple(e.substitute(call, converted) for e in s.rhs)
                 return True
         return False
+
+    def complete_table(self, pc: int, table: Expr) -> Expr:
+        if self.jit and (hint := self.jit.jit_tables.get(pc)):
+            if not (table.args and table.args[-1].expand):
+                table = place_constants(self.jit, pc, table)
+                if hint.capacity:
+                    return positional(table, capacity=hint.capacity) or table
+        return table
 
     def _table(self, prev: Statement, s: Statement) -> bool:
         if s.kind not in ("store", "setlist", "setmap"):
@@ -322,9 +387,13 @@ class Folder:
             # Counting the entire accumulated list at each 50-entry flush
             # would make large constant-pool fixtures quadratic.
             self.list_sizes[prev.pc] = sum(item.kind != "pair" for item in table.args)
-            self.table_keys[prev.pc] = {
-                _key(item) if item.kind == "pair" else None for item in table.args
-            }
+            keys = {_key(item) for item in table.args if item.kind == "pair"}
+            if self.list_sizes[prev.pc]:
+                if self.jit:
+                    keys.update(str(j) for j in range(1, self.list_sizes[prev.pc] + 1))
+                else:
+                    keys.add(None)
+            self.table_keys[prev.pc] = keys
         keys = self.table_keys[prev.pc]
         # Both a list flush and an unknown key stop subsequent field folding.
         key = None
@@ -347,7 +416,15 @@ class Folder:
                 return False
             fields = (Expr("pair", base.text, (*base.args[1:], *s.rhs), pc=s.pc),)
         else:
-            if base.reg != reg or self.list_sizes[prev.pc] != s.dest:
+            if base.reg != reg:
+                return False
+            if self.jit and s.dest is not None:
+                table = place_constants(self.jit, prev.pc, table)
+                positioned = positional(table, offset=s.dest)
+                if positioned is None:
+                    return False
+                table = positioned
+            elif self.list_sizes[prev.pc] != s.dest:
                 return False
             fields = s.rhs
         if any(e.reg == reg for field in fields for e in field.walk()):
@@ -368,6 +445,86 @@ class Folder:
         s.pc = prev.pc
         return True
 
+    def _mixed_list(self, flush: Statement) -> bool:
+        """Recover list values evaluated before intervening record fields.
+
+        PUC-Lua keeps unfinished list values in temporaries while it writes
+        keyed fields immediately. Only consume a run when the flush reads
+        exactly those definitions, in the original order, from a fresh table.
+        """
+        base = flush.lhs[0]
+        reg = base.reg
+        if self.jit or self.stack_version or reg < 0 or base.text in self.captured:
+            return False
+        owner = self.ssa.reads[flush.pc].get(reg)
+        if owner is None:
+            return False
+        start = len(self.output)
+        while start:
+            start -= 1
+            part = self.output[start]
+            if len(part.lhs) != 1 or len(part.rhs) != 1:
+                return False
+            if part.kind == "assign" and part.lhs[0].reg == reg:
+                break
+            if part.kind not in ("assign", "store") or part.start in self.targets:
+                return False
+        else:
+            return False
+        table = part.rhs[0]
+        if (
+            table.kind != "table"
+            or (table.args and table.args[-1].expand)
+            or self.ssa.writes[part.pc].get(reg) != owner
+            or sum(e.kind != "pair" for e in table.args) != flush.dest
+        ):
+            return False
+        fields: list[Expr] = []
+        pending = 0
+        used = {(flush.pc, reg)}
+        for stmt in self.output[start + 1 :]:
+            left, value = stmt.lhs[0], stmt.rhs[0]
+            if any(e.reg == reg for e in value.walk()):
+                return False
+            if stmt.kind == "store":
+                # A named field cannot alias an implicit integer list index.
+                key = _key(left) if left.kind in ("field", "index") else None
+                if (
+                    not key
+                    or not key.startswith('"')
+                    or left.args[0].reg != reg
+                    or self.ssa.reads[stmt.pc].get(reg) != owner
+                ):
+                    return False
+                fields.append(Expr("pair", left.text, (*left.args[1:], value), pc=stmt.pc))
+                used.add((stmt.pc, reg))
+            else:
+                if (
+                    pending >= len(flush.rhs)
+                    or left.reg < 0
+                    or left.text in self.captured
+                    or left.text in self.local_names
+                    or left.reg != flush.rhs[pending].reg
+                    or not self._single_use(stmt, left.reg, flush.rhs[pending])
+                    or (stmt.pc, flush.pc) in self.guidance.retain
+                ):
+                    return False
+                fields.append(value.single())
+                pending += 1
+        rest = flush.rhs[pending:]
+        if any(e.reg == reg for expr in rest for e in expr.walk()):
+            return False
+        # Commit only after every field has been checked. Mark a list flush
+        # so subsequent indexed assignments stay separate from the literal.
+        self.consumed.update(used)
+        self.table_keys[part.pc] = {None}
+        self.list_sizes[part.pc] = (flush.dest or 0) + len(flush.rhs)
+        flush.kind, flush.pc, flush.start, flush.dest = "assign", part.pc, part.start, None
+        flush.lhs = part.lhs
+        flush.rhs = (replace(table, args=(*table.args, *fields, *rest)),)
+        del self.output[start:]
+        return True
+
     def add(self, stmt: Statement) -> None:
         depth = 0
         # Wide returns and calls have many siblings but need not be deeply
@@ -376,7 +533,17 @@ class Folder:
         limit = max(100, width + 1, len(stmt.rhs) + 1)
         while self.output and stmt.start not in self.targets and depth < limit:
             prev = self.output[-1]
-            if not self._fold(prev, stmt):
+            if (
+                self.jit is not None
+                and len(self.output) >= 2
+                and self._jit_method(self.output[-2], prev, stmt)
+            ):
+                self.output.pop()
+                prev = self.output[-1]
+            elif stmt.kind == "setlist" and prev.kind == "store" and self._mixed_list(stmt):
+                depth += 1
+                continue
+            elif not self._fold(prev, stmt):
                 break
             stmt.start = prev.start
             self.output.pop()
