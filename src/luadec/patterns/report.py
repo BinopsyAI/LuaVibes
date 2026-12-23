@@ -74,7 +74,7 @@ def report(c: Chunk, listing: Record, decisions: tuple[Evidence, ...], *, whole:
             facts.append(
                 dict(
                     first=first,
-                    pc=first,
+                    pc=last if c.is_stack else first,
                     last=last,
                     signature=key,
                     probe=probe,

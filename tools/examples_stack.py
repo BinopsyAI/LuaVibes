@@ -5,6 +5,15 @@ from collections.abc import Iterator
 
 def more_stack(version: str) -> Iterator[tuple[str, bytes]]:
     common = {
+        "boolean_names": """true=41
+false=73
+function choose(a)
+    local r
+    if a then r=true else r=false end
+    return r
+end
+print(choose(1),choose(nil))
+""",
         "ordered": """function mark(x) print(x) return x end
 local a,b=mark(1),mark(2)
 a,b=mark(b),mark(a)

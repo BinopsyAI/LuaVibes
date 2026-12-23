@@ -99,7 +99,10 @@ def _test_pair(test: Expr, yes: list[Statement], no: list[Statement], pc: int) -
         ):
             x, y = a.rhs[0], b.rhs[0]
             value = None
-            if (x.text, y.text) in (("true", "false"), ("false", "true")):
+            if x.kind == y.kind == "literal" and (x.text, y.text) in (
+                ("true", "false"),
+                ("false", "true"),
+            ):
                 value = truth(test if x.text == "true" else invert(test))
             elif test.kind == "reg" and x.reg == test.reg:
                 value = Expr("bin", "or", (test, y.single()))

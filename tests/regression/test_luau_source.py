@@ -256,3 +256,27 @@ def test_matching_luau_class_text_can_be_checked_without_source_recovery() -> No
     c = load_luau(compile_program(10, source, (1, 0, 0))[0])
     check = verify(c, source.decode(), compiler=TEST_VM.parent / PROFILES[10][0] / "compile")
     assert check.status == "exact"
+
+
+@pytest.mark.parametrize("optimization", [0, 1, 2])
+@pytest.mark.parametrize("coverage", [0, 1, 2])
+def test_verification_can_recover_coverage_settings(optimization: int, coverage: int) -> None:
+    if not matches("0.751"):
+        pytest.skip("optional Luau compiler")
+    src = b"local function f(x,y) if x and y then return x+y else return 31 end end; print(f(1,3),f(1,nil))"
+    c = load_luau(compile_program(14, src, (optimization, 0, coverage))[0])
+    v = verify(c, src.decode(), compiler=TEST_VM.parent / "0.751" / "compile", prefer_exact=True)
+    assert v.status == "exact" and v.details["coverage"] == coverage
+
+
+@pytest.mark.parametrize("settings", [(0, 0, 0), (1, 0, 2), (2, 0, 1)])
+def test_class_can_retry_exact_when_normalization_is_unavailable(settings) -> None:
+    tag = PROFILES[10][0]
+    if not matches(tag):
+        pytest.skip("optional Luau class compiler")
+    text = "class Meter\n public value\n function read(self) return self.value end\nend\nlocal t=Meter{value=7}\nprint(t:read())"
+    c = load_luau(compile_program(10, text.encode(), settings)[0])
+    assert verify(c, text, compiler=TEST_VM.parent / tag / "compile").status == "exact"
+    assert not verify(
+        c, text.replace("value=7", "value=8"), compiler=TEST_VM.parent / tag / "compile"
+    ).passed

@@ -27,7 +27,7 @@ from .chunk import Chunk, load
 from .chunk.prototype import Prototype
 from .comparison import changes, compatible, scalar
 from .decompiler.result import Reconstruction
-from .errors import LuaError
+from .errors import LuaError, ReconstructionError
 from .folding import Key, folded_booleans
 from .jit.opcodes import PRIMITIVES, decode
 from .jit.reader import FR2, CData, JitPrototype, Table
@@ -496,10 +496,20 @@ def compare_chunks(
                     "examples": [],
                 },
             )
-        expanded = lower(original)
+        try:
+            expanded = lower(original)
+            lowered = lower(rebuilt)
+        except ReconstructionError as exc:
+            # Some valid native layouts (e.g. revision 10 classes) lack
+            # an IR translation. A different optimization or coverage
+            # setting may still reproduce all the native fields exactly.
+            return Verification(
+                "incompatible",
+                f"native fields differ and normalized Luau comparison is unavailable: {exc}",
+            )
         check = compare_chunks(
             expanded,
-            lower(rebuilt),
+            lowered,
             generated_functions=generated_functions,
             rebuilt_paths=rebuilt_paths,
             table=IR_TABLE,
@@ -819,7 +829,7 @@ def verify(
                 )
                 alternatives = [(0, 0), (2, 0)]
                 if has_coverage:
-                    alternatives = [(1, 2), (2, 1), (0, 1), *alternatives]
+                    alternatives = [(1, 2), (2, 1), (0, 1), (1, 1), (2, 2), (0, 2), *alternatives]
                 for level, coverage in alternatives:
                     if result.passed and not has_coverage and not prefer_exact:
                         break

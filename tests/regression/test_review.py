@@ -191,3 +191,34 @@ def test_full_parameter_frame_reuses_storage(version: str, case: str) -> None:
             result = decompile(c, use_patterns=active)
             built = execute(compiler, result.encode())[0]
             assert execute(engine, built) == output
+
+
+@pytest.mark.parametrize("kind", [*RELEASES, "luajit-v2.0", "luajit-v2.1"])
+def test_numeric_loop_at_limit(kind: str) -> None:
+    from build_dialects import OUT
+
+    jit = kind.startswith("lua")
+    base = OUT / kind if jit else ARTIFACTS / "x86_64" / kind
+    if not (base / ("luajit" if jit else "luac")).is_file():
+        pytest.skip("optional compiler")
+    count = 197 if kind == "5.5" else 196
+    names = ",".join(f"arg{i}" for i in range(count))
+    src = f"local function f({names}) for i=1,2 do print(i) end end f()"
+    if jit:
+        for strip in ("true", "false"):
+            cmd = [str(base / "luajit"), "-joff"]
+            driver = (
+                'local f=assert(loadstring(io.read("*a")));io.write(string.dump(f,' + strip + "))"
+            )
+            c = load(execute([*cmd, "-e", driver], src.encode())[0])
+            assert execute([*cmd, "-"], decompile(c).encode()) == (b"1\n2\n", b"")
+    else:
+        compare(kind, src)
+
+
+def test_unnamed_vararg_at_limit() -> None:
+    params = ",".join(f"p{i}" for i in range(199))
+    compare(
+        "5.5",
+        f"local function f({params},...) return {{1,x=4,...}} end local t=f() print(t[1],t.x)",
+    )

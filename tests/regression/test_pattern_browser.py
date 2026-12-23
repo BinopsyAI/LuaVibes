@@ -47,3 +47,9 @@ def test_catalog_output_filter_and_like_named_options(tmp_path):
             main([*args, flag])
     with pytest.raises(SystemExit):
         main([*args, "--json", "--html"])
+
+
+def test_lua3_function_constants_are_relocations():
+    doc = extract(pattern_browser("capture.read", profile="Lua 3.1"))
+    for frames in doc["programs"].values():
+        assert any("prototype main.0" in x for x in frames[0]["pool"])

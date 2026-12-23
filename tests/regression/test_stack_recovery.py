@@ -166,3 +166,19 @@ def test_decimal_wire_value(version: str, token: str) -> None:
                 assert ok.status == "structural"
         wrong = load(compile_source(version, t, b'local x=6;print(format("%.18g",x))', flags)[0])
         assert not compare_chunks(c, wrong).passed
+
+
+@pytest.mark.parametrize("version", [*EARLY, *THREE, *FOUR])
+@pytest.mark.parametrize("first,second", [("true", "false"), ("false", "true")])
+def test_boolean_spellings_can_be_global_names(version: str, first: str, second: str) -> None:
+    check(
+        version,
+        f"""true=41
+false=73
+function f(a)
+ local r
+ if a then r={first} else r={second} end
+ return r
+end
+print(f(1),f(nil))""",
+    )

@@ -35,6 +35,10 @@ def _frame(path: str, frame: dict[str, Any]) -> dict[str, Any]:
     for k, value in enumerate(frame["constants"]):
         obj = special.get(str(k))
         text = _display(value) if obj is None else obj["type"] + " " + _display(obj["value"])
+        if "rows" in frame:
+            index = frame["children"].get(str(k))
+            if index is not None:
+                text = f"prototype {path}.{index}"
         pool.append(f"K{k}  {text}")
     pool.extend(f"GC{i}  {_display(obj)}" for i, obj in enumerate(frame.get("objects", [])))
     return dict(

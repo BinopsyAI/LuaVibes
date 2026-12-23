@@ -233,3 +233,11 @@ def test_suppressed_signatures_are_not_live():
         assert not set(excluded).intersection(entries)
         assert len(excluded) == meta["conflicts"]
         assert all(left != right for left, right in excluded.values())
+
+
+def test_stack_lookup_evidence_identifies_consumer(pattern_bytes: dict[str, bytes]) -> None:
+    c = load(pattern_bytes["stack"])
+    indexed = next(
+        e for e in compiler_patterns(c)["functions"][0]["observations"] if e["kind"] == "indexed"
+    )
+    assert indexed["pc"] == indexed["last"] == indexed["first"] + 1

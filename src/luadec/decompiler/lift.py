@@ -94,11 +94,13 @@ class Lifter:
         self.auxiliary_table = False
         self.spill_parameter: int | None = None
         implicit = (
-            self.vararg_name
+            (version == "5.5" and bool(p.flags & 3))
             or (version == "5.1" and bool(p.flags & 1))
             or (version == "5.0" and bool(p.flags))
         )
-        if self.compact and p.params + int(implicit) >= 200:
+        # A numeric or generic loop reserves hidden control slots in
+        # addition to its visible variables. Account for their frame too.
+        if self.compact and (p.stack >= 200 or p.params + int(implicit) >= 200):
             touched = {r for e in ssa.cfg.effects for r in (*e.reads, *e.writes)}
             self.spill_parameter = next(
                 (r for r in reversed(range(p.params)) if r not in touched), p.params - 1
