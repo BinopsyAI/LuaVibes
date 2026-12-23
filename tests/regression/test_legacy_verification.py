@@ -214,3 +214,44 @@ def test_metamethod_destination_and_empty_local_scopes(version: str) -> None:
     assert "RNone" not in locals_text(doc)
     instructions = [i for b in doc["functions"][0]["blocks"] for i in b["instructions"]]
     assert all(not i["writes"] for i in instructions if i["name"].startswith("MMBIN"))
+
+
+@pytest.mark.parametrize("kind", NATIVE_JIT)
+@pytest.mark.parametrize("expression", ["-zero", "negative*zero", "zero*negative"])
+def test_jit_signed_zero_in_ssa(kind: str, expression: str) -> None:
+    from math import copysign
+
+    from luadec import lifetimes
+    from luadec.analysis import dump_ssa
+
+    exe = OUT / kind / "luajit"
+    if not exe.is_file():
+        pytest.skip("optional LuaJIT compiler")
+    text = f"local negative,zero=-2,0;local z={expression};print(z,1/z)".encode()
+    c = load(execute(compiler(exe, False), text)[0])
+    values = lifetimes(c, ssa=True)["functions"][0]["values"]
+    zeros = [v["constant"] for v in values if v["register"] == 2 and "constant" in v]
+    assert zeros and zeros[0]["type"] == "number" and zeros[0]["value"] == 0
+    assert copysign(1, zeros[0]["value"]) < 0
+    assert "= -0.0" in dump_ssa(c)
+    assert execute([str(exe), "-joff", "-"], text) == (b"-0\t-inf\n", b"")
+
+
+@pytest.mark.parametrize("version", ["5.4", "5.5"])
+@pytest.mark.parametrize("strip", [False, True])
+def test_subtraction_by_zero_keeps_the_sign(version: str, strip: bool) -> None:
+    from luadec import compare_chunks
+
+    base = ARTIFACTS / "x86_64" / version
+    cmd = compiler(base / "luac", strip)
+    first = b"local a,b=-0.0,0;print(1/(a-b))"
+    second = b"local a=-0.0;print(1/(a-0))"
+    original, immediate = (load(execute(cmd, s)[0]) for s in (first, second))
+    assert not compare_chunks(original, immediate).passed
+    for c, source in ((original, first), (immediate, second)):
+        r = reconstruct(c)
+        engine = [str(base / "lua"), "-"]
+        output = execute(engine, source)
+        assert output[0] == (b"-inf\n" if c is original else b"inf\n")
+        assert execute(engine, r.source.encode()) == output
+        assert verify(c, r, compiler=base / "luac").passed

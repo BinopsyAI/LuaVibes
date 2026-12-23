@@ -53,7 +53,12 @@ def evaluate(
         return float(len(left))
     if type(left) is not int:
         return None
+    # LuaJIT KSHORT uses an integer encoding but arithmetic can still
+    # produce an IEEE negative zero. PUC and LNUM integer zeros stay integral.
+    jit = header is not None and header.variant == "normalized"
     if i.name == "UNM":
+        if jit and left == 0:
+            return -0.0
         result = -left
     elif i.name == "BNOT":
         result = ~left
@@ -68,6 +73,8 @@ def evaluate(
         if type(right) is not int:
             return None
         result = _OPS[i.semantic](left, right)
+        if jit and i.semantic == "MUL" and result == 0 and (left < 0 or right < 0):
+            return -0.0
     else:
         return None
     # Stay exact for either integer width. In particular, never assume Python's

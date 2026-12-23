@@ -158,13 +158,16 @@ class Folder:
                     if part.kind == "un" and part.args[0] is target:
                         return False
                     if (
-                        self.stack_version == "4.0"
-                        and part.kind == "bin"
+                        part.kind == "bin"
                         and part.text == "-"
                         and part.args[1] is target
+                        and (
+                            self.stack_version == "4.0"
+                            or (self.ssa.cfg.code[prev.pc].modern and value.text == "0")
+                        )
                     ):
-                        # Lua 4.0 rewrites x - literal to ADDI, which calls
-                        # the add tag method instead of the original sub tag.
+                        # Lua 4.0 ADDI invokes a different tag method. In
+                        # 5.4+ ADDI 0 also loses the sign of -0.0 minus 0.
                         return False
                     if (
                         part.kind == "bin"

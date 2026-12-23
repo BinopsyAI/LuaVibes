@@ -332,6 +332,10 @@ def _facts(c: Chunk, p: Prototype, table: OpcodeTable | None) -> _Facts:
                 name = i.semantic
                 if i.name in ("SHLI", "SHRI", "ADDI") and i.pc + 1 < len(cfg.code):
                     name = {7: "SUB", 16: "SHL"}.get(cfg.code[i.pc + 1].c, name)
+                    if name == "SUB" and i.name == "ADDI" and i.sc == 0:
+                        # Adding integer zero and subtracting it have
+                        # distinct IEEE results when the lhs is -0.0.
+                        name = "SUB_ZERO_IMMEDIATE"
                 if name not in ("AND", "OR"):
                     facts.math_ops[name] += 1
             if i.name == "RETURN1":
