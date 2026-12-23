@@ -17,6 +17,7 @@ from luadec import (
     listing,
     load,
     load_luau,
+    reconstruct,
     scan,
     verify,
 )
@@ -36,7 +37,8 @@ def test_native_dump(name: str) -> None:
     with pytest.raises(ChunkError):
         load(data)
     c = load_luau(b"prior" + data + b"suffix", 5)
-    assert isinstance(c, LuauChunk) and c.is_luau and c.inspection_only
+    assert isinstance(c, LuauChunk) and c.is_luau
+    assert c.inspection_only == (c.revision == 100)
     assert c.sha256 == expected["sha256"] and c.length == len(data)
     assert len(list(c.main.walk())) == len(c.prototypes)
     assert not list(scan(data))
@@ -57,9 +59,17 @@ def test_native_dump(name: str) -> None:
             if r["target"] is not None:
                 assert f["instructions"][r["target"] - 1]["name"] != "AUX"
             assert all(0 <= k < len(f["constants"]) for k in r["constants"])
-    with pytest.raises(LuaError, match="disasm"):
-        decompile(c)
-    assert verify(c, "", compiler="not-a-compiler").status == "incompatible"
+    if c.revision == 100:
+        with pytest.raises(LuaError, match="disasm"):
+            decompile(c)
+        assert verify(c, "", compiler="not-a-compiler").status == "incompatible"
+    else:
+        assert decompile(c)
+        result = reconstruct(c, annotate=True)
+        assert result.source_map
+        annotated = [q for q in result.source_map["lines"] if q["kind"] == "annotation"]
+        assert {q["offset"] for q in annotated} == {row["offset"] for row in rows}
+        assert len(result.source_map["lines"]) == result.source.count("\n") + 1
     with pytest.raises(ChunkError):
         load_luau(data, limits=Limits(items=1))
     for cut in (0, 1, 3, len(data) // 2, len(data) - 1):

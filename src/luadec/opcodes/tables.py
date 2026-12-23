@@ -43,6 +43,8 @@ BINARY = dict(
         strict=True,
     )
 )
+# AND/OR are used only by the internal Luau register form.
+BINARY.update(AND="and", OR="or")
 UNARY = {"NOT": "not ", "BNOT": "~", "UNM": "-", "LEN": "#"}
 COMPARE = {"EQ": "==", "LT": "<", "LE": "<=", "GT": ">", "GE": ">="}
 TESTS = frozenset("EQ LT LE EQK EQI LTI LEI GTI GEI TEST TESTSET".split())

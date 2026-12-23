@@ -17,7 +17,16 @@ from build_luau import DEST, PINS, PROFILES, matches
 from targets import ARTIFACTS, ROOT
 from validate import save_report, source_hashes
 
-from luadec import assemble, assembly, disassemble, listing, load_luau
+from luadec import (
+    ReconstructionError,
+    assemble,
+    assembly,
+    disassemble,
+    listing,
+    load_luau,
+    reconstruct,
+    verify,
+)
 from luadec.luau import LuauChunk
 
 EXAMPLES = {
@@ -174,6 +183,9 @@ def check(revision: int) -> dict[str, Any]:
         targets=0,
         lines=0,
         operands=0,
+        exact=0,
+        structural=0,
+        inspection_only=0,
     )
     seen: set[str] = set()
     for name, source in examples(revision).items():
@@ -199,6 +211,33 @@ def check(revision: int) -> dict[str, Any]:
                         disassemble(chunk, as_json=True)
                     ) != json.loads(json.dumps(doc)):
                         raise ValueError("inconsistent listing")
+                    if revision == 100 or name == "class":
+                        try:
+                            reconstruct(chunk)
+                        except ReconstructionError:
+                            results["inspection_only"] += 1
+                        else:
+                            raise ValueError("unexpected class reconstruction")
+                    else:
+                        result = reconstruct(chunk, annotate=True)
+                        if result.source_map is None:
+                            raise ValueError("no source map")
+                        originals = dict(chunk.main.walk())
+                        for record in result.source_map["lines"]:
+                            at = record["pc"]
+                            if at is not None:
+                                func = originals[record["function"]]
+                                if (
+                                    not 1 <= at <= len(func.code)
+                                    or record["offset"] != func.code_offset + (at - 1) * 4
+                                ):
+                                    raise ValueError("invalid native source map")
+                        outcome = verify(
+                            chunk, result, compiler=DEST / PROFILES[revision][0] / "compile"
+                        )
+                        if not outcome.passed:
+                            raise ValueError(outcome.message)
+                        results[outcome.status] += 1
                     results["checks"] += 1
                 except Exception as exc:
                     raise ValueError(
@@ -262,7 +301,17 @@ def main() -> None:
         raise SystemExit("Luau checks failed")
     total = {
         k: sum(x[k] for x in results)
-        for k in ("checks", "words", "instructions", "targets", "lines", "operands")
+        for k in (
+            "checks",
+            "words",
+            "instructions",
+            "targets",
+            "lines",
+            "operands",
+            "exact",
+            "structural",
+            "inspection_only",
+        )
     }
     save_report(
         ARTIFACTS / "validation/luau.json", dict(total, results=results, status="passed"), hashes

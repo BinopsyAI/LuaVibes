@@ -34,7 +34,7 @@ def _fields(value: bytes | None) -> dict[str, Any]:
 
 def symbol_map(target: Chunk, reference: Chunk) -> dict[str, Any]:
     """Build a JSON-serializable, digest-bound map for one matching debug dump."""
-    if target.inspection_only or reference.inspection_only:
+    if target.is_luau or reference.is_luau or target.inspection_only or reference.inspection_only:
         raise LuaError("symbol import is unavailable for this format")
     if not target.sha256:
         raise LuaError("symbol matching requires an original chunk digest")
@@ -415,7 +415,7 @@ def apply_symbols(
     A binary donor must match every executable field. A JSON reference
     is user-supplied metadata. No path in it is opened or executed.
     """
-    if target.inspection_only:
+    if target.is_luau or target.inspection_only:
         raise LuaError("symbol import is unavailable for this format")
     if target.symbols is not None:
         raise LuaError("symbols have already been applied")

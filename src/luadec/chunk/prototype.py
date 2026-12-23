@@ -49,7 +49,15 @@ class Prototype:
     templates: dict[int, list[tuple[Constant, Constant]]] = field(default_factory=dict)
     extended_literals: dict[int, str] = field(default_factory=dict)
 
-    # Original dump PC for each instruction produced by LuaJIT lowering.
+    # Normalized Luau records have explicit local registers, a non-contiguous
+    # SETLIST source, and value captures as well as shared bindings.
+    local_registers: list[int] = field(default_factory=list)
+    list_starts: dict[int, int] = field(default_factory=dict)
+    value_captures: dict[int, set[int]] = field(default_factory=dict)
+    loop_layout: tuple[int, int, int, int] | None = None
+
+    native_id: int | None = None
+    # Original dump PC for each instruction produced by lowering.
     native_pcs: list[int] = field(default_factory=list)
     native_copies: dict[int, int] = field(default_factory=dict)
 
@@ -97,7 +105,7 @@ class Chunk:
 
     @property
     def inspection_only(self) -> bool:
-        return self.is_stack or self.is_luau
+        return self.is_stack or (self.is_luau and self.version == "Luau 100")
 
     @property
     def source(self) -> str | None:

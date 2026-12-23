@@ -31,6 +31,8 @@ from .errors import LuaError
 from .folding import Key, folded_booleans
 from .jit.opcodes import PRIMITIVES, decode
 from .jit.reader import FR2, CData, JitPrototype, Table
+from .luau import LuauChunk
+from .luau.profiles import PROFILES
 from .opcodes import TABLES, OpcodeTable
 from .opcodes.tables import BINARY
 
@@ -66,6 +68,8 @@ class _Failure(LuaError):
 
 def _profile(c: Chunk) -> str:
     h = c.header
+    if c.is_luau:
+        return c.version
     if c.is_jit:
         return c.version + (" FR2" if h.dump_flags & FR2 else " FR1")
     return f"Lua {c.version} {h.variant} (integer={h.integer_size}, number={h.number_size}, integral={h.integral})"
@@ -86,7 +90,12 @@ def _program(c: Chunk, explicit: str | Path | None) -> Path:
         version = c.version
         machine = os.uname().machine
         arch = {"i386": "x86", "i686": "x86", "armv7l": "armv7"}.get(machine, machine)
-        if c.is_jit or c.header.variant.startswith("lnum"):
+        if isinstance(c, LuauChunk):
+            if c.revision not in PROFILES:
+                raise _Failure("incompatible", "unsupported Luau compiler profile")
+            directory = root / ".cache/luau" / PROFILES[c.revision][0]
+            name, key = "compile", "binary"
+        elif c.is_jit or c.header.variant.startswith("lnum"):
             variant = c.header.variant
             if c.is_jit:
                 variant = (
@@ -107,7 +116,8 @@ def _program(c: Chunk, explicit: str | Path | None) -> Path:
         candidate = directory / name
         if candidate.is_file() and receipt.is_file():
             try:
-                expected = json.loads(receipt.read_text())[key][name]
+                record = json.loads(receipt.read_text())[key]
+                expected = record if c.is_luau else record[name]
                 with candidate.open("rb") as stream:
                     if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
                         raise _Failure(
@@ -121,7 +131,9 @@ def _program(c: Chunk, explicit: str | Path | None) -> Path:
                 "unavailable", f"missing compiler or build record for {_profile(c)} under {root}"
             )
     commands = (
-        ("luajit-" + c.version.split()[-1], "luajit")
+        ("luau-compile",)
+        if c.is_luau
+        else ("luajit-" + c.version.split()[-1], "luajit")
         if c.is_jit
         else (f"luac{c.version}", f"luac-{c.version}", "luac" + c.version.replace(".", ""), "luac")
     )
@@ -133,12 +145,29 @@ def _program(c: Chunk, explicit: str | Path | None) -> Path:
     raise _Failure("unavailable", f"no compiler for {_profile(c)}, use --compiler PATH")
 
 
-def _compile(program: Path, source: bytes, jit: bool, timeout: float) -> Chunk:
+def _compile(
+    program: Path,
+    source: bytes,
+    jit: bool,
+    timeout: float,
+    luau: LuauChunk | None = None,
+    optimization: int = 1,
+    coverage: int = 0,
+) -> Chunk:
     if b"\x00" in source or source.lstrip().startswith((b"\x1b", b"#!", b"\xef\xbb\xbf")):
         raise _Failure(
             "invalid-source", "expected generated Lua text without binary or loader prefixes"
         )
     cmd = [str(program), *(["-joff", "-e", _JIT_DRIVER] if jit else ["-o", "-", "-"])]
+    if luau:
+        # The local reference builder uses explicit revision switches. The
+        # standalone upstream command uses its own build's default dialect.
+        debug = "0" if luau.stripped else "2" if any(p.locals for _, p in luau.main.walk()) else "1"
+        if program.name in ("compile", "compile.exe"):
+            flag = PROFILES[luau.revision][1]
+            cmd = [str(program), str(optimization), debug, str(coverage), *([flag] if flag else [])]
+        else:
+            cmd = [str(program), "--binary", f"-O{optimization}", "-g" + debug, "-"]
     limited = sys.platform.startswith("linux") and os.path.isfile("/usr/bin/prlimit")
     if limited:
         cmd = [
@@ -189,13 +218,13 @@ def _compile(program: Path, source: bytes, jit: bool, timeout: float) -> Chunk:
         binary = out.read(_LIMIT + 1)
         # 5.0 treats the argument to -o literally, including a single "-".
         legacy = Path(cwd) / "-"
-        if not binary and not jit and legacy.is_file() and not legacy.is_symlink():
+        if not binary and not jit and not luau and legacy.is_file() and not legacy.is_symlink():
             with legacy.open("rb") as file:
                 binary = file.read(_LIMIT + 1)
         if len(binary) > _LIMIT:
             raise _Failure("compiler-error", "compiler output exceeds size limit")
     try:
-        rebuilt = load(binary)
+        rebuilt = load(binary, version="luau" if luau else None)
         if rebuilt.offset or rebuilt.length != len(binary):
             raise LuaError("expected exactly one compiled chunk")
         validate_references(rebuilt)
@@ -285,7 +314,8 @@ def _facts(c: Chunk, p: Prototype, table: OpcodeTable | None) -> _Facts:
                 name = i.semantic
                 if i.name in ("SHLI", "SHRI", "ADDI") and i.pc + 1 < len(cfg.code):
                     name = {7: "SUB", 16: "SHL"}.get(cfg.code[i.pc + 1].c, name)
-                facts.math_ops[name] += 1
+                if name not in ("AND", "OR"):
+                    facts.math_ops[name] += 1
             if i.name == "RETURN1":
                 facts.returns.add(1)
             elif i.name == "RETURN" and i.b > 1:
@@ -310,6 +340,14 @@ def _facts(c: Chunk, p: Prototype, table: OpcodeTable | None) -> _Facts:
                 items.add(scalar(float(i.sbx)))
             elif i.semantic == "LOADBOOL":
                 items.add(scalar(bool(i.b) if i.name == "LOADBOOL" else i.name == "LOADTRUE"))
+    if c.header.variant == "luau-ir":
+        for entries in p.templates.values():
+            for key, field_value in entries:
+                items.add(scalar(key))
+                if field_value is not None:
+                    items.add(scalar(field_value))
+        for text in p.extended_literals.values():
+            items.add((str, text))
     return facts
 
 
@@ -328,8 +366,47 @@ def compare_chunks(
         return Verification(
             "incompatible", f"expected {_profile(original)}, got {_profile(rebuilt)}"
         )
+    if original.is_luau and rebuilt.is_luau:
+        from .inspection.diff import difference
+        from .luau.lower import IR_TABLE, lower
+
+        if table is not None:
+            raise LuaError("Luau does not take a custom opcode table")
+        native_diff = difference(original, rebuilt)
+        if native_diff["decoded_equal"] and not generated_functions:
+            return Verification(
+                "exact",
+                "all decoded Luau fields match",
+                details={
+                    "original_functions": len(native_diff["functions"]),
+                    "rebuilt_functions": len(native_diff["functions"]),
+                    "differences": {},
+                    "examples": [],
+                },
+            )
+        check = compare_chunks(
+            lower(original),
+            lower(rebuilt),
+            generated_functions=generated_functions,
+            rebuilt_paths=rebuilt_paths,
+            table=IR_TABLE,
+        )
+        # Lowering can remove coverage or fast paths. It can never establish
+        # exact equality between different native instruction streams.
+        check.details["positions"] = "normalized"
+        check.details["native_functions_changed"] = sum(
+            item["status"] != "equal" for item in native_diff["functions"]
+        )
+        if not check.passed:
+            return check
+        return Verification(
+            "structural",
+            "normalized Luau structure matched, native fields differ",
+            details=check.details,
+        )
+    rebuilt_table = table if rebuilt.header.variant == "luau-ir" else None
     validate_references(original, table)
-    validate_references(rebuilt)
+    validate_references(rebuilt, rebuilt_table)
     old = dict(original.main.walk())
     new = dict(rebuilt.main.walk())
     differences: Counter[str] = Counter()
@@ -380,7 +457,7 @@ def compare_chunks(
         reasons.append("missing function signatures")
     detail["aligned_functions"] = aligned
     before = {k: _facts(original, p, table) for k, p in old.items()}
-    after = {k: _facts(rebuilt, p, None) for k, p in new.items()}
+    after = {k: _facts(rebuilt, p, rebuilt_table) for k, p in new.items()}
     missing: set[Key] = set()
     explained: set[Key] = set()
     lost_returns = False
@@ -436,6 +513,46 @@ def compare_chunks(
     )
 
 
+def _comparison(
+    chunk: Chunk, built: Chunk, recovered: Reconstruction | str, table: OpcodeTable | None
+) -> Verification:
+    """Select any exported child before comparing the decoded trees."""
+    text = recovered.source if isinstance(recovered, Reconstruction) else recovered
+    tracked = recovered if isinstance(recovered, Reconstruction) else None
+    if tracked is None and sum(1 for _ in built.main.walk()) != sum(1 for _ in chunk.main.walk()):
+        from .decompiler import reconstruct
+
+        candidate = reconstruct(chunk, table=table, source_map=False)
+        if text.rstrip("\n") == candidate.source.rstrip("\n"):
+            tracked = candidate
+    if tracked and tracked.function != "main":
+        from .inspection.selection import resolve
+
+        _, target = resolve(chunk, tracked.function)
+        if len(built.main.children) != 1:
+            raise _Failure("mismatch", "expected one selected function in recompiled source")
+        body = built.main.children[0]
+        if tracked.captures:
+            if len(body.children) != 1 or body.params != len(tracked.captures):
+                raise _Failure("mismatch", "the generated capture factory changed shape")
+            body = body.children[0]
+        chunk = replace(chunk, main=target)
+        built = replace(built, main=body)
+    result = compare_chunks(
+        chunk,
+        built,
+        generated_functions=tracked.generated_functions if tracked else 0,
+        rebuilt_paths=tracked.rebuilt_paths if tracked else None,
+        table=table,
+    )
+    if tracked and tracked.function != "main":
+        result.details["selected_function"] = tracked.function
+        result.details["capture_parameters"] = list(tracked.captures)
+        for row in result.details.get("examples", []):
+            row["function"] = tracked.function + row["function"].removeprefix("main")
+    return result
+
+
 def verify(
     chunk: Chunk,
     recovered: Reconstruction | str,
@@ -444,6 +561,7 @@ def verify(
     timeout: float = 10,
     table: OpcodeTable | None = None,
     protected: tuple[Path, ...] = (),
+    prefer_exact: bool = False,
 ) -> Verification:
     """Compile only source text. A successful comparison never proves runtime behavior."""
     if chunk.inspection_only:
@@ -463,45 +581,40 @@ def verify(
         if text.lstrip().startswith(("\x1b", "#!", "\ufeff")) or "\0" in text:
             raise _Failure("invalid-source", "binary input or loader prefix in recovered source")
         # Probe with known text before handing any generated source to a tool.
-        probe = _compile(program, b"return 1\n", chunk.is_jit, timeout)
+        luau = chunk if isinstance(chunk, LuauChunk) else None
+        probe = _compile(program, b"return 1\n", chunk.is_jit, timeout, luau)
         if not compatible(chunk, probe):
             raise _Failure("incompatible", f"expected {_profile(chunk)}, got {_profile(probe)}")
         compiling = True
-        built = _compile(program, (text + "\n").encode(), chunk.is_jit, timeout)
-        tracked = recovered if isinstance(recovered, Reconstruction) else None
-        if tracked is None and sum(1 for _ in built.main.walk()) != sum(
-            1 for _ in chunk.main.walk()
-        ):
-            from .decompiler import reconstruct
+        source = (text + "\n").encode()
+        built = _compile(program, source, chunk.is_jit, timeout, luau)
+        result = _comparison(chunk, built, recovered, table)
+        if luau:
+            # The wire version does not record optimizer settings. Only
+            # accept a different level if the same comparison succeeds there.
+            chosen = (1, 0)
+            if result.status != "exact":
+                from .luau.opcodes import decode as luau_decode
 
-            candidate = reconstruct(chunk, table=table, source_map=False)
-            if text.rstrip("\n") == candidate.source.rstrip("\n"):
-                tracked = candidate
-        if tracked and tracked.function != "main":
-            from .inspection.selection import resolve
-
-            _, target = resolve(chunk, tracked.function)
-            if len(built.main.children) != 1:
-                raise _Failure("mismatch", "expected one selected function in recompiled source")
-            body = built.main.children[0]
-            if tracked.captures:
-                if len(body.children) != 1 or body.params != len(tracked.captures):
-                    raise _Failure("mismatch", "the generated capture factory changed shape")
-                body = body.children[0]
-            chunk = replace(chunk, main=target)
-            built = replace(built, main=body)
-        result = compare_chunks(
-            chunk,
-            built,
-            generated_functions=tracked.generated_functions if tracked else 0,
-            rebuilt_paths=tracked.rebuilt_paths if tracked else None,
-            table=table,
-        )
-        if tracked and tracked.function != "main":
-            result.details["selected_function"] = tracked.function
-            result.details["capture_parameters"] = list(tracked.captures)
-            for row in result.details.get("examples", []):
-                row["function"] = tracked.function + row["function"].removeprefix("main")
+                has_coverage = program.name in ("compile", "compile.exe") and any(
+                    i.name == "COVERAGE"
+                    for p in luau.prototypes
+                    for i in luau_decode(p, luau.revision)
+                )
+                alternatives = [(0, 0), (2, 0)]
+                if has_coverage:
+                    alternatives = [(1, 2), (2, 1), (0, 1), *alternatives]
+                for level, coverage in alternatives:
+                    if result.passed and not has_coverage and not prefer_exact:
+                        break
+                    alternative = _compile(program, source, False, timeout, luau, level, coverage)
+                    other = _comparison(chunk, alternative, recovered, table)
+                    if other.status == "exact" or (other.passed and not result.passed):
+                        result = other
+                        chosen = level, coverage
+                        if result.status == "exact":
+                            break
+            result.details["optimization"], result.details["coverage"] = chosen
         return Verification(result.status, result.message, selected, result.details)
     except _Failure as exc:
         details = {}

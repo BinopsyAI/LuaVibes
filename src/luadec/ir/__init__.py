@@ -130,6 +130,10 @@ def effects(p: Prototype, code: list[Instruction], i: Instruction) -> Effects:
         reads.extend(span(a, b - 1))
     elif n == "RETURN1":
         reads.append(a)
+    elif p.loop_layout and n in ("FORPREP", "FORLOOP"):
+        index, limit, step, var = p.loop_layout
+        reads.extend((a + index, a + limit, a + step))
+        writes.append(a + var)
     elif i.version == "5.0" and n == "FORLOOP":
         reads.extend(span(a, 3))
         writes.append(a)
@@ -165,7 +169,7 @@ def effects(p: Prototype, code: list[Instruction], i: Instruction) -> Effects:
         reads.extend(span(a + 1, (i.bx & 31) + 1 if n == "SETLIST" else -1))
     elif n == "SETLIST":
         reads.append(a)
-        reads.extend(span(a + 1, b or -1))
+        reads.extend(span(p.list_starts.get(i.pc, a + 1), b or -1))
     return Effects(tuple(dict.fromkeys(reads)), tuple(writes), tuple(const), tuple(uv))
 
 

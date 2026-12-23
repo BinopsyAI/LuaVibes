@@ -24,6 +24,15 @@ def dump_ssa(
 ) -> str:
     if chunk.inspection_only:
         raise LuaError(f"SSA unavailable for {chunk.version}, use --disasm")
+    if chunk.is_luau:
+        from ..luau.lower import IR_TABLE as luau_table
+        from ..luau.lower import lower as luau_lower
+
+        if table is not None:
+            raise LuaError("PUC-Lua opcode tables cannot decode Luau")
+        return "Normalized Luau IR (PCs refer to lifted instructions)\n" + dump_ssa(
+            luau_lower(chunk), luau_table, function=function, children=children
+        )
     if chunk.is_jit:
         from ..jit.lower import IR_TABLE, lower
 

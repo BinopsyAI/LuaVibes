@@ -312,6 +312,35 @@ def reconstruct(
             raise ReconstructionError("PUC-Lua opcode tables cannot decode LuaJIT")
         chunk = lower(chunk)
         table = IR_TABLE
+    luau_rows = {}
+    luau_paths: dict[str, str] = {}
+    if chunk.is_luau:
+        from ..luau.disasm import listing as luau_listing
+        from ..luau.lower import IR_TABLE as luau_table
+        from ..luau.lower import lower as luau_lower
+
+        if table is not None:
+            raise ReconstructionError("PUC-Lua opcode tables cannot decode Luau")
+        if annotate:
+            luau_rows = {f["path"]: f["instructions"] for f in luau_listing(original)["functions"]}
+        chunk = luau_lower(chunk)
+        table = luau_table
+        canonical = {getattr(p, "index", None): key for key, p in original.main.walk()}
+        luau_paths = {key: canonical[p.native_id] for key, p in chunk.main.walk()}
+        if len(set(luau_paths.values())) < len(luau_paths):
+            issues.append(
+                Diagnostic(
+                    "shared-prototype",
+                    "one prototype is emitted in multiple lexical contexts",
+                    severity="info",
+                )
+            )
+        if any(p.extended_literals for _, p in chunk.main.walk()):
+            issues.append(
+                Diagnostic(
+                    "luau-literal", "special literals need matching integer or vector support"
+                )
+            )
     if original.stripped and not original.symbols:
         issues.append(
             Diagnostic(
@@ -320,6 +349,10 @@ def reconstruct(
         )
     version = chunk.version
     reserved: set[str] = set()
+    if original.is_luau and any(
+        v.startswith("vector.") for _, p in chunk.main.walk() for v in p.extended_literals.values()
+    ):
+        reserved.add("vector")
     if version <= "5.1":
         for _, proto in chunk.main.walk():
             for inst in instructions(proto, version, table):
@@ -415,7 +448,14 @@ def reconstruct(
             params.append("..." + (names.params[p.params] if lift.vararg_name else ""))
         lines: list[str] = []
         mapping = LineMap(path, lift, frames) if source_map else None
-        if annotate and not original.is_jit:
+        if annotate and original.is_luau:
+            for row in luau_rows[luau_paths[path]]:
+                if mapping:
+                    mapping.rows.append(Origin(path, "annotation", row["pc"] - 1))
+                lines.append(
+                    f"-- {row['pc']:4} [{row['line'] or '-'}] {row['name']} {row['operands']}".rstrip()
+                )
+        elif annotate and not original.is_jit:
             for i in lift.code:
                 if mapping:
                     mapping.rows.append(Origin(path, "annotation", i.pc))
@@ -498,6 +538,9 @@ def reconstruct(
     if not result and source_map:
         rows.append(Origin("main", "empty"))
     text = text or "-- empty chunk"
+    if luau_paths:
+        rows = [replace(row, path=luau_paths[row.path]) for row in rows]
+        issues = [replace(issue, function=luau_paths[issue.function]) for issue in issues]
     if standalone:
         rows = [replace(row, path=root + row.path[4:]) for row in rows]
         issues = [replace(issue, function=root + issue.function[4:]) for issue in issues]

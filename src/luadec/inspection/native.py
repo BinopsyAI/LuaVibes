@@ -185,7 +185,7 @@ def native(
         for r in rows:
             if isinstance(p, JitPrototype):
                 _jit(p, r, int(bool(chunk.header.dump_flags & FR2)))
-            elif not chunk.inspection_only:
+            elif not chunk.is_stack and not chunk.is_luau:
                 _puc(chunk, r, rows)
         _children(chunk, p, paths, by_id, rows)
     return doc

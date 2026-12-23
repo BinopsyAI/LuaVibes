@@ -59,7 +59,8 @@ def test_subtree_offsets(fixtures: Path, file: str) -> None:
         assert "function main.0 (" in ssa and "function main (" not in ssa
         for annotated in (False, True):
             result = reconstruct(c, function="0_0", annotate=annotated)
-            assert result.function == "main.0" and result.captures
+            assert result.function == "main.0"
+            assert len(result.captures) == len(c.main.children[0].upvalues)
             assert "return function(" in result.source
             assert result.source_map
             doc = result.source_map

@@ -501,6 +501,7 @@ class _Run:
                 timeout=a.verify_timeout,
                 table=table,
                 protected=outputs,
+                prefer_exact=a.strict,
             )
             receipt.update(check.as_dict())
             if check.compiler and a.verify_report:
@@ -775,7 +776,17 @@ def main(argv: list[str] | None = None) -> int:
         if args.scan or args.opcode_table or args.symbols:
             cli.error("--luau has no signature scan, opcode override or symbol import")
         if args.mode is None and not args.extract:
-            args.mode = "dis"
+            args.mode = (
+                "dec"
+                if (
+                    args.verify
+                    or args.verify_report
+                    or args.annotate
+                    or args.source_map
+                    or args.strict
+                )
+                else "dis"
+            )
     metadata = args.scan or args.mode == "info"
     args.verify = bool(args.verify or args.verify_report)
     dec = not metadata and (args.mode == "dec" or (args.mode is None and not args.extract))

@@ -22,7 +22,9 @@ def test_explicit_luau_cli(fixtures: Path, tmp_path: Path, capsys) -> None:
     assert main(["--luau", "--offset", "7", str(raw), "--json"]) == 0
     derived = json.loads(capsys.readouterr().out)
     assert derived["offset"] == 7 and derived["length"] == len(f.read_bytes())
-    assert main(["--luau", "--dec", str(f)]) == 1
+    assert main(["--luau", "--dec", str(f)]) == 0
+    assert "return make" in capsys.readouterr().out
+    assert main(["--luau", "--dec", str(fixtures / "luau/v100-class.luac")]) == 1
     assert "source recovery unavailable" in capsys.readouterr().err
     with pytest.raises(SystemExit):
         main(["--luau", "--scan", str(f)])

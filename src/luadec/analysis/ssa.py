@@ -157,6 +157,9 @@ def _propagate(p: Prototype, ssa: SSA, captured: set[int], header: Header | None
 
 def local_slots(p: Prototype) -> Iterator[tuple[int, Local]]:
     """Map debug records to stack slots using Lua's active-local ordering."""
+    if p.local_registers:
+        yield from zip(p.local_registers, p.locals, strict=True)
+        return
     active: list[int] = []
     for var in p.locals:
         active = [end for end in active if end > var.start]

@@ -235,11 +235,19 @@ class Lifter:
         bound = []
         references = []
         parameters: dict[str, str] = {}
-        for u in captures(self.p, self.code, i):
+        for pos, u in enumerate(captures(self.p, self.code, i)):
             if u.index is None:
                 self.fail("unbound upvalue")
             if not u.instack:
                 bound.append(self.up(u.index).text)
+            elif pos in self.p.value_captures.get(i.pc, ()) and u.index != i.a:
+                # VAL observes the current value even if the original register
+                # is later reused. The wrapper receives it exactly once.
+                value = self.reg(u.index).text
+                if value not in parameters:
+                    parameters[value] = self.names.allocate(self.names.regs[u.index] + "_value")
+                bound.append(parameters[value])
+                references.append(Expr("capture", value, reg=u.index, pc=i.pc))
             elif loop := self.names.loop_binding(i.pc, u.index):
                 bound.append(loop)
                 references.append(Expr("capture", loop, reg=u.index, pc=i.pc))
@@ -377,7 +385,7 @@ class Lifter:
         base = self.p.list_offsets.get(i.pc, base)
         if base < 0:
             self.fail("negative table index")
-        items = self.values(i.a + 1, i.b or -1)
+        items = self.values(self.p.list_starts.get(i.pc, i.a + 1), i.b or -1)
         return Statement("setlist", i.pc, (self.reg(i.a),), items, base, last=last)
 
     def for_loop(self, i: Instruction) -> Statement | None:
@@ -389,6 +397,10 @@ class Lifter:
             last = target - int(i.modern)
             if last <= i.pc or self.code[last].name != "FORLOOP" or self.code[last].a != a:
                 self.fail("unmatched FORPREP")
+            if self.p.loop_layout:
+                index, limit, step, slot = self.p.loop_layout
+                args = tuple(self.reg(a + k) for k in (index, limit, step))
+                return Statement("for", i.pc, (self.reg(a + slot, loop=True),), args, last)
             var = a + (2 if self.v == "5.5" else 3)
             return Statement("for", i.pc, (self.reg(var, loop=True),), self.regs(a, a + 3), last)
         call = self.code[target]
@@ -418,7 +430,7 @@ class Lifter:
             self.regs(a, a + (4 if i.modern else 3)),
             target,
         )
-        if self.v <= "5.3" and self.variant != "normalized":
+        if self.v <= "5.3" and self.variant not in ("normalized", "luau-ir"):
             self._legacy_iterator(loop, first, target)
         return loop
 

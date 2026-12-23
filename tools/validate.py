@@ -233,6 +233,7 @@ def source_hashes() -> dict[str, str]:
             "toolchains/legacy.json",
             "toolchains/luau.json",
             "tools/luau_fixture.cpp",
+            "tools/luau_behavior.cpp",
             "toolchains/references.json",
             "toolchains/dialects.json",
             "toolchains/MUSL-COPYRIGHT",

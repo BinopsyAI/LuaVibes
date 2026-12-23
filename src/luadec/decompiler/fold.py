@@ -96,6 +96,15 @@ class Folder:
         if len(matches) != 1 or not self._single_use(prev, reg, matches[0]):
             return False
         target = matches[0]
+        if value.kind not in ("reg", "literal") and any(
+            part.kind == "bin"
+            and part.text in ("and", "or")
+            and any(node is target for node in part.args[1].walk())
+            for expr in exprs
+            for part in expr.walk()
+        ):
+            # Both registers of a Luau AND/OR have already been evaluated.
+            return False
         if value.kind == "literal":
             # Folding a constant across a test or into a constant-only
             # operation lets the next compiler delete that entire operation.
