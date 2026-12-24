@@ -180,7 +180,9 @@ class Lowerer(RegisterBuilder[JitPrototype]):
         elif n in ("RET", "RET0", "RET1", "RETM"):
             self.emit("RETURN", a, {"RET0": 1, "RET1": 2, "RETM": 0}.get(n, d))
         elif n in ("LOOP", "ILOOP"):
-            # A trace hotness marker. Its jump field describes the region, not a transfer.
+            # Preserve the region for source navigation without adding a CFG edge.
+            if i.target is not None:
+                self.p.loop_hints.setdefault(len(self.p.code), []).append((i.pc, i.target))
             return
         elif n in ("JMP", "ISNEXT", "ITERL", "IITERL"):
             self.jump("JMP", i.target)

@@ -39,6 +39,8 @@ The [dialect guide](dialects.md) covers shebangs and LuaJIT. `load` parses one c
 
 The text listing follows the numeric conventions of each version. For Lua 5.1 through 5.3 a negative constant operand `-n` denotes `K[n-1]`. Lua 5.4 and 5.5 print the constant flag as `k` on applicable operands. The JSON dictionary also gives the decoded fields, resolved register reads and writes, constant indexes and upvalue indexes. Only fields used by that opcode are meaningful. Open calls and varargs have dynamic result counts. Their register sets conservatively cover the rest of the frame.
 
+For PUC-Lua and Luau, a range ending in `..top` has a runtime-dependent length. In JSON, `open_read_from` and `open_write_from` give the first register of each such range when present. The `reads` and `writes` arrays contain only addressable frame slots. For instance, `read R6, R7..top` identifies a function at R6 and a variable number of arguments starting at R7. See [LuaJIT listings](dialects.md#format-details) for fixed arguments followed by a separately encoded open tail.
+
 Constants retain byte strings, integers and floating-point values separately. JSON string constants include exact hexadecimal bytes, even for invalid UTF-8. Lua literals use fixed-width decimal escapes when needed, so the output remains valid in Lua 5.1. The decompiler makes single-result calls explicit where Lua would otherwise expand multiple results.
 
 See [inspection](inspection.md) for native block graphs, operand references, function selection, the difference report and the offline explorer. The [version guide](versions.md) covers Lua 5.0, older stack machines and Luau.

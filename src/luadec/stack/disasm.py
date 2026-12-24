@@ -8,7 +8,7 @@ from typing import Any
 from ..chunk.prototype import Chunk
 from ..disassembler import _constant, _text
 from ..errors import ChunkError, ReconstructionError
-from ..inspection.selection import raw_prefix, selected
+from ..inspection.selection import count_label, raw_prefix, selected
 from ..literals import literal
 from .frames import Frame, Step, frames
 from .model import Row, StackPrototype
@@ -143,7 +143,7 @@ def disassemble(
         lines.extend(
             [
                 "",
-                f"{path} <{src}:{p.line_defined}> ({len(p.rows)} instructions)",
+                f"{path} <{src}:{p.line_defined}> ({count_label(len(p.rows), 'instruction')})",
                 "    PC    byte  [line] instruction   operands",
             ]
         )

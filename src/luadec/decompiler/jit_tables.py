@@ -81,7 +81,14 @@ def place_constants(p: Prototype, pc: int, table: Expr, offset: int | None = Non
             # computed field keeps its position relative to every other one.
             before, constants = [], []
             for field in fields[:i]:
-                if field.kind == "pair" and field.pc < 0 and field.text:
+                if (
+                    field.kind == "pair"
+                    and field.pc < 0
+                    and (
+                        field.text
+                        or (field.args[0].kind == "literal" and field.args[0].text == "0")
+                    )
+                ):
                     constants.append(field)
                 else:
                     before.append(field)
@@ -91,7 +98,9 @@ def place_constants(p: Prototype, pc: int, table: Expr, offset: int | None = Non
     return table
 
 
-def positional(table: Expr, *, offset: int | None = None, capacity: int = 0) -> Expr | None:
+def positional(
+    table: Expr, *, offset: int | None = None, capacity: int = 0, template: bool = False
+) -> Expr | None:
     """Return a constructor with exactly 'offset' list fields before an open tail.
 
     The compiler puts constants in TDUP independently of source order. Keep
@@ -103,12 +112,16 @@ def positional(table: Expr, *, offset: int | None = None, capacity: int = 0) -> 
         return None
     if offset is not None and offset == sum(f.kind != "pair" for f in fields):
         return table
-    if offset is not None and not 0 <= offset <= len(fields) + 32:
+    # An actual TDUP array bounds the padding independently of any TSETM
+    # bias. Keep the expansion bounded even for a very large sparse dump.
+    limit = max(len(fields) + 32, min(capacity - 1, 2047))
+    if offset is not None and not 0 <= offset <= limit:
         # A sparse bias in a TSETM operand is not a request to print billions
         # of nils. Leave the isolated flush to the ordinary helper.
         return None
     numbered: dict[int, Expr] = {}
     ordered: list[tuple[int, Expr]] = []
+    extra: list[Expr] = []
     implicit = 0
     for field in fields:
         if field.kind != "pair":
@@ -127,10 +140,33 @@ def positional(table: Expr, *, offset: int | None = None, capacity: int = 0) -> 
                 return None
             index = int(key.text)
             if index == 0 or (offset is not None and index > offset):
+                if index > 0 and field.pc < 0 and (index < capacity or extra):
+                    # Delay outlying array keys and any following numeric
+                    # hash keys together, preserving their insertion order.
+                    extra.append(field)
+                else:
+                    ordered.append((0, field))
+                continue
+            if (
+                offset is not None
+                and field.pc >= 0
+                and index <= implicit
+                and index in numbered
+                and numbered[index].kind == "literal"
+                and item.kind != "literal"
+            ):
+                # Keep a runtime overwrite of an earlier template slot
+                # explicitly keyed and in its original evaluation order.
                 ordered.append((0, field))
                 continue
         if index in numbered or item.expand:
             return None
+        if field.kind == "pair" and field.pc >= 0:
+            # Positional syntax drops the key node, so retain its store
+            # alongside the instructions that computed the item.
+            first = item.span[0] if item.span else item.pc
+            if 0 <= first <= field.pc:
+                item = replace(item, span=(first, field.pc))
         numbered[index] = item
         if field.kind != "pair" or field.pc >= 0:
             ordered.append((index, field))
@@ -138,13 +174,18 @@ def positional(table: Expr, *, offset: int | None = None, capacity: int = 0) -> 
         if not numbered or len(numbered) == implicit or (not capacity and not implicit):
             return None
         offset = len(numbered)
-        if max(numbered) != offset or (
-            capacity and capacity not in (offset + 1, min(2047, max(3, offset + 1)))
-        ):
+        if max(numbered) != offset:
+            return None
+        if template:
+            # The writer trims trailing nils from TDUP. A contiguous
+            # sequence of dynamic stores can complete that shortened list.
+            if not 1 < capacity <= offset + 1:
+                return None
+        elif capacity and capacity not in (offset + 1, min(2047, max(3, offset + 1))):
             return None
     result: list[Expr] = []
     next_index = 1
-    nil = Expr("literal", "nil")
+    nil = Expr("literal", "nil", pc=table.pc)
     for index, field in ordered:
         if not index:
             result.append(field)
@@ -156,4 +197,48 @@ def positional(table: Expr, *, offset: int | None = None, capacity: int = 0) -> 
             result.append(numbered.get(next_index, nil))
             next_index += 1
     result.extend(numbered.get(i, nil) for i in range(next_index, offset + 1))
-    return replace(table, args=tuple(result))
+    return replace(table, args=(*result, *extra))
+
+
+def open_constructor(table: Expr, fields: list[Expr], tail: Expr, offset: int) -> Expr | None:
+    """Recognize a fixed prefix with a known width before an open tail."""
+    count = 0
+    keys: set[str] = set()
+    slots: set[int] = set()
+    for field in fields:
+        if field.kind != "pair":
+            if field.expand:
+                return None
+            count += 1
+            if field.kind == "literal" and field.pc == table.pc:
+                slots.add(count)
+            elif count > offset:
+                return None
+            continue
+        if field.text:
+            key = f'"{field.text}"'
+        elif field.args[0].kind == "literal":
+            key = field.args[0].text
+        else:
+            return None
+        if key in keys:
+            return None
+        keys.add(key)
+        if key.isdecimal() and len(key) <= 10:
+            index = int(key)
+            # Static zero and outlying keys do not advance the list.
+            if field.pc < 0 and not 1 <= index <= offset:
+                continue
+            if index in slots and field.pc >= 0 and field.args[-1].kind != "literal":
+                continue
+            if not count < index <= offset:
+                return None
+            count = index
+        elif not key.startswith('"'):
+            return None
+    # The TSETM offset fixes the list width. Gaps between dynamic
+    # stores and before the tail can therefore be restored as nils.
+    fixed = positional(replace(table, args=tuple(fields)), offset=offset)
+    if fixed is None:
+        return None
+    return replace(fixed, args=(*fixed.args, tail))

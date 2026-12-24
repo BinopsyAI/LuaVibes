@@ -140,7 +140,8 @@ def effects(p: Prototype, code: list[Instruction], i: Instruction) -> Effects:
         writes.append(a + var)
     elif i.version == "5.0" and n == "FORLOOP":
         reads.extend(span(a, 3))
-        writes.append(a)
+        # Lua 5.0 coerces the limit and step in place on the loop opcode.
+        writes.extend(span(a, 3))
     elif i.version == "5.0" and n == "TFORPREP":
         reads.extend((a, a + 1, a + 2))
         writes.extend((a, a + 1))

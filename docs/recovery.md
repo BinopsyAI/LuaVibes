@@ -72,6 +72,8 @@ The array `lines` has one entry per physical output line, including annotations,
 
 Long tables and argument lists can include additional `field` or `argument` rows. When an argument spans a short-circuit expression, follow its full instruction range to see the alternatives. For a nested call, that range can include the callee lookup, individual argument loads and the call itself. A table field can start at the instruction loading its key. Each inline closure keeps its own child map. A `guard` row represents generated control flow, so it carries no native PC. A table allocated before a short-circuit argument can be emitted later at its list fill. In that case `related_pcs` records the earlier allocation.
 
+A long concatenation may continue on `operand` rows. A `continuation` row can hold an operation following a callback or a table, such as a parent method call after a closing delimiter. These rows use the enclosing function's PCs. A LuaJIT table row can include both the template instruction and a later field write. Loop headers can refer to native `LOOP` markers, and a closing line can list multiple live back edges through `related_pcs`.
+
 A statement can combine multiple operations. The anchor and span aid navigation. They do not assign each output token to a unique instruction. Purely generated lines have no instruction offset. LuaJIT maps refer to the native dump, including when a single native instruction expanded into several internal operations.
 
 To look up line 4 in an error report, check the file hash first.

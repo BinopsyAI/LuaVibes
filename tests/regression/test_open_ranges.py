@@ -1,0 +1,143 @@
+"""Distinguish static frame slots from the runtime top."""
+
+from __future__ import annotations
+
+import pytest
+from build_luau import PROFILES
+from pattern_compilers import Compiler
+from targets import RELEASES
+
+from luadec import control_flow, disassemble, listing, reconstruct, references
+from luadec.luau.lower import lower as lower_luau
+
+COMPILERS = [
+    *(Compiler("target", pin[0], "strip") for pin in RELEASES.values()),
+    Compiler("legacy", "5.0.3", "strip"),
+    *(Compiler("luau", PROFILES[r][0], "O1g0c0", revision=r, options=(1, 0, 0)) for r in (3, 13)),
+]
+
+
+@pytest.fixture(params=COMPILERS, ids=lambda c: c.name)
+def compiler(request: pytest.FixtureRequest) -> Compiler:
+    c: Compiler = request.param
+    try:
+        c.provenance()
+    except (OSError, ValueError):
+        if c.family == "target":
+            raise
+        pytest.skip("optional compiler unavailable")
+    return c
+
+
+def test_dynamic_call_results_and_arguments(compiler: Compiler) -> None:
+    arg = "x" if compiler.family == "legacy" else "..."
+    chunk = compiler.compile(
+        f"local function run({arg}) return check(values({arg})) end "
+        "local t={1,run(2)} return run,t,run(1)"
+    )
+    text = disassemble(chunk)
+    seen = set()
+    for frame in listing(chunk)["functions"]:
+        for row in frame["instructions"]:
+            op, a = row["name"], row["a"]
+            read, write = None, None
+            if op in ("CALL", "TAILCALL") and row["b"] == 0:
+                read = a + 1
+            elif op == "RETURN" and row["b"] == 0:
+                read = a
+            elif op in ("SETLIST", "SETLISTO"):
+                read = row["b"] if compiler.revision else a + 1
+            if (
+                (op == "CALL" and row["c"] == 0)
+                or (op == "TAILCALL" and compiler.version <= "5.3")
+                or op in ("VARARG", "GETVARARGS")
+            ):
+                write = a
+            assert row.get("open_read_from") == read
+            assert row.get("open_write_from") == write
+            assert row["comment"].count("..top") == (read is not None) + (write is not None)
+            assert row["comment"] in text
+            if read is not None:
+                assert f"R{read}..top" in row["comment"]
+                seen.add(op)
+            if write is not None:
+                assert f"write R{write}..top" in row["comment"]
+                seen.add(op)
+            assert all(r < frame["stack"] for r in (*row["reads"], *row["writes"]))
+    assert {"CALL", "RETURN"} <= seen
+    assert ("SETLISTO" if compiler.family == "legacy" else "SETLIST") in seen
+    if compiler.family != "legacy":
+        assert ("GETVARARGS" if compiler.revision else "VARARG") in seen
+    if not compiler.revision:
+        assert "TAILCALL" in seen
+    closed = compiler.compile("local a=f(1) return a, 3")
+    assert "..top" not in disassemble(closed)
+
+
+def test_tailcall_result_path(compiler: Compiler) -> None:
+    raw = compiler.compile("return type(3)")
+    if compiler.revision:
+        assert all("c_return_pc" not in row for row in listing(raw)["functions"][0]["instructions"])
+        return
+    tail = next(
+        row for row in listing(raw)["functions"][0]["instructions"] if row["name"] == "TAILCALL"
+    )
+    after = tail["pc"] + 1
+    cfg = control_flow(raw)["functions"][0]
+    refs = references(raw)["functions"][0]["references"]
+    resumes = compiler.version <= "5.3"
+    assert tail.get("c_return_pc") == (after if resumes else None)
+    assert bool(tail["writes"]) == resumes
+    assert any(e["kind"] == "c-return" and e["target"] == after for e in cfg["edges"]) == resumes
+    assert any(r["role"] == "c-return" and r["target"] == f"PC{after}" for r in refs) == resumes
+    assert any(b["start_pc"] == after and b["reachable"] for b in cfg["blocks"]) == resumes
+
+
+def test_named_and_hidden_vararg_slots() -> None:
+    c = Compiler("target", RELEASES["5.5"][0], "debug")
+    for body in ("return items, ...", "return items[f]"):
+        original = c.compile(f"return function(f, ...items) {body} end")
+        ops = listing(original)["functions"][1]["instructions"]
+        assert ops[0]["name"] == "VARARGPREP" and ops[0]["writes"] == (1,)
+        if "items[f]" in body:
+            assert "nil placeholder" in ops[0]["comment"]
+            lookup = next(i for i in ops if i["name"] == "GETVARG")
+            assert lookup["b"] == 1 and lookup["reads"] == (0,)
+            assert "hidden varargs" in lookup["comment"]
+        else:
+            assert "vararg table" in ops[0]["comment"]
+        text = reconstruct(original).source
+        assert "...items" in text and "local items" not in text
+
+
+def test_legacy_for_coerces_limit_and_step() -> None:
+    c = Compiler("legacy", "5.0.3", "strip")
+    try:
+        c.provenance()
+    except ValueError:
+        pytest.skip("optional compiler unavailable")
+    original = c.compile('for i="3","9","2" do visit(i) end')
+    loop = next(
+        i for i in listing(original)["functions"][0]["instructions"] if i["name"] == "FORLOOP"
+    )
+    assert tuple(range(loop["a"], loop["a"] + 3)) == loop["reads"] == loop["writes"]
+
+
+@pytest.mark.parametrize("revision", [3, 14])
+def test_lowered_luau_lists_follow_their_source_slots(revision: int) -> None:
+    c = Compiler("luau", PROFILES[revision][0], "O1g0c0", revision=revision, options=(1, 0, 0))
+    try:
+        c.provenance()
+    except ValueError:
+        pytest.skip("optional Luau compiler")
+    raw = c.compile("local a,b=... local t={...} return b,t")
+    start = next(
+        i["b"] for i in listing(raw)["functions"][0]["instructions"] if i["name"] == "SETLIST"
+    )
+    op = next(
+        i
+        for i in listing(lower_luau(raw))["functions"][0]["instructions"]
+        if i["name"] == "SETLIST"
+    )
+    assert op["open_read_from"] == start
+    assert f"R{start}..top" in op["comment"]

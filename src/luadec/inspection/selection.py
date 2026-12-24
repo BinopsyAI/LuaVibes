@@ -15,6 +15,12 @@ _PATH = re.compile(rf"(?:main|proto{_INDEX})(?:\.{_INDEX})*")
 _NUMBERED = re.compile(rf"0(?:_{_INDEX})*")
 
 
+def count_label(value: int, noun: str) -> str:
+    if value != 1:
+        noun = "children" if noun == "child" else noun + "s"
+    return f"{value} {noun}"
+
+
 def resolve(chunk: Chunk, function: str | None = None) -> tuple[str, Prototype]:
     """Resolve a canonical path, a LuaDec number or a native Luau #id."""
     if function is None or function in ("main", "0"):
@@ -102,8 +108,8 @@ def function_text(info: dict[str, Any]) -> str:
             bounds += f"-{f['last_line']}"
         lines.append(
             f"{path}{label}  @ {f['code_offset']:#x}  lines {bounds}  "
-            f"{f['instructions']} instructions  {f['params']} params  {f['stack']} slots  "
-            f"{f['upvalues']} upvalues  {f['constants'] + f['objects']} constants  {f['children']} children"
+            f"{count_label(f['instructions'], 'instruction')}  {count_label(f['params'], 'param')}  {count_label(f['stack'], 'slot')}  "
+            f"{count_label(f['upvalues'], 'upvalue')}  {count_label(f['constants'] + f['objects'], 'constant')}  {count_label(f['children'], 'child')}"
         )
     return "\n".join(lines)
 

@@ -6,9 +6,9 @@ from dataclasses import asdict
 from typing import Any, cast
 
 from ..chunk.prototype import Chunk
-from ..disassembler import _constant, _registers, _text
+from ..disassembler import _constant, _register_comments, _registers, _text
 from ..errors import ChunkError
-from ..inspection.selection import raw_prefix, selected
+from ..inspection.selection import count_label, raw_prefix, selected
 from ..literals import literal
 from . import LuauChunk, LuauPrototype
 from .opcodes import Op, decode
@@ -71,10 +71,32 @@ def instruction(p: LuauPrototype, i: Op) -> dict[str, Any]:
     for reg in (*effects.reads, *effects.writes):
         if not 0 <= reg < p.stack:
             raise ChunkError(f"pc {i.pc + 1}: invalid Luau register R{reg}")
-    if effects.writes:
-        notes.append("write " + _registers(effects.writes))
-    if effects.reads:
+    spans = {}
+    call = fallback if fallback else i
+    if i.name in ("CALL", "CALLFB", "FASTCALL", "FASTPCALL") and not call.b:
+        spans["open_read_from"] = call.a + 1
+    elif i.name == "RETURN" and not i.b:
+        spans["open_read_from"] = i.a
+    elif i.name == "SETLIST" and not i.c:
+        spans["open_read_from"] = i.b
+    if (fallback or i.name in ("CALL", "CALLFB")) and not call.c:
+        spans["open_write_from"] = call.a
+    elif i.name == "GETVARARGS" and not i.b:
+        spans["open_write_from"] = i.a
+    base = i.a if i.name in ("CALL", "CALLFB", "SETLIST") else None
+    if i.name.startswith(("FORG", "FORN")):
+        spans["control_register"] = i.a + 2
+    if (count := i.iterator_result_count) is not None:
+        spans["result_count"] = count
+        notes.append(count_label(count, "result"))
+        if count == 1 and i.a + 4 in effects.writes:
+            spans["scratch_register"] = i.a + 4
+            notes.append(f"scratch R{i.a + 4}")
+    if i.name == "FORNPREP" or i.name.startswith("FORGPREP"):
+        notes.append("may write " + _registers(effects.writes))
         notes.append("read " + _registers(effects.reads))
+    else:
+        notes.extend(_register_comments(effects, spans, base))
     for k in effects.constants:
         if not 0 <= k < len(p.constants):
             raise ChunkError(f"pc {i.pc + 1}: invalid Luau constant K{k}")
@@ -120,6 +142,7 @@ def instruction(p: LuauPrototype, i: Op) -> dict[str, Any]:
         fallback_pc=fallback.pc + 1 if fallback else None,
         fastcall_base=fallback.a if fallback else None,
         **asdict(effects),
+        **spans,
         comment=", ".join(notes),
     )
 
@@ -212,9 +235,9 @@ def disassemble(
         lines.extend(
             [
                 "",
-                f"{f['path']} <{title}:{p.line_defined}> (#{p.index}, {len(p.code)} words)",
-                f"{p.params} params, {p.stack} slots, {len(p.upvalues)} upvalues, "
-                f"{len(p.locals)} locals, {len(p.constants)} constants, {len(p.children)} functions",
+                f"{f['path']} <{title}:{p.line_defined}> (#{p.index}, {count_label(len(p.code), 'word')})",
+                f"{count_label(p.params, 'param')}, {count_label(p.stack, 'slot')}, {count_label(len(p.upvalues), 'upvalue')}, "
+                f"{count_label(len(p.locals), 'local')}, {count_label(len(p.constants), 'constant')}, {count_label(len(p.children), 'function')}",
             ]
         )
         for row in f["instructions"]:

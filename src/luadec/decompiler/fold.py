@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from ..analysis import SSA
+from ..analysis import SSA, Value
 from ..chunk.prototype import Prototype
 from ..literals import global_identifier, identifier, literal
 from ..patterns.policy import Guidance
 from .ast import Expr, Statement, invert
-from .jit_tables import empty_arguments, place_constants, positional
+from .jit_tables import empty_arguments, open_constructor, place_constants, positional
 
 
 def _before(expr: Expr, target: Expr, volatile: set[str], delayed_method: bool) -> bool:
@@ -22,6 +22,10 @@ def _before(expr: Expr, target: Expr, volatile: set[str], delayed_method: bool) 
             # explicit argument, even when the receiver is a stable local.
             return False
         if any(node is target for node in part.walk()):
+            if index and expr.kind == "bin" and expr.text in ("and", "or"):
+                # A producer evaluated before a test cannot move to a
+                # conditional operand that the test may skip entirely.
+                return False
             return _before(part, target, volatile, delayed_method)
         if part.kind == "pair" and all(
             x.kind == "literal" or (x.kind == "reg" and x.text not in volatile) for x in part.args
@@ -185,8 +189,22 @@ class Folder:
                 if item.kind == "assign":
                     self.earlier_locals.update(v.text for v in item.lhs if v.kind == "reg")
                 self.global_prefix += 1
+        # FNEW records captures on the child. Lowering also inserts
+        # bookkeeping words for them, so this native two-word idiom can
+        # be longer than the zero-capture compiler pattern. A later
+        # capture of this slot cannot see an earlier temporary.
+        direct_jit = (
+            self.jit is not None
+            and value.kind == "function"
+            and self.ssa.cfg.code[prev.pc].name == "CLOSURE"
+            and self.ssa.cfg.code[s.pc].name == "SETGLOBAL"
+            and prev.last == s.pc - 1
+            and (prev.pc < prev.last or reg in self.first_capture)
+            and not self.observed(target, s.pc)
+            and edge not in self.guidance.retain
+        )
         if (
-            edge in self.guidance.declarations
+            (edge in self.guidance.declarations or direct_jit)
             and value.kind == "function"
             and s.kind == "store"
             and s.lhs[0].kind == "name"
@@ -196,7 +214,8 @@ class Folder:
             # The slot is neither captured as a local nor subsequently read.
             s.kind = "definition"
             s.rhs = prev.rhs
-            self.guidance.record(target.pc, "function-declaration")
+            if edge in self.guidance.declarations:
+                self.guidance.record(target.pc, "function-declaration")
             return True
         if edge in self.guidance.retain:
             self.guidance.record(self.guidance.retain[edge], "retain-binding")
@@ -346,7 +365,6 @@ class Folder:
                 and target.text not in self.earlier_locals
                 and self.ssa.cfg.code[s.pc].name == "SETGLOBAL"
                 and self.ssa.cfg.code[s.pc].version == "5.1"
-                and not self.jit
                 and not self.delayed_method
                 and (
                     value.kind == "table"
@@ -395,7 +413,6 @@ class Folder:
                     value.kind == "name"
                     and self.ssa.cfg.code[prev.pc].name == "GETGLOBAL"
                     and self.ssa.cfg.code[prev.pc].version == "5.1"
-                    and not self.jit
                     and not self.delayed_method
                     and s.lhs[0].kind == "field"
                     and s.lhs[0].args[0] is target
@@ -545,8 +562,8 @@ class Folder:
                     name = field.text
                 else:
                     return False
-                converted = Expr(
-                    "method", name, (field.args[0], *call.args[2:]), expand=call.expand
+                converted = replace(
+                    call, kind="method", text=name, args=(field.args[0], *call.args[2:])
                 )
                 s.rhs = tuple(e.substitute(call, converted) for e in s.rhs)
                 return True
@@ -574,7 +591,14 @@ class Folder:
                     # leading holes and the original array storage when a
                     # sparse table can have several valid length boundaries.
                     if pc in self.jit.templates:
-                        return positional(table, offset=hint.capacity - 1) or table
+                        if len(table.args) >= hint.capacity:
+                            dense = positional(table, capacity=hint.capacity, template=True)
+                            if dense is not None:
+                                return dense
+                        return (
+                            positional(table, offset=hint.capacity - 1, capacity=hint.capacity)
+                            or table
+                        )
                     return positional(table, capacity=hint.capacity) or table
         return table
 
@@ -625,6 +649,10 @@ class Folder:
                 owner = self.ssa.reads[s.pc].get(reg)
                 if owner is None or self.jit_starts.get(owner, s.pc + 1) <= s.pc:
                     return False
+                if key is None and self.reserved_keys.get(prev.pc):
+                    # Even an uninitialized reserved name can overlap an
+                    # unknown index. Keep the ordered assignment explicit.
+                    return False
                 if key is not None and key.startswith('"'):
                     if key not in self.reserved_keys.get(prev.pc, {}) and (
                         prev.pc not in self.empty_arguments or s.rhs[0].kind == "literal"
@@ -644,7 +672,9 @@ class Folder:
                 return False
             if self.jit and s.dest is not None:
                 table = place_constants(self.jit, prev.pc, table, s.dest)
-                positioned = positional(table, offset=s.dest)
+                hint = self.jit.jit_tables.get(prev.pc)
+                capacity = hint.capacity if hint and prev.pc in self.jit.templates else 0
+                positioned = positional(table, offset=s.dest, capacity=capacity)
                 if positioned is None:
                     return False
                 table = positioned
@@ -859,6 +889,30 @@ class Folder:
                 return False
         return True
 
+    @staticmethod
+    def _literal_argument(arm: Statement) -> Statement | None:
+        """Recognize condition and a or b only when the first literal is truthy."""
+        if arm.kind != "if" or len(arm.body) != 1 or len(arm.other) != 1:
+            return None
+        yes, no = arm.body[0], arm.other[0]
+        if (
+            any(
+                s.kind != "assign"
+                or len(s.lhs) != 1
+                or len(s.rhs) != 1
+                or s.lhs[0].kind != "reg"
+                or s.rhs[0].kind != "literal"
+                for s in (yes, no)
+            )
+            or yes.lhs[0].text != no.lhs[0].text
+            or yes.lhs[0].reg != no.lhs[0].reg
+            or yes.rhs[0].text in ("nil", "false")
+        ):
+            return None
+        first = Expr("bin", "and", (arm.rhs[0], yes.rhs[0]))
+        value = Expr("bin", "or", (first, no.rhs[0]))
+        return replace(no, rhs=(value,), start=arm.start, last=max(yes.last, no.last))
+
     def guarded_calls(self, items: list[Statement]) -> None:
         """Retry calls after their short-circuit arguments have been structured."""
         if self.stack_version or self.delayed_method:
@@ -869,6 +923,10 @@ class Folder:
                 self.guarded_calls(stmt.body)
             if stmt.other:
                 self.guarded_calls(stmt.other)
+            arm = output[-1] if self.jit and output else None
+            choice = self._literal_argument(arm) if arm else None
+            if choice:
+                output[-1] = choice
             if (
                 len(output) >= (3 if self.jit else 2)
                 and stmt.kind in ("return", "call", "assign")
@@ -884,8 +942,311 @@ class Folder:
                 and len(stmt.rhs[0].args) > 1
             ):
                 self._guarded_arguments(output, stmt)
+            # Keep the original arms unless the call proved that the phi
+            # feeds just this argument with no intervening source use.
+            if arm and choice and output and output[-1] is choice:
+                output[-1] = arm
+            if self.jit and self.reserved_keys and self._reserved_field(output, stmt):
+                continue
             output.append(stmt)
         items[:] = output
+
+    def _reserved_field(self, output: list[Statement], store: Statement) -> bool:
+        """Join a deferred LuaJIT field only while its template remains private."""
+        if not output or store.kind != "assign" or len(store.lhs) != 1 or len(store.rhs) != 1:
+            return False
+        left = store.lhs[0]
+        if left.kind not in ("field", "index") or self.ssa.cfg.code[store.pc].name != "SETTABLE":
+            return False
+        key = _key(left)
+        base = left.args[0]
+        reg = base.reg
+        if (
+            not key
+            or not key.startswith('"')
+            or reg < 0
+            or self.observed(base, store.pc)
+            or "[" in base.text
+        ):
+            return False
+        owner = self.ssa.reads[store.pc].get(reg)
+        if owner is None or self.jit_starts.get(owner, store.pc + 1) <= store.pc:
+            return False
+        start = self.ssa.lifetimes[owner][0]
+        if key not in self.reserved_keys.get(start, {}):
+            return False
+        after = output[-1]
+        tmp = None if after.pc == start else after
+        if tmp and len(output) < 2:
+            return False
+        init = output[-2] if tmp else after
+        if (
+            init.kind != "assign"
+            or init.pc != start
+            or len(init.lhs) != 1
+            or init.lhs[0].text != base.text
+            or len(init.rhs) != 1
+            or init.rhs[0].kind != "table"
+            or self.ssa.writes[start].get(reg) != owner
+        ):
+            return False
+        table = init.rhs[0]
+        if any(f.expand for f in table.args):
+            return False
+        value = store.rhs[0].single()
+        if tmp:
+            inlined = self.inline_temporary(tmp, store, value)
+            if inlined is None:
+                return False
+            value = inlined
+        if any(e.reg == reg for e in value.walk()):
+            return False
+        # A TDUP can contain a nil reservation with no later initializer.
+        # Replace only this specific key, keeping all other placeholders.
+        fields = []
+        writes = set()
+        removed = False
+        for f in table.args:
+            if f.kind == "pair":
+                current = _key(f)
+                if f.pc >= 0 and current is None:
+                    # A computed key can alias the reservation. Moving a
+                    # later literal into TDUP would put it before that store.
+                    return False
+                if current == key:
+                    if removed or f.pc >= 0 or f.args[-1] != Expr("literal", "nil"):
+                        return False
+                    removed = True
+                    continue
+                if f.pc >= 0:
+                    writes.add(f.pc)
+            fields.append(f)
+        if not removed or any(pc < store.pc and pc not in writes for pc in self.ssa.uses[owner]):
+            return False
+        if not self._private_fill(start, store.pc, reg):
+            return False
+        pair = Expr(
+            "pair",
+            left.text,
+            (*left.args[1:], value),
+            pc=store.pc,
+            span=(tmp.start if tmp else store.start, store.last),
+        )
+        init.rhs = (replace(table, args=(*fields, pair)),)
+        init.last = store.last
+        if tmp:
+            output.pop()
+        return True
+
+    def inline_temporary(self, tmp: Statement, store: Statement, value: Expr) -> Expr | None:
+        """Consume a single-use producer or the closed phi of one lazy value."""
+        if (
+            tmp.kind != "assign"
+            or len(tmp.lhs) != 1
+            or len(tmp.rhs) != 1
+            or tmp.last + 1 != store.start
+            or tmp.lhs[0].kind != "reg"
+            or tmp.lhs[0].text in self.local_names
+        ):
+            return None
+        dest = tmp.lhs[0]
+        refs = [v for v in value.walk() if v.reg == dest.reg]
+        if len(refs) != 1 or refs[0].text != dest.text or refs[0].kind != "reg":
+            return None
+        ref = refs[0]
+        producer = tmp.rhs[0]
+        if producer.kind == "name" or (producer.kind == "reg" and producer.text in self.captured):
+            # A temporary can snapshot a mutable binding before evaluating
+            # a key or the opposite operand. Retain that read order.
+            if any(
+                e.kind in ("index", "bin", "pair")
+                and len(e.args) == 2
+                and e.args[0] is ref
+                and e.args[1].kind not in ("reg", "literal")
+                for e in value.walk()
+            ):
+                return None
+        if (
+            ref.pc < 0
+            or self.observed(ref, ref.pc)
+            or (tmp.pc, ref.pc) in self.guidance.retain
+            or not _before(value, ref, self.captured, self.delayed_method)
+        ):
+            return None
+        phi = self.ssa.phis.get(store.start, {}).get(ref.reg)
+        if phi:
+            if (
+                tmp.rhs[0].kind != "bin"
+                or tmp.rhs[0].text not in ("and", "or")
+                or self.ssa.reads[ref.pc].get(ref.reg) != phi.value
+                or self.ssa.uses.get(phi.value) != [ref.pc]
+                or not all(
+                    tmp.start < self.ssa.cfg.blocks[p].stop <= store.start for p in phi.incoming
+                )
+            ):
+                return None
+        elif store.start in self.targets or not self._single_use(tmp, ref.reg, ref):
+            return None
+        return value.substitute(ref, _single_value(tmp))
+
+    def join_open_tables(self, items: list[Statement], helper: str) -> bool:
+        """Retry LuaJIT list tails after short-circuit expressions take shape.
+
+        Return whether any open store still needs the generic helper.
+        """
+        keep = False
+        output: list[Statement] = []
+        for stmt in items:
+            if stmt.body:
+                keep |= self.join_open_tables(stmt.body, helper)
+            if stmt.other:
+                keep |= self.join_open_tables(stmt.other, helper)
+            if (
+                stmt.kind == "call"
+                and stmt.rhs[0].kind == "call"
+                and stmt.rhs[0].args[0] == Expr("name", helper)
+            ):
+                keep |= not self._open_table(output, stmt)
+            output.append(stmt)
+        items[:] = output
+        return keep
+
+    def _list_fields(self, pending: list[Statement], base: Expr, owner: Value) -> list[Expr] | None:
+        """Read consecutive stores, optionally preceded by one private producer."""
+        fields = []
+        tmp = None
+        for store in pending:
+            if store.kind != "assign" or len(store.lhs) != 1 or len(store.rhs) != 1:
+                return None
+            left = store.lhs[0]
+            if left.kind == "reg" and tmp is None:
+                tmp = store
+                continue
+            if (
+                left.kind not in ("field", "index")
+                or left.args[0].text != base.text
+                or left.args[0].reg != base.reg
+                or self.ssa.reads[store.pc].get(base.reg) != owner
+                or self.ssa.cfg.code[store.pc].name != "SETTABLE"
+            ):
+                return None
+            value = store.rhs[0]
+            if tmp is not None:
+                if value.kind != "reg":
+                    return None
+                inlined = self.inline_temporary(tmp, store, value)
+                if inlined is None:
+                    return None
+                value, tmp = inlined, None
+            fields.append(Expr("pair", left.text, (*left.args[1:], value.single()), pc=store.pc))
+        return fields if tmp is None else None
+
+    def _open_tail(self, pending: list[Statement], tail_call: Statement) -> None:
+        """Fold the producer without closing the final result list."""
+        tail = tail_call.rhs[0]
+        if tail.kind == "call":
+            self._guarded_arguments(pending, tail_call)
+            tail = tail_call.rhs[0]
+            if pending and tail.args[0].kind == "reg":
+                prev = pending[-1]
+                ref = tail.args[0]
+                if (
+                    prev.kind == "assign"
+                    and len(prev.lhs) == len(prev.rhs) == 1
+                    and prev.lhs[0].text == ref.text
+                    and prev.lhs[0].reg == ref.reg
+                    and prev.last + 1 == tail_call.start
+                    and ref.text not in self.local_names
+                    and (prev.pc, ref.pc) not in self.guidance.retain
+                    and self._single_use(prev, ref.reg, ref)
+                ):
+                    tail = replace(tail, args=(_single_value(prev), *tail.args[1:]))
+                    tail_call.start = pending.pop().start
+                    tail_call.rhs = (tail,)
+
+    def _open_table(self, output: list[Statement], stmt: Statement) -> bool:
+        args = stmt.rhs[0].args
+        if len(args) != 4 or not args[-1].expand or not args[2].text.isdecimal():
+            return False
+        base, offset, tail = args[1], int(args[2].text), args[3]
+        reg = base.reg
+        if base.kind != "reg" or reg < 0 or self.observed(base, stmt.pc) or "[" in base.text:
+            return False
+        owner = self.ssa.reads[stmt.pc].get(reg)
+        if not owner or not owner[1]:
+            return False
+        start = self.ssa.lifetimes[owner][0]
+        if self.ssa.cfg.code[start].name != "NEWTABLE" or start >= stmt.pc:
+            return False
+        at = len(output) - 1
+        while at >= 0 and output[at].pc > start:
+            at -= 1
+        if at < 0:
+            return False
+        init = output[at]
+        if (
+            init.pc != start
+            or init.kind != "assign"
+            or len(init.lhs) != 1
+            or len(init.rhs) != 1
+            or init.lhs[0].text != base.text
+            or init.rhs[0].kind != "table"
+            or self.ssa.writes[start].get(reg) != owner
+            or not self._private_fill(start, stmt.pc, reg)
+        ):
+            return False
+
+        # Work on a private prefix. No actual statement is removed on a failed match.
+        pending = [self._literal_argument(op) or op for op in output[at + 1 :]]
+        tail_call = replace(stmt, rhs=(tail,))
+        self._open_tail(pending, tail_call)
+        tail = tail_call.rhs[0]
+        table = init.rhs[0]
+        fields = list(table.args)
+        writes = {v.pc for v in fields if v.kind == "pair" and v.pc >= 0}
+        delayed: Statement | None = None
+        if pending and pending[0].kind == "if":
+            # A conditional may compute one later element. Moving an
+            # earlier *read* is only safe for an invariant uncaptured slot
+            # or literal. Never move an effect across the test.
+            branch = pending.pop(0)
+            if any(t.kind not in ("if", "assign") for t in branch.walk()):
+                return False
+            for field in fields:
+                for part in field.walk():
+                    if part.kind == "pair" or part.kind == "literal":
+                        continue
+                    if (
+                        part.kind != "reg"
+                        or part.text in self.captured
+                        or "[" in part.text
+                        or any(part.reg in row for row in self.ssa.writes[start + 1 : stmt.pc])
+                    ):
+                        return False
+            delayed = branch
+        stores = self._list_fields(pending, base, owner)
+        if stores is None:
+            return False
+        fields.extend(stores)
+        writes.update(field.pc for field in stores)
+        # Every use before the final open store must be one of these
+        # writes. An alias, capture, or a computed key requires the helper.
+        if any(pc < stmt.pc and pc not in writes for pc in self.ssa.uses[owner]) or any(
+            part.reg == reg for x in (*fields, tail) for part in x.walk()
+        ):
+            return False
+        result = open_constructor(table, fields, tail, offset)
+        if result is None:
+            return False
+        stmt.kind, stmt.lhs, stmt.rhs = "assign", init.lhs, (result,)
+        if delayed is not None:
+            stmt.start = pending[0].start if pending else tail_call.start
+            self.delayed_tables[init.pc] = tuple(range(init.pc, init.last + 1))
+            output[at:] = [delayed]
+        else:
+            stmt.start = init.start
+            del output[at:]
+        return True
 
     def _guarded_arguments(self, output: list[Statement], stmt: Statement) -> None:
         """Inline the ordered prefix of one call, including merged arguments."""

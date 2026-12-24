@@ -121,7 +121,7 @@ These checks cannot recover original names from stripped programs or prove seman
 
 The [edge-case walkthrough](edge-cases.md) identifies individual instruction sequences, expected outputs and failure modes.
 
-After running the build and release checks above, `python tools/make_edge_pack.py` assembles `dist/luadec-0.5.0-edge-cases.zip`. It pairs each compiled input with a source fixture, an instruction listing, recovered Lua and the output of the original program. It verifies those outputs against the recompiled source before packaging. Its TSV index maps each case name to its directory and records compiler configuration, byte order, format, size and SHA-256.
+After running the build and release checks above, `python tools/make_edge_pack.py` assembles `dist/luadec-0.5.1-edge-cases.zip`. It pairs each compiled input with a source fixture, an instruction listing, recovered Lua and the output of the original program. It verifies those outputs against the recompiled source before packaging. Its TSV index maps each case name to its directory and records compiler configuration, byte order, format, size and SHA-256.
 
 The collection uses 30 x86-64 Lua releases, 30 additional PUC-Lua architecture/version combinations, seven LuaJIT configurations, two LNUM layouts and one synthetic compact header. The count is per producer and debug setting. Multiple compilers can emit identical bytes. The source comes from reviewed fixtures and fixed generators. No external firmware is included.
 

@@ -324,6 +324,11 @@ def _declarations(
         separate,
     )
     if top:
+        if lift.folder.jit and not lift.p.locals:
+            # Preserve the numeric order of hoisted stripped registers
+            # even when --infer-names replaces one of the placeholders.
+            order = {name: n for n, name in enumerate(lift.names.regs)}
+            top.sort(key=lambda name: order.get(name, len(order)))
         prelude.extend(_local_lines(top))
     _restore_placeholders(items, lift)
     return prelude
@@ -660,6 +665,10 @@ def _reconstruct(
             else {}
         )
         for reg, (suggestion, _, _) in proposals.items():
+            # LuaJIT predicts specialized generic iteration by *spelling*.
+            # Never turn a guessed local or upvalue into an ISNEXT trigger.
+            if original.is_jit and suggestion in ("pairs", "next"):
+                suggestion += "_value"
             proposed = names.allocate(suggestion, avoid=global_keys)
             names.declaration_order[proposed] = names.regs[reg]
             names.regs[reg] = proposed
@@ -684,8 +693,6 @@ def _reconstruct(
         origin_path = luau_paths.get(path, root + path[4:])
         decisions.extend(lift.guidance.evidence(p, origin_path))
         rejected.extend(m.evidence(p, origin_path) for m in lift.guidance.conflicts)
-        if lift.helper:
-            helpers.add(path)
         wrapped.update(f"{path}.{n}" for n in lift.wrapped_children)
         for pc in lift.folder.falsy_tests:
             issues.append(
@@ -725,6 +732,8 @@ def _reconstruct(
             lift.code,
             dead,
             allocate=names.allocate,
+            native_pcs=p.native_pcs,
+            loop_hints=p.loop_hints,
             rotated_while=version == "5.0" or p.stack_version in ("3.1", "3.2"),
         )
         items = struct.run()
@@ -737,6 +746,11 @@ def _reconstruct(
             jit_dead=dead if original.is_jit else frozenset(),
         )
         lift.folder.guarded_calls(items)
+        if lift.helper and lift.folder.jit and not lift.compact:
+            if not lift.folder.join_open_tables(items, lift.helper):
+                lift.helper = None
+        if lift.helper:
+            helpers.add(path)
         if p.stack_version:
             from ..stack.source import fold_guards
 

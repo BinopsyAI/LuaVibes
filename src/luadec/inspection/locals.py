@@ -121,7 +121,9 @@ def lifetimes(
                 definition_pc=native_pc(p, definition) + 1 if definition is not None else None,
                 start_pc=min(pcs),
                 end_pc=max(pcs),
-                uses=pcs[2:],
+                # Dominator traversal visits sibling blocks out of order.
+                # Keep repeated uses on a single PC in the public view.
+                uses=sorted(pcs[2:]),
             )
             if value in info.constants:
                 fact["constant"] = _constant(info.constants[value], chunk.version)

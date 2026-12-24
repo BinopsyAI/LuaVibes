@@ -95,6 +95,7 @@ class Op:
     word: int
     name: str
     aux: int | None = None
+    revision: int | None = None
 
     @property
     def a(self) -> int:
@@ -163,7 +164,16 @@ class Op:
         pc = self.pc + 1 + self.c
         if pc >= len(p.code) or (p.code[pc] & 255) != NAMES.index("CALL"):
             raise ChunkError(f"pc {self.pc + 1}: missing Luau fallback CALL")
-        return Op(pc, p.code[pc], "CALL")
+        return Op(pc, p.code[pc], "CALL", revision=self.revision)
+
+    @property
+    def iterator_result_count(self) -> int | None:
+        """Generic loop result slots encoded in AUX or implicit in the older opcodes."""
+        if self.name == "FORGLOOP":
+            return (self.aux or 0) & 255
+        if self.name in ("FORGLOOP_INEXT", "FORGLOOP_NEXT"):
+            return 2
+        return None
 
     def effects(self, p: LuauPrototype) -> Effects:
         n, a, b, c, d, aux = self.name, self.a, self.b, self.c, self.d, self.aux or 0
@@ -239,14 +249,29 @@ class Op:
             writes.append(a)
         elif n in ("FORNPREP", "FORNLOOP"):
             reads.extend(range(a, a + 3))
-            if n == "FORNLOOP":
+            if n == "FORNPREP":
+                # Numeric conversion can replace the limit, step and index in place.
+                writes.extend(range(a, a + 3))
+            else:
                 writes.append(a + 2)
-        elif n.startswith("FORGLOOP"):
+        elif (count := self.iterator_result_count) is not None:
             reads.extend(range(a, a + 3))
-            count = aux & 255 if n == "FORGLOOP" else 2
             writes.extend(range(a + 2, a + 3 + count))
+            # Revision 1 only has fast paths in the fixed two-result variants.
+            # Later table traversal copies a value even for a key-only loop.
+            if self.revision != 1 and count == 1 and a + 4 < p.stack:
+                writes.append(a + 4)
         elif n.startswith("FORGPREP"):
             reads.extend(range(a, a + 3))
+            if n == "FORGPREP":
+                # A table or __iter can replace the generator, state and index.
+                writes.extend(range(a, a + 3))
+            else:
+                # The specialized path keeps the table. Starting in revision 2
+                # it also clears the generator to mark built-in iteration.
+                if self.revision != 1:
+                    writes.append(a)
+                writes.append(a + 2)
         elif n in ("FASTCALL1", "FASTCALL2", "FASTCALL2K", "FASTCALL3"):
             reads.append(b)
             if n in ("FASTCALL2", "FASTCALL3"):
@@ -282,9 +307,9 @@ def decode(p: LuauPrototype, revision: int) -> Iterator[Op]:
         if name in AUX:
             if pc + 1 >= len(p.code):
                 raise ChunkError(f"pc {pc + 1}: missing Luau AUX word")
-            yield Op(pc, word, name, p.code[pc + 1])
+            yield Op(pc, word, name, p.code[pc + 1], revision)
             pc += 1
-            yield Op(pc, p.code[pc], "AUX")
+            yield Op(pc, p.code[pc], "AUX", revision=revision)
         else:
-            yield Op(pc, word, name)
+            yield Op(pc, word, name, revision=revision)
         pc += 1

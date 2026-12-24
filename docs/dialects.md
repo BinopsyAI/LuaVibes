@@ -41,9 +41,13 @@ The disassembler shows the function register, fixed argument range, open tail an
 
 `LOOP` and `ILOOP` mark a region. Their JSON rows report `region_end` and have no branch `target`. The assembly representation keeps the encoded displacement. A `TSETM` row shows the table register, the first destination index and the register holding the first value. Closure captures are displayed in the child's upvalue order.
 
+A long string preview ends at an escape boundary and reports the full byte count. The constant pool and JSON hex value retain every byte. For specialized iteration, `ISNEXT` initializes an internal control slot and `ITERN` can advance it. A key-only loop can also write a value to an in-frame scratch slot. Inspect `control_register`, `scratch_register` and `result_count` separately. A generic iterator uses the copy on `ITERL`.
+
 LuaJIT method recovery checks the definition read by both the receiver copy and field lookup. It also checks the two call operands, register lifetimes and the FR1 or FR2 argument position. A long constant pool can require `KSTR` followed by `TGETV` in place of `TGETS`. Both forms can recover `Build():render(Input()):finish(...)`. An ordinary `t.render(t, ...)` can observe a different receiver after an effectful lookup, so LuaDec keeps its original operation order.
 
 A literal can be split among a template, individual field stores and an open result list. LuaDec uses the template's pool position as a clue to where the constant fields belong and reads the list offset from `TSETM`. The compiler can discard the placement of isolated `nil` entries and the order of unrelated constant fields. Where that information is ambiguous, equivalent source can produce a different pool layout. LuaDec preserves the order of dynamic expressions. Conflicting keys or very sparse positions can still require separate assignments or a helper.
+
+An open list can include explicit keys and a variable number of final values. The `TSETM` offset gives the number of preceding positions, including holes. LuaDec keeps runtime writes in order if a computed index could alias a reserved field. It folds a final call or vararg expression only when it can account for the table's earlier uses. This avoids extra lookups of `select` in ordinary constructors.
 
 When a table has holes, several boundaries may be valid for `#t`. A LuaJIT dump can lose information about the original allocation. On the pinned builds, `local t={1,nil,4,x=2} print(#t)` can print 1 when parsed from source and 3 after an ordinary dump and reload. Compare two serialized programs when checking the recovered bytecode. No tool can infer the discarded allocation from identical dumps.
 

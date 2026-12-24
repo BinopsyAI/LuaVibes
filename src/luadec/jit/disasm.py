@@ -7,8 +7,8 @@ from typing import Any
 
 from ..chunk.prototype import Chunk, Constant
 from ..errors import ChunkError
-from ..inspection.selection import raw_prefix, selected
-from ..literals import literal
+from ..inspection.selection import count_label, raw_prefix, selected
+from ..literals import literal, string_preview
 from .effects import effects
 from .opcodes import OBJECTS, PRIMITIVES, Op, check, decode
 from .reader import CData, Child, JitPrototype, Table
@@ -82,10 +82,24 @@ def _description(p: JitPrototype, i: Op, row: dict[str, Any]) -> str:
         return text
     if "fixed_returns" in row:
         return "return " + _values(a, row["fixed_returns"], row["open_returns"])
+    if n == "ISNEXT" and "control_register" in row:
+        return (
+            f"test R{a - 3} for next, table R{a - 2}, control R{a - 1}, "
+            f"on success initialize R{a - 1}, otherwise use generic iteration"
+        )
     if n in ("ITERC", "ITERN"):
-        return f"iterator R{a - 3}, args R{a - 2}, R{a - 1}, results " + _range(
+        text = f"iterator R{a - 3}, args R{a - 2}, R{a - 1}, results " + _range(
             a, row["result_count"]
         )
+        if "control_register" in row:
+            text += f", specialized next updates R{a - 1} and uses the following loop offset"
+            if "scratch_register" in row:
+                text += f", scratch R{a + 1}"
+        return text
+    if n in ("ITERL", "IITERL") and a:
+        return f"generic path: if R{a} is not nil, copy it to R{a - 1} and loop"
+    if n == "UCLO":
+        return f"close upvalues from R{a}, jump to pc {row['target']}"
     if n == "VARG":
         return "varargs to " + _range(a, row["result_count"])
     if n == "TSETM":
@@ -107,11 +121,12 @@ def _description(p: JitPrototype, i: Op, row: dict[str, Any]) -> str:
             details.append(f"U{index}" + ("=" + _quote(uv.name) if uv.name else ""))
         elif mode in OBJECTS:
             item = p.objects[index]
-            text = (
-                f"table ({len(item.array)} array slots, {len(item.pairs)} fields)"
-                if isinstance(item, Table)
-                else _object(item)[:180]
-            )
+            if isinstance(item, Table):
+                text = f"table ({count_label(len(item.array), 'array slot')}, {count_label(len(item.pairs), 'field')})"
+            elif isinstance(item, bytes):
+                text = string_preview(item)
+            else:
+                text = _object(item)
             details.append(f"GC{index}={text}")
         elif mode == "num":
             details.append(f"K{index}=" + _quote(p.constants[index]))
@@ -199,9 +214,9 @@ def disassemble(
         lines.extend(
             [
                 "",
-                f"{path} <{source}:{p.line_defined},{p.last_line}> ({len(p.code)} instructions)",
-                f"{p.params} params, {p.stack} slots, {len(p.upvalues)} upvalues, "
-                f"{len(p.locals)} locals, {len(p.constants)} numbers, {len(p.objects)} GC constants",
+                f"{path} <{source}:{p.line_defined},{p.last_line}> ({count_label(len(p.code), 'instruction')})",
+                f"{count_label(p.params, 'param')}, {count_label(p.stack, 'slot')}, {count_label(len(p.upvalues), 'upvalue')}, "
+                f"{count_label(len(p.locals), 'local')}, {count_label(len(p.constants), 'number')}, {count_label(len(p.objects), 'GC constant')}",
             ]
         )
         for i in decode(p, chunk.version):

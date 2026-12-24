@@ -25,6 +25,24 @@ _ESCAPES = {
 _BYTES = tuple(_ESCAPES.get(b, chr(b) if 32 <= b <= 126 else f"\\{b:03d}") for b in range(256))
 
 
+def string_preview(value: bytes) -> str:
+    """Render a bounded LuaJIT string comment without splitting an escape."""
+    if len(value) <= 178:
+        text = literal(value, "5.1")
+        if len(text) <= 180:
+            return text
+    suffix = f"... ({len(value)} bytes)"
+    remaining = 180 - 2 - len(suffix)
+    parts = []
+    for byte in value:
+        escaped = _BYTES[byte]
+        if len(escaped) > remaining:
+            break
+        parts.append(escaped)
+        remaining -= len(escaped)
+    return '"' + "".join(parts) + '"' + suffix
+
+
 def identifier(value: bytes | None) -> str | None:
     if value and re.fullmatch(rb"[a-zA-Z_][a-zA-Z_0-9]*", value):
         text = value.decode("ascii")

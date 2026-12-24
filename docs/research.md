@@ -4,7 +4,7 @@ The [snapshot catalog](research/catalog.json) records 446 public downloads from 
 
 ## Search the local catalog
 
-Open `luadec-0.5.0-research.html` from the release bundle or build it from the source tree.
+Open `luadec-0.5.1-research.html` from the release bundle or build it from the source tree.
 
 ```sh
 python tools/research_catalog.py --html research.html

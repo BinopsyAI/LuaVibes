@@ -16,6 +16,8 @@ def transfers(row: Record, after: int) -> list[tuple[str, int]]:
     flow, pc = row["flow"], row["pc"]
     if flow == "return":
         return []
+    if flow == "tailcall":
+        return [("c-return", row["c_return_pc"])]
     if flow == "test":
         return [("execute-next", pc + 1), ("skip-next", pc + 2)]
     if flow == "arithmetic":

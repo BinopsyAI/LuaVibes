@@ -7,6 +7,7 @@ from dataclasses import replace
 
 from .ast import Expr, Statement, invert, truth
 from .fold import Folder
+from .structure import _test_pair
 
 
 def _assignment(s: Statement) -> bool:
@@ -54,8 +55,9 @@ def _guard(
             if not _same(test, dst):
                 return None
         else:
-            # TESTSET may copy a literal through a separate scratch slot.
-            # Its only reads must be the test and its paired edge copy.
+            # A temporary can feed a test and its paired copy. LuaJIT
+            # also uses this shape after a call or field lookup. Inline
+            # only if the value is consumed exactly once on this path.
             copy = gate.body[0]
             tmp = assign.lhs[0]
             ssa = folder.ssa
@@ -64,7 +66,15 @@ def _guard(
                 not _assignment(copy)
                 or not _same(test, tmp)
                 or not _same(copy.rhs[0], tmp)
-                or assign.rhs[0].kind != "literal"
+                or (
+                    assign.rhs[0].kind != "literal"
+                    and (
+                        not folder.jit
+                        or assign.last + 1 != gate.start
+                        or (assign.pc, gate.pc) in folder.guidance.retain
+                        or assign.rhs[0].kind in ("wrapped", "function")
+                    )
+                )
                 or tmp.text in folder.local_names
                 or folder.observed(tmp, gate.pc)
                 or not ssa.cfg.code[gate.pc].test_copy
@@ -117,6 +127,240 @@ def _diamonds(
             at += 1
 
 
+def _opposite_bools(left: Statement, right: Statement) -> bool:
+    return (
+        _assignment(left)
+        and _assignment(right)
+        and _same(left.lhs[0], right.lhs[0])
+        and left.rhs[0].kind == right.rhs[0].kind == "literal"
+        and {left.rhs[0].text, right.rhs[0].text} == {"true", "false"}
+    )
+
+
+def _boolean_exits(
+    items: list[Statement],
+    counts: Counter[int],
+    follow: Statement | None,
+    consumed: set[int],
+) -> None:
+    """Resolve a private true/false pair with a jump around the second load."""
+    result: list[Statement] = []
+    for pos, value in enumerate(items):
+        join = items[pos + 1] if pos + 1 < len(items) else follow
+        if len(result) < 4 or not join or join.kind != "label" or not _assignment(value):
+            result.append(value)
+            continue
+        arm, default, skip, target = result[-4:]
+        if (
+            arm.kind != "if"
+            or arm.other
+            or not arm.body
+            or not _opposite_bools(default, value)
+            or skip.kind != "goto"
+            or skip.dest is None
+            or skip.dest != join.dest
+            or target.kind != "label"
+            or target.dest is None
+            or counts[target.dest] != 1
+        ):
+            result.append(value)
+            continue
+        # A boolean result can depend on several short-circuit tests.
+        # Keep every earlier statement inside the outer guard. Only the
+        # literal fallback may appear in both arms.
+        gate = arm if len(arm.body) == 1 else arm.body[-1]
+        node = gate
+        terms = []
+        while node.kind == "if" and not node.other and len(node.body) == 1:
+            terms.append(node.rhs[0])
+            node = node.body[0]
+        if not terms or node.kind != "goto" or node.dest != target.dest:
+            result.append(value)
+            continue
+        test = terms[0]
+        for term in terms[1:]:
+            test = Expr("bin", "and", (test, term))
+        choice = _test_pair(_condition(test), [value], [default], gate.pc)
+        choice.start = gate.start
+        if choice.kind == "if":
+            choice.last = node.last
+        if gate is not arm:
+            choice = replace(arm, body=[*arm.body[:-1], choice], other=[replace(default)])
+        counts[target.dest] = 0
+        counts[skip.dest] -= 1
+        if not counts[skip.dest]:
+            consumed.add(skip.dest)
+        result[-4:] = [choice]
+    items[:] = [s for s in result if s.kind != "label" or s.dest not in consumed]
+
+
+def _boolean_choice(arm: Statement, alternate: Statement, end: int) -> Statement | None:
+    """Collapse a private branch assigning opposite booleans before a join."""
+    node = arm
+    terms: list[Expr] = []
+    while node.kind == "if" and not node.other and len(node.body) == 1:
+        terms.append(node.rhs[0])
+        node = node.body[0]
+    if node.kind != "if" or node.other or len(node.body) != 2:
+        return None
+    first, jump = node.body
+    if jump.kind != "goto" or jump.dest != end or not _opposite_bools(first, alternate):
+        return None
+    test = node.rhs[0]
+    for term in reversed(terms):
+        test = Expr("bin", "and", (term, test))
+    if first.rhs[0].text == "false":
+        test = invert(test)
+    return replace(alternate, rhs=(truth(_condition(test)),), start=arm.start)
+
+
+def _private_joins(items: list[Statement], counts: Counter[int], folder: Folder) -> None:
+    """Reduce private boolean exits and guarded literal defaults emitted by LuaJIT."""
+    output: list[Statement] = []
+    for label in items:
+        end = label.dest
+        if (
+            label.kind != "label"
+            or end is None
+            or counts[end] != 1
+            or len(output) < 2
+            or not _assignment(output[-1])
+            or output[-1].rhs[0].kind != "literal"
+        ):
+            output.append(label)
+            continue
+        arm, default = output[-2:]
+        dst = default.lhs[0]
+        if folder.observed(dst, default.pc) or dst.text in folder.local_names:
+            output.append(label)
+            continue
+        choice = _boolean_choice(arm, default, end)
+        if choice:
+            counts[end] = 0
+            output[-2:] = [choice]
+            continue
+        if (
+            arm.kind == "if"
+            and not arm.other
+            and len(arm.body) > 2
+            and all(_assignment(s) for s in arm.body[:-1])
+        ):
+            # The successful path may have an effectful prefix. Keep it
+            # guarded, with only the literal fallback shared by the two arms.
+            producer, gate = arm.body[-2:]
+            if (
+                _same(producer.lhs[0], dst)
+                and gate.kind == "if"
+                and not gate.other
+                and len(gate.body) == 1
+                and gate.body[0].kind == "goto"
+                and gate.body[0].dest == end
+            ):
+                test, positive = _as_test(gate.rhs[0])
+                if _same(test, dst):
+                    value = Expr(
+                        "bin",
+                        "or" if positive else "and",
+                        (producer.rhs[0].single(), default.rhs[0]),
+                    )
+                    merged = replace(producer, rhs=(value,), last=default.last)
+                    counts[end] = 0
+                    output[-2:] = [replace(arm, body=[*arm.body[:-2], merged], other=[default])]
+                    continue
+        output.append(label)
+    items[:] = output
+
+
+def _guard_prefix(arm: Statement, folder: Folder) -> Statement:
+    """Fold private, single-use temporaries into the next test without hoisting it."""
+    if arm.kind != "if" or arm.other or len(arm.body) <= 1:
+        return arm
+    gate = arm.body[-1]
+    if gate.kind != "if" or gate.other or len(gate.body) != 1 or gate.body[0].kind != "goto":
+        return arm
+    for tmp in reversed(arm.body[:-1]):
+        if not _assignment(tmp) or tmp.pc < 0:
+            return arm
+        test = folder.inline_temporary(tmp, gate, gate.rhs[0])
+        if test is None:
+            return arm
+        gate = replace(gate, rhs=(test,), start=tmp.start)
+    return replace(arm, body=[gate])
+
+
+def _table_exit(body: list[Statement], folder: Folder) -> Statement | None:
+    """An uncaptured, still-current table is always truthy."""
+    init, gate = body[0], body[-1]
+    if (
+        gate.kind != "if"
+        or gate.other
+        or len(gate.body) != 1
+        or not _assignment(init)
+        or init.rhs[0].kind != "table"
+        or not _same(init.lhs[0], gate.rhs[0])
+    ):
+        return None
+    test = gate.rhs[0]
+    if test.pc < 0 or "[" in test.text or folder.observed(test, test.pc):
+        return None
+    definition = folder.ssa.writes[init.pc].get(test.reg)
+    if definition is None or folder.ssa.reads[test.pc].get(test.reg) != definition:
+        return None
+    return gate.body[0]
+
+
+def _skip_guard(items: list[Statement], counts: Counter[int], folder: Folder) -> None:
+    """Replace a private jump over straight-line statements with a guard."""
+    out: list[Statement] = []
+    for item in items:
+        if item.kind != "label" or item.dest is None or counts[item.dest] != 1:
+            out.append(item)
+            continue
+        first = len(out)
+        while first and out[first - 1].kind in ("return", "break", "call", "assign"):
+            first -= 1
+        if not first or first == len(out):
+            out.append(item)
+            continue
+        arm = out[first - 1]
+        node = _guard_prefix(arm, folder)
+        terms = []
+        taken: list[Statement] = []
+        test_end = arm.last
+        while node.kind == "if" and not node.other and node.body:
+            test_end = node.last
+            terms.append(node.rhs[0])
+            if len(node.body) > 1:
+                taken = node.body[:-1]
+                if any(s.kind not in ("assign", "call") for s in taken):
+                    break
+                node = _table_exit(node.body, folder) or node.body[-1]
+                break
+            node = node.body[0]
+        if not terms or node.kind != "goto" or node.dest != item.dest:
+            out.append(item)
+            continue
+        # A failed test reaches the skipped block. Preserve evaluation
+        # order and read every predicate at most once.
+        guard = terms[0]
+        for term in terms[1:]:
+            guard = Expr("bin", "and", (guard, term))
+        skipped = out[first:]
+        if not taken:
+            guard, taken, skipped = invert(guard), skipped, []
+        counts[item.dest] = 0
+        out[first - 1 :] = [
+            replace(
+                arm,
+                rhs=(_condition(guard),),
+                body=taken,
+                other=skipped,
+                last=test_end if skipped else node.last,
+            )
+        ]
+    items[:] = out
+
+
 def _condition(test: Expr) -> Expr:
     """Choose the polarity with fewer negations in a truth-only context.
 
@@ -154,14 +398,23 @@ def _condition(test: Expr) -> Expr:
     return choices[id(test)][0]
 
 
-def _logical_value(expr: Expr) -> Expr:
+def _logical_value(expr: Expr, outer: str = "") -> Expr:
     """Simplify boolean subexpressions while keeping the actual short-circuit value."""
     if expr.kind == "un" and expr.text == "not ":
         equivalent = _condition(expr)
         if truth(equivalent) is equivalent:
             return equivalent
     elif expr.kind == "bin" and expr.text in ("and", "or"):
-        left, right = map(_logical_value, expr.args)
+        # In (a and b) or c, only the truth of a survives. Its false
+        # path always evaluates c. The dual holds for (a or b) and c.
+        # Keep b and c as values, including the distinction between nil
+        # and false. Never remove repeated field reads or calls.
+        left = (
+            _condition(expr.args[0])
+            if outer and outer != expr.text
+            else _logical_value(expr.args[0], expr.text)
+        )
+        right = _logical_value(expr.args[1], outer)
         if left is not expr.args[0] or right is not expr.args[1]:
             return replace(expr, args=(left, right))
     return expr
@@ -274,6 +527,8 @@ def simplify(
     consumed: set[int] = set()
 
     def visit(body: list[Statement], follow: Statement | None = None) -> None:
+        if folder.jit and counts:
+            _boolean_exits(body, counts, follow, consumed)
         # The join after an if is also the natural successor of both its
         # arms. It is not the successor of a loop body or a closing scope.
         for i, stmt in enumerate(body):
@@ -311,6 +566,9 @@ def simplify(
         _group(body, folder.captured, named, historical, retained)
         if len(body) < before:
             _diamonds(body, counts, folder, follow)
+        if folder.jit:
+            _private_joins(body, counts, folder)
+            _skip_guard(body, counts, folder)
         if follow and follow.dest is not None:
             if body and body[-1] is follow:
                 body.pop()

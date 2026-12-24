@@ -81,6 +81,9 @@ class Prototype:
     # Original dump PC for each instruction produced by lowering.
     native_pcs: list[int] = field(default_factory=list)
     native_copies: dict[int, int] = field(default_factory=dict)
+    # A LuaJIT trace marker has no executable instruction in the lowered IR.
+    # Several nested loops may begin before the same lowered instruction.
+    loop_hints: dict[int, list[tuple[int, int]]] = field(default_factory=dict)
 
     def variadic(self, version: str) -> bool:
         # 5.3.2 and 5.3.3 split declared-but-unused (...) from a

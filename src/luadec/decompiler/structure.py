@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from bisect import bisect_left
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from itertools import groupby
 
@@ -78,7 +78,11 @@ def forward_skips(
         jumps = {q.dest for q in s.walk() if q.kind == "goto" and q.dest is not None}
         escaping = jumps - {q.dest for q in s.walk() if q.kind == "label"} if jumps else set()
         if s.kind == "goto" and s.dest is not None:
-            s = Statement("assign", s.pc, (Expr("name", flag),), (Expr("literal", number(s.dest)),))
+            # The actual transfer is the paired jump at the end of a
+            # combined test, not necessarily the first predicate.
+            s = Statement(
+                "assign", s.last, (Expr("name", flag),), (Expr("literal", number(s.dest)),)
+            )
         elif jumps:
             s.body = forward_skips(s.body, flag, number)
             s.other = forward_skips(s.other, flag, number)
@@ -102,6 +106,19 @@ def forward_skips(
     return out
 
 
+def _materialized_not(expr: Expr) -> bool:
+    """A final NOT can replace the bytecode for both boolean alternatives."""
+    negative = False
+    while True:
+        if expr.kind == "un" and expr.text == "not ":
+            negative = not negative
+        elif expr.kind != "bin" or expr.text not in ("and", "or"):
+            break
+        expr = expr.args[-1]
+    # Comparisons already produce a boolean through their own branch.
+    return negative and not (expr.kind == "bin" and expr.text in ("==", "~=", "<", ">", "<=", ">="))
+
+
 def _test_pair(test: Expr, yes: list[Statement], no: list[Statement], pc: int) -> Statement:
     """Fold boolean diamonds, including value-producing TESTSET edges."""
     if len(yes) == len(no) == 1:
@@ -119,7 +136,11 @@ def _test_pair(test: Expr, yes: list[Statement], no: list[Statement], pc: int) -
                 ("true", "false"),
                 ("false", "true"),
             ):
-                value = truth(test if x.text == "true" else invert(test))
+                predicate = test if x.text == "true" else invert(test)
+                # Preserve the explicit boolean writes when the alternative
+                # would lose a literal from one of the two paths.
+                if not _materialized_not(predicate):
+                    value = truth(predicate)
             elif (
                 test.kind == "reg" and x.reg == test.reg and (y.reg != test.reg or x.pc == test.pc)
             ):
@@ -147,7 +168,11 @@ class Structurer:
         *,
         allocate: Callable[[str], str],
         rotated_while: bool = False,
+        native_pcs: Sequence[int] = (),
+        loop_hints: dict[int, list[tuple[int, int]]] | None = None,
     ):
+        self.native_pcs = native_pcs
+        self.loop_hints = loop_hints or {}
         self.rotated_while = rotated_while
         self.allocate = allocate
         self.unreachable = unreachable
@@ -360,7 +385,10 @@ class Structurer:
                         if s.kind == "goto" and s.dest is not None and s.dest >= guard:
                             s.kind = "raw"
                             s.rhs = (
-                                Expr("raw", f"-- Unreachable transfer at instruction {s.pc + 1}"),
+                                Expr(
+                                    "raw",
+                                    f"-- Unreachable transfer at instruction {self._number(s.pc)}",
+                                ),
                             )
                             s.dest = None
                 return Statement(
@@ -400,7 +428,13 @@ class Structurer:
                         return None
                 block.append(part)
             block.append(Statement("break", latch.pc, start=end, last=latch.last))
-            nested = Structurer(block, self.code, self.unreachable, allocate=self.allocate)
+            nested = Structurer(
+                block,
+                self.code,
+                self.unreachable,
+                allocate=self.allocate,
+                native_pcs=self.native_pcs,
+            )
             prefix = nested.run(exit_loop=len(block) - 1)
             if nested.labels:
                 # Every internal target was checked to be forward above.
@@ -483,6 +517,14 @@ class Structurer:
                     while first > i and not self.incoming.get(first):
                         prior = self.flat[first - 1]
                         if prior.kind != "branch" or prior.body or self.edges[first - 1] != i:
+                            break
+                        # Consecutive LuaJIT LOOP markers lower to the
+                        # same body. Keep an inner repeat when its own
+                        # marker ends at this earlier branch.
+                        hints = self.loop_hints.get(s.start, ())
+                        if len(hints) > 1 and any(
+                            end == self._number(prior.last) for _, end in hints
+                        ):
                             break
                         until_test = Expr("bin", "and", (invert(prior.rhs[0]), until_test))
                         first -= 1
@@ -651,6 +693,10 @@ class Structurer:
         self.depth -= 1
         return result
 
+    def _number(self, pc: int) -> int:
+        """Use input instruction numbers even when lowering inserts or drops words."""
+        return (self.native_pcs[pc] if self.native_pcs else pc) + 1
+
     def _label(self, items: list[Statement], pending: set[int]) -> list[Statement]:
         result: list[Statement] = []
         terminated = False
@@ -680,12 +726,23 @@ class Structurer:
                     for start, stop in self.region_ends.items()
                 ):
                     continue
+            if (
+                stmt.pc in self.unreachable
+                and result
+                and result[-1].kind == "if"
+                and result[-1].pc not in self.unreachable
+                and stmt.kind not in ("goto", "return", "break")
+            ):
+                # Both arms can terminate even when the following bytecode
+                # is present. Keep the dead instructions visible.
+                note = f"-- Unreachable code after if (instruction {self._number(stmt.pc)})"
+                result.append(Statement("raw", stmt.pc, rhs=(Expr("raw", note),)))
             if terminated:
                 if stmt.pc not in self.unreachable or stmt.kind in ("goto", "return", "break"):
                     continue
                 # Preserve unreachable source for inspection, leaving the
                 # unconditional transfer in place to guard the dead region.
-                note = f"-- Unreachable code after {result[-1].kind} (instruction {stmt.pc + 1})"
+                note = f"-- Unreachable code after {result[-1].kind} (instruction {self._number(stmt.pc)})"
                 result.append(Statement("raw", stmt.pc, rhs=(Expr("raw", note),)))
             if stmt.body:
                 stmt.body = self._label(stmt.body, pending)

@@ -173,7 +173,7 @@ def _references(f: Record, version: str) -> Iterator[Record]:
             yield ref("instantiate", child)
         for b in r.get("bindings", ()):
             yield ref("capture", b["source"], binding_pc=b["pc"], child=b["target"], slot=b["slot"])
-        if r["flow"] in ("jump", "branch", "test", "arithmetic"):
+        if r["flow"] in ("jump", "branch", "test", "arithmetic", "tailcall"):
             for relation, target in transfers(r, pc + 1 + int(r.get("aux") is not None)):
                 if relation != "fallthrough":
                     yield ref(relation, f"PC{target}")

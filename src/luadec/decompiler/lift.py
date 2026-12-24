@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 from math import copysign
 from typing import NoReturn
 
@@ -205,6 +206,18 @@ class Lifter:
                 separate.update(bindings.iterator_captures(ssa, self.reset_slots, visible))
                 separate.update(
                     bindings.isolated_captures(ssa, names, self.reset_slots, visible, capture_names)
+                )
+            if variant == "normalized":
+                separate.update(
+                    bindings.closed_jit_values(
+                        ssa,
+                        names,
+                        self.reset_slots,
+                        visible,
+                        capture_names,
+                        separate,
+                        min(145, threshold),
+                    )
                 )
         for reg in sorted(self.captured - separate):
             explicit = reg < threshold and all(
@@ -762,6 +775,13 @@ class Lifter:
         if base < 0:
             self.fail("negative table index")
         items = self.values(self.p.list_starts.get(i.pc, i.a + 1), i.b or -1)
+        if self.folder.jit and items and items[-1].expand:
+            # The open final field includes the CALL/VARG producer and
+            # the TSETM that consumes its dynamic results.
+            tail = items[-1]
+            start = tail.span[0] if tail.span else tail.pc
+            if 0 <= start <= i.pc:
+                items = (*items[:-1], replace(tail, span=(start, i.pc)))
         if i.pc in self.p.map_keys:
             keys = self.p.map_keys[i.pc]
             pairs = (
@@ -1040,7 +1060,7 @@ class Lifter:
             for template_key, item in self.p.templates.get(pc, ()):
                 if item is None:
                     continue
-                entry = Expr("literal", literal(item, self.v))
+                entry = Expr("literal", literal(item, self.v), pc=pc)
                 if type(template_key) is int and template_key == next_index:
                     fields.append(entry)
                     next_index += 1
@@ -1065,7 +1085,7 @@ class Lifter:
             value = Expr("un", UNARY[n], (self.reg(b),))
         elif n == "CONCAT":
             values = self.regs(a, a + b) if i.modern else self.regs(b, c + 1)
-            value = Expr("concat", args=values)
+            value = Expr("concat", args=values, pc=pc)
         elif n in STACK_COMPARE:
             value = Expr("bin", STACK_COMPARE[n], (self.rk(b), self.rk(c)))
         elif i.semantic in BINARY:

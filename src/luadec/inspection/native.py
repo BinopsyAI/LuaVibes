@@ -18,7 +18,9 @@ def _puc(c: Chunk, row: Record, rows: list[Record]) -> None:
     if n == "CLOSURE":
         row["child"] = row["bx"]
     next_name = rows[pc]["name"] if pc < len(rows) else ""
-    if n in RETURNS:
+    if "c_return_pc" in row:
+        flow = "tailcall"
+    elif n in RETURNS:
         flow = "return"
     elif n in TESTS or (n == "TFORLOOP" and c.version <= "5.1"):
         flow = "test"

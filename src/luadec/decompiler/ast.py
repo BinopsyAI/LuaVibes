@@ -250,16 +250,40 @@ def _line(s: Statement) -> str:
 Record = Callable[[Statement, str, str], None]
 
 
-def _fields(stmt: Statement, text: str) -> tuple[str, tuple[Expr, ...], str, str] | None:
-    """Locate an entire constructor or sibling callbacks in a rendered statement."""
-    if "\n" not in text and (len(text) <= 112 or ("{" not in text and "(" not in text)):
+def continues_expression(text: str) -> bool:
+    """Detect work on a closing line, such as a field read or another argument."""
+    return text.removeprefix("end").lstrip(" \t)]},;") not in ("", "end", "do", "then")
+
+
+def _fields(stmt: Statement, text: str) -> tuple[str, tuple[Expr, ...], str, str, Expr] | None:
+    """Locate an entire constructor, argument list or long concatenation."""
+    if "\n" not in text and (len(text) <= 112 or not any(t in text for t in ("{", "(", " .. "))):
         return None
     for root in (*stmt.lhs, *stmt.rhs):
         for expr in root.walk():
+            if expr.kind == "concat" and len(expr.args) >= 3 and len(text) > 140:
+                body = " .. ".join(a.lua() for a in expr.args)
+                if len(body) < 120:
+                    continue
+                before, found, after = text.partition(body)
+                if found and body not in after and "\n" not in before and "\n" not in after:
+                    if not (before.endswith("(") and after.startswith(")")):
+                        before, after = before + "(", ")" + after
+                    return before, expr.args, after, "operand", expr
+                continue
             if expr.kind == "table" and expr.text != "stack":
                 args, left, right, kind = expr.args, "{", "}", "field"
             elif expr.kind in ("call", "method") and (
-                text.count("function(") > 1 or len(text) > 140
+                text.count("function(") > 1
+                or len(text) > 140
+                or (
+                    "\n" in text
+                    and any(
+                        node.kind in ("function", "wrapped")
+                        for arg in expr.args[1:-1]
+                        for node in arg.walk()
+                    )
+                )
             ):
                 args, left, right, kind = expr.args[1:], "(", ")", "argument"
             else:
@@ -272,19 +296,24 @@ def _fields(stmt: Statement, text: str) -> tuple[str, tuple[Expr, ...], str, str
             needle = left + body + right
             before, found, after = text.partition(needle)
             if found and needle not in after and "\n" not in before and "\n" not in after:
-                return before + left, args, right + after, kind
+                return before + left, args, right + after, kind, expr
     return None
 
 
 def _field_lines(
-    args: tuple[Expr, ...], owner: Statement, role: str
+    args: tuple[Expr, ...], fallback: int, role: str
 ) -> Iterator[tuple[str, Statement]]:
     """Group short scalar runs and give each callback its own parent origin."""
     group: list[Expr] = []
     line = ""
     for index, item in enumerate(args):
         last = index == len(args) - 1
-        chunk = bare(item, last=last) + ("" if last else ",")
+        if role == "operand":
+            # Render exactly the same grouping as Expr.lua for CONCAT.
+            # Parentheses on a nested operand can change metamethod order.
+            chunk = item.lua() + ("" if last else " ..")
+        else:
+            chunk = bare(item, last=last) + ("" if last else ",")
         group.append(item)
         line = (line + " " if line else "") + chunk
         if (
@@ -299,7 +328,7 @@ def _field_lines(
         parts = [node for arg in group for node in arg.walk()]
         pcs = [part.pc for part in parts if part.pc >= 0]
         pcs.extend(pc for part in parts if part.span for pc in part.span)
-        first = min(pcs, default=owner.start)
+        first = min(pcs, default=fallback)
         last_pc = max(pcs, default=first)
         if len(group) == 1 and group[0].kind in ("call", "method") and group[0].pc >= 0:
             pc = group[0].pc
@@ -325,16 +354,51 @@ def render(stmts: list[Statement], indent: int = 0, record: Record | None = None
         if layout is None:
             write(text, stmt, role, padding)
             return
-        opener, args, closer, kind = layout
+        opener, args, closer, kind, expression = layout
+        # Fields of a nested TDUP belong to the inner allocation.
+        fallback = (
+            expression.pc if kind in ("field", "operand") and expression.pc >= 0 else stmt.start
+        )
         write(opener, stmt, role, padding)
-        for line, field_stmt in _field_lines(args, stmt, kind):
+        for line, field_stmt in _field_lines(args, fallback, kind):
             emit(line, field_stmt, kind, padding + "  ")
-        write(closer, stmt, "delimiter", padding)
+        if continues_expression(closer):
+            origin = stmt.latch if role == "until" and stmt.latch else stmt
+            start = expression.pc if origin.start <= expression.pc <= origin.last else origin.start
+            # An argument opener can point at an embedded callback. A
+            # later lookup or call belongs to the suffix on this line.
+            pc = origin.pc if origin.pc >= start else origin.last
+            write(closer, replace(origin, pc=pc, start=start), "continuation", padding)
+        else:
+            write(closer, stmt, "delimiter", padding)
 
     if indent > 150:
         raise ReconstructionError("nested Lua statements exceed the emission limit")
     for index, s in enumerate(stmts):
         if s.kind == "if":
+            if (
+                s.rhs[0].kind == "literal"
+                and s.rhs[0].text == "false"
+                and not s.other
+                and len(s.body) == 2
+                and s.body[0].kind == "raw"
+                and s.body[0].rhs[0].text.startswith("-- Unreachable code")
+                and s.body[1].kind == "assign"
+                and len(s.body[1].rhs) == 1
+                and s.body[1].rhs[0].kind == "literal"
+                and s.body[1].rhs[0].text in ("true", "false")
+            ):
+                # Keep the compiler's dead boolean visible next to its
+                # original jump without suggesting it is a live branch.
+                note, value = s.body
+                write(_line(note), note, "raw", pad)
+                write(
+                    f"if false then {_line(value)} end",
+                    replace(value, start=s.start),
+                    "assign",
+                    pad,
+                )
+                continue
             prefix = "if"
             while True:
                 emit(f"{prefix} {bare(s.rhs[0])} then", s, "if")

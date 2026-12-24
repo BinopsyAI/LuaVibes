@@ -9,7 +9,7 @@ from typing import Any
 
 from ..chunk.prototype import Chunk, Constant, Prototype
 from ..errors import ChunkError, LuaError
-from ..inspection.selection import raw_prefix, selected
+from ..inspection.selection import count_label, raw_prefix, selected
 from ..ir import Effects, check, effects, owners
 from ..literals import literal
 from ..opcodes import Instruction, OpcodeTable, instructions
@@ -45,6 +45,49 @@ def _registers(regs: tuple[int, ...]) -> str:
     return ", ".join(f"R{r}" for r in regs)
 
 
+def _c_fallthrough(p: Prototype, i: Instruction) -> bool:
+    # In Lua 5.0 through 5.3 a C callee returns to the next instruction. A Lua
+    # callee still reuses the frame. Lowered dialects have their own VM.
+    return (
+        i.name == "TAILCALL"
+        and i.version <= "5.3"
+        and not p.native_pcs
+        and not p.stack_version
+        and i.pc + 1 < len(p.code)
+        and (i.version != "5.0" or not i.c)
+    )
+
+
+def _open_ranges(p: Prototype, i: Instruction) -> dict[str, int]:
+    """Open values may extend beyond the statically addressable registers."""
+    spans = {}
+    if i.name in ("CALL", "TAILCALL") and i.b == 0:
+        spans["open_read_from"] = i.a + 1 + p.call_gap
+    elif i.name == "RETURN" and i.b == 0:
+        spans["open_read_from"] = i.a
+    elif i.name == "SETLISTO" or (i.name == "SETLIST" and i.version != "5.0" and not i.b):
+        spans["open_read_from"] = p.list_starts.get(i.pc, i.a + 1)
+    if (i.name in ("CALL", "VARARG") and not i.count) or _c_fallthrough(p, i):
+        spans["open_write_from"] = i.a
+    return spans
+
+
+def _register_comments(
+    effects: Effects, spans: dict[str, int], first_read: int | None = None
+) -> list[str]:
+    comments = []
+    if "open_write_from" in spans:
+        comments.append(f"write R{spans['open_write_from']}..top")
+    elif effects.writes:
+        comments.append("write " + _registers(effects.writes))
+    if "open_read_from" in spans:
+        prefix = f"R{first_read}, " if first_read is not None else ""
+        comments.append(f"read {prefix}R{spans['open_read_from']}..top")
+    elif effects.reads:
+        comments.append("read " + _registers(effects.reads))
+    return comments
+
+
 def describe(
     p: Prototype,
     code: list[Instruction],
@@ -59,6 +102,10 @@ def describe(
         return e, f"unknown opcode {i.opcode}, raw {i.word:#010x}"
     try:
         e = effects(p, code, i)
+        if i.version == "5.5" and i.name == "VARARGPREP":
+            # The source SSA models a named vararg as a parameter at
+            # entry. The VM populates its slot during the prologue.
+            e = replace(e, writes=(p.params,))
         check(p, code, i, e)
     except ChunkError as exc:
         return e, f"invalid: {exc}"
@@ -71,10 +118,17 @@ def describe(
         comments.append(f"prototype {i.bx}")
     if i.name in MM and i.c < len(EVENTS):
         comments.append("__" + EVENTS[i.c] + (" (flipped)" if i.k else ""))
-    if e.writes:
-        comments.append("write " + _registers(e.writes))
-    if e.reads:
-        comments.append("read " + _registers(e.reads))
+    if i.name == "GETVARG":
+        # B names the vararg parameter for the source lifter. The native
+        # VM reads the hidden frame and key C, even when B is a nil slot.
+        e = replace(e, reads=(i.c,))
+        comments.append("hidden varargs")
+    if i.version == "5.5" and i.name == "VARARGPREP":
+        comments.append("vararg table" if p.flags & 2 else "hidden varargs, nil placeholder")
+    if _c_fallthrough(p, i):
+        e = replace(e, writes=tuple(range(i.a, p.stack)))
+        comments.append(f"C callee resumes at pc {i.pc + 2} with open results")
+    comments.extend(_register_comments(e, _open_ranges(p, i), None if i.name == "RETURN" else i.a))
     for index in e.upvalues:
         name = p.upvalues[index].name
         comments.append(f"U{index}" + ("=" + literal(name, i.version) if name else ""))
@@ -162,6 +216,8 @@ def _listing(
                     "sj": i.sj,
                     "target": i.target + 1 if i.target is not None else None,
                     **asdict(e),
+                    **_open_ranges(p, i),
+                    **({"c_return_pc": i.pc + 2} if _c_fallthrough(p, i) else {}),
                     "comment": comment,
                 }
             )
@@ -233,10 +289,10 @@ def disassemble(
         lines.extend(
             [
                 "",
-                f"{path} <{source}:{p.line_defined},{p.last_line}> ({len(p.code)} instructions)",
-                f"{p.params} params, {p.stack} slots, {len(p.upvalues)} upvalues, "
-                f"{len(p.locals)} locals, {len(p.constants)} constants, "
-                f"{len(p.children)} functions",
+                f"{path} <{source}:{p.line_defined},{p.last_line}> ({count_label(len(p.code), 'instruction')})",
+                f"{count_label(p.params, 'param')}, {count_label(p.stack, 'slot')}, {count_label(len(p.upvalues), 'upvalue')}, "
+                f"{count_label(len(p.locals), 'local')}, {count_label(len(p.constants), 'constant')}, "
+                f"{count_label(len(p.children), 'function')}",
             ]
         )
         code = list(instructions(p, chunk.version, table))

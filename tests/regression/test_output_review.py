@@ -586,18 +586,14 @@ def test_wrapped_argument_spans_and_open_tail(compiler: Compiler, call: str) -> 
     assert result.source_map and result.source == reconstruct(chunk, source_map=False).source
     code = listing(chunk)["functions"][0]["instructions"]
     rows = [r for r in result.source_map["lines"] if r["kind"] == "argument"]
-    if compiler.family == "luajit":
-        # LuaJIT keeps the conditional in a separate statement.
-        assert not rows and any(r["kind"] == "call" for r in result.source_map["lines"])
-        assert compare_chunks(chunk, compiler.compile(result.source)).passed
-        return
+    jit = compiler.family == "luajit"
     assert len(rows) == 5
     for r in rows:
         assert r["offset"] == code[r["pc"] - 1]["offset"]
     assert all(a["end_pc"] + 1 == b["start_pc"] for a, b in pairwise(rows))
-    assert code[rows[1]["pc"] - 1]["name"] == "LOADK"
-    assert rows[2]["end_pc"] - rows[2]["start_pc"] == 6
-    assert code[rows[-1]["pc"] - 1]["name"] == "VARARG"
+    assert code[rows[1]["pc"] - 1]["name"] == ("KSTR" if jit else "LOADK")
+    assert rows[2]["end_pc"] - rows[2]["start_pc"] == (5 if jit else 6)
+    assert code[rows[-1]["pc"] - 1]["name"] == ("VARG" if jit else "VARARG")
     assert compare_chunks(chunk, compiler.compile(result.source)).status == "exact"
 
 
@@ -884,3 +880,64 @@ print(first.one,first.two,first.three.key,first.four(),next(second))
         c = Compiler(compiler.family, compiler.release, mode)
         value = reconstruct(c.compile(source))
         assert execute(vm, source.encode()) == execute(vm, value.source.encode())
+
+
+@pytest.mark.parametrize(
+    "source", ["repeat step() until f(function()end,1).x", "return f(a(function()end,1).b,2)"]
+)
+def test_nested_and_until_continuation_ranges(compiler: Compiler, source: str) -> None:
+    chunk = compiler.compile(source)
+    r = reconstruct(chunk)
+    assert r.source_map
+    code = listing(chunk)["functions"][0]["instructions"]
+    suffix = next(v for v in r.source_map["lines"] if v["kind"] == "continuation")
+    assert code[suffix["start_pc"] - 1]["name"] == "CALL"
+    if source.startswith("repeat"):
+        assert code[suffix["end_pc"] - 1]["name"] == "JMP"
+    else:
+        assert suffix["pc"] == suffix["end_pc"]
+        assert code[suffix["pc"] - 1]["name"] in ("TGETS", "GETTABLE", "GETFIELD")
+    assert compare_chunks(chunk, compiler.compile(r.source)).status == "exact"
+
+
+def test_boolean_alternatives_keep_the_compilers_literal_evidence(compiler: Compiler) -> None:
+    vm = runtime(compiler)
+    for test in ("a", "a and b", "a or b", "a and not b", "a and b and c"):
+        src = f"""
+local function choose(a,b,c)
+    local v
+    if {test} then v=false else v=true end
+    return v
+end
+print(choose(nil,true), choose(0,false), choose(true,true,nil), choose(0,1,2))
+"""
+        chunk = compiler.compile(src)
+        r = reconstruct(chunk)
+        assert execute(vm, src.encode()) == execute(vm, r.source.encode())
+        assert compare_chunks(chunk, compiler.compile(r.source)).passed
+
+
+def test_long_concatenation_respects_grouping_and_order(compiler: Compiler) -> None:
+    # An operator at the end of a continuation must keep a nested group intact.
+    operands = " .. ".join(f'get_value("payload_{i}")' for i in range(12))
+    src = f"""
+local meta={{}}
+local function get_value(value)
+    print("value",value)
+    return setmetatable({{value}},meta)
+end
+meta.__concat=function(a,b)
+    print("join",a[1],b[1])
+    return setmetatable({{a[1]..b[1]}},meta)
+end
+local joined = (get_value("a") .. get_value("b")) .. {operands}
+print(joined[1])
+"""
+    c = compiler.compile(src)
+    r = reconstruct(c)
+    assert r.source_map
+    assert any(v["kind"] == "operand" for v in r.source_map["lines"])
+    assert r.source == reconstruct(c, source_map=False).source
+    vm = runtime(compiler)
+    assert execute(vm, src.encode()) == execute(vm, r.source.encode())
+    assert compare_chunks(c, compiler.compile(r.source)).passed

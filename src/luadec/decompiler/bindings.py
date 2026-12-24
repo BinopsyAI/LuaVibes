@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections import deque
 
 from ..analysis import SSA, Value
@@ -230,6 +231,104 @@ def separate_captures(
         names.scopes[name] = start + 1, end
         slots[reg].add(name)
         result.add(reg)
+    return result
+
+
+def closed_jit_values(
+    ssa: SSA,
+    names: Names,
+    masks: dict[int, int],
+    visible: list[int],
+    slots: dict[int, set[str]],
+    excluded: set[int],
+    limit: int,
+) -> set[int]:
+    """Separate closed LuaJIT locals when the same slot is reused.
+
+    Several closures may share the same value, even when an unrelated
+    loop runs between definition and capture. A single declaration is
+    sufficient only if the definition and its captures cannot repeat,
+    the parent never overwrites an open slot and no value crosses CLOSE.
+    """
+    cfg = ssa.cfg
+    delta = [0] * (len(cfg.code) + 1)
+    for block in cfg.blocks.values():
+        for dest in block.successors:
+            if dest <= block.start:
+                delta[dest] += 1
+                delta[block.stop] -= 1
+    for pc in range(1, len(delta)):
+        delta[pc] += delta[pc - 1]
+    sites: dict[int, list[int]] = {}
+    modified: set[int] = set()
+    for ins in cfg.code:
+        if ins.name == "CLOSURE":
+            for reg in cfg.effects[ins.pc].reads:
+                sites.setdefault(reg, []).append(ins.pc)
+        for reg in cfg.effects[ins.pc].writes:
+            if visible[ins.pc] & (1 << reg):
+                modified.add(reg)
+    merged = {
+        v for phis in ssa.phis.values() for phi in phis.values() for v in phi.incoming.values()
+    }
+    result: set[int] = set()
+    for reg, captures in sites.items():
+        if reg in modified or reg in excluded:
+            continue
+        ends = sorted(pc for pc, mask in masks.items() if mask & (1 << reg))
+        if not ends or any(delta[pc] for pc in ends):
+            continue
+        groups: dict[int, Value] = {}
+        for pc in captures:
+            value = ssa.reads[pc].get(reg)
+            if value is None or not value[1] or value in merged or delta[pc]:
+                break
+            at = bisect_left(ends, pc)
+            end = ends[at] if at < len(ends) else len(cfg.code)
+            if end in groups:
+                if value != groups[end]:
+                    break
+                continue
+            start, last = ssa.lifetimes[value]
+            if (
+                delta[start]
+                or last >= end
+                or ssa.writes[start] != {reg: value}
+                or cfg.code[start].name
+                not in (
+                    "NEWTABLE",
+                    "CLOSURE",
+                    "GETGLOBAL",
+                    "GETTABLE",
+                    "GETUPVAL",
+                    "MOVE",
+                    "LOADK",
+                    "LOADNIL",
+                    "CALL",
+                )
+                or any(
+                    cfg.code[k].name in ("FORPREP", "FORLOOP", "TFORLOOP", "TFORCALL")
+                    for k in ssa.uses[value]
+                )
+            ):
+                break
+            groups[end] = value
+        else:
+            if len(names.regs) + len(names.scopes) + len(ends) > limit or not all(
+                k in groups for k in ends
+            ):
+                continue
+            labels = set()
+            for end in ends:
+                value = groups[end]
+                name = names.allocate(f"captured_{reg}")
+                names.values[value] = name
+                names.scopes[name] = ssa.lifetimes[value][0] + 1, end
+                labels.add(name)
+            if len(cfg.code) in groups:
+                labels.add(names.regs[reg])
+            slots[reg] = labels
+            result.add(reg)
     return result
 
 

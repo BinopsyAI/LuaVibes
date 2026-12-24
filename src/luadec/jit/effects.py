@@ -81,6 +81,16 @@ def effects(p: JitPrototype, i: Op, flags: int) -> dict[str, Any]:
         writes.append(a - 1)
     elif n == "ISNEXT":
         reads.extend(range(max(0, a - 3), a))
+    if n in ("ISNEXT", "ITERN") and a >= 3:
+        # The specialized iterator initializes and advances the hidden
+        # index in R(A-1). The generic fallback still uses the same inputs.
+        row["control_register"] = a - 1
+        writes.append(a - 1)
+        if n == "ITERN" and b == 2 and a + 1 < p.stack:
+            # The fast path copies both key and value even when the loop
+            # only requests the key. Do not inflate its source result count.
+            row["scratch_register"] = a + 1
+            writes.append(a + 1)
     target = i.target + 1 if i.target is not None else None
     row["target"] = target
     if n in ("LOOP", "ILOOP"):
