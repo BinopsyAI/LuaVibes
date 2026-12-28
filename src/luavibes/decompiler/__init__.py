@@ -746,7 +746,7 @@ def _reconstruct(
             jit_dead=dead if original.is_jit else frozenset(),
         )
         lift.folder.guarded_calls(items)
-        if lift.helper and lift.folder.jit and not lift.compact:
+        if lift.helper and lift.folder.paired_tests and not lift.compact:
             if not lift.folder.join_open_tables(items, lift.helper):
                 lift.helper = None
         if lift.helper:

@@ -81,6 +81,8 @@ class Prototype:
     # Original dump PC for each instruction produced by lowering.
     native_pcs: list[int] = field(default_factory=list)
     native_copies: dict[int, int] = field(default_factory=dict)
+    # Native return PCs immediately preceded by a fused LuaJIT UCLO.
+    terminal_closes: set[int] = field(default_factory=set)
     # A LuaJIT trace marker has no executable instruction in the lowered IR.
     # Several nested loops may begin before the same lowered instruction.
     loop_hints: dict[int, list[tuple[int, int]]] = field(default_factory=dict)

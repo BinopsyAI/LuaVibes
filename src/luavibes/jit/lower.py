@@ -166,6 +166,8 @@ class Lowerer(RegisterBuilder[JitPrototype]):
             )
             if not terminal:
                 self.emit("CLOSE", a)
+            elif i.target == i.pc + 1:
+                self.p.terminal_closes.add(i.target)
             if i.target != i.pc + 1:
                 self.jump("JMP", i.target)
         elif n in ("CALL", "CALLM", "CALLMT", "CALLT"):

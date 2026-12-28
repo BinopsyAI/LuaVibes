@@ -139,6 +139,34 @@ class LineMap:
             and cfg.code[at].target == head
         )
 
+    def _closure_end(self, pc: int) -> int:
+        """Inline upvalue descriptors belong to the closure that owns them."""
+        while pc + 1 in self.lift.ssa.cfg.bindings:
+            pc += 1
+        return native(self.lift.p, pc)
+
+    def _callback_end(self, s: Statement, end: int) -> int:
+        """Separate a precomputed callback from its later table store."""
+        if len(s.rhs) != 1:
+            return end
+        value = s.rhs[0]
+        store = s.last
+        if value.kind == "pair":
+            # The computation of a dynamic key can itself span multiple PCs.
+            if not value.text and value.args[0].kind != "literal":
+                return end
+            store, value = value.pc, value.args[-1]
+        if (
+            value.kind not in ("function", "wrapped")
+            or value.pc != s.pc
+            or not 0 <= store < len(self.lift.code)
+            or self.lift.code[store].name != "SETTABLE"
+            or native(self.lift.p, store) != end
+        ):
+            return end
+        close = self._closure_end(s.pc)
+        return close if close + 1 < end else end
+
     def record(self, s: Statement, text: str, role: str) -> None:
         p = self.lift.p
         pc = s.pc
@@ -174,7 +202,12 @@ class LineMap:
             at = native(p, pc)
             first = native(p, start) if 0 <= start <= pc else at
             end = native(p, last) if pc <= last < len(p.code) else at
+            if at in p.terminal_closes and role in ("call", "return"):
+                first = min(first, at - 1)
             extra: tuple[int, ...] = (p.native_copies[at],) if at in p.native_copies else ()
+            if role == "field" and (close := self._callback_end(s, end)) < end:
+                extra += (end,)
+                end = close
             if marker is not None and not first <= marker <= end:
                 extra += (marker,)
             if delayed := self.lift.folder.delayed_tables:
@@ -207,7 +240,7 @@ class LineMap:
                         start_pc = min(previous + 1, anchor)
                         end_pc = max(anchor, self.rows[before - 1].last or anchor)
                         self.rows[-1] = Origin(self.path, "continuation", anchor, start_pc, end_pc)
-                    previous = anchor
+                    previous = self._closure_end(part.pc)
                 if part.kind == "wrapped":
                     self.rows.append(Origin(self.path, "wrapper"))
                 self.rows.extend(self.children[child])

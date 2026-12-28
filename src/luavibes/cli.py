@@ -226,6 +226,15 @@ def parser() -> argparse.ArgumentParser:
     return p
 
 
+def _unsupported_format(data: Buffer) -> str | None:
+    """Identify a known unsupported file even after an interpreter line."""
+    start = data.find(b"\n") + 1 if data[:2] == b"#!" else 0
+    signature = b"\x1bFate/Z\x1b"
+    if data[start : start + len(signature)] == signature:
+        return "Fate/Z"
+    return None
+
+
 def _chunks(
     data: Buffer, args: argparse.Namespace, table: OpcodeTable | None, path: Path
 ) -> list[Embedded]:
@@ -260,6 +269,9 @@ def _chunks(
         first = parse(data, version=args.lua_version)
         if all(data.find(sig, first.offset + first.length) < 0 for sig in (MAGIC, JIT_MAGIC)):
             return [Embedded(kind, None, first)]
+    if kind == "raw" and not (args.scan or args.recursive):
+        if unsupported := _unsupported_format(data):
+            raise LuaError(f"unsupported Lua bytecode format: {unsupported}")
     if kind == "raw" and not (args.scan or args.extract):
         if args.recursive:
             return []

@@ -665,7 +665,9 @@ class Lifter:
                 symbol = ">" if symbol == "<" else ">="
                 left, right = right, left
                 self.guidance.record(i.pc, "restore-comparison")
-            test = Expr("bin", symbol, (left, right))
+            # A wrapped predicate also covers its comparison and paired
+            # jump, even if both operands were produced on earlier PCs.
+            test = Expr("bin", symbol, (left, right), span=(i.pc, i.pc + 1))
         return test if take else invert(test)
 
     def arithmetic(self, i: Instruction) -> Expr:

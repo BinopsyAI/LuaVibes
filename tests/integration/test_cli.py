@@ -245,3 +245,17 @@ def test_unwritable_item_does_not_hide_later_chunks(tmp_path: Path, binary: byte
     (out / "chunk_00000000_55.luac").mkdir(parents=True)
     assert main(["--extract", str(src), "-o", str(out)]) == 1
     assert (out / f"chunk_{len(binary):08x}_55.luac").read_bytes() == binary
+
+
+@pytest.mark.parametrize("prefix", [b"", b"#!/usr/bin/lua\n", b"#!/usr/bin/lua\r\n"])
+def test_unsupported_format_diagnostic(tmp_path: Path, capsys, prefix: bytes) -> None:
+    path = tmp_path / "unknown.lua"
+    path.write_bytes(prefix + b"\x1bFate/Z\x1b" + b"test input")
+    for flag in ("--dec", "--disasm", "--info", "--extract"):
+        dest = tmp_path / "result"
+        assert main([flag, str(path), "-o", str(dest)]) == 1
+        out = capsys.readouterr()
+        assert not out.out and "unsupported Lua bytecode format: Fate/Z" in out.err
+        assert not dest.is_file()
+    assert main(["--scan", "--json", str(path)]) == 0
+    assert json.loads(capsys.readouterr().out) == []

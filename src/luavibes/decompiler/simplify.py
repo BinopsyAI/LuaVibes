@@ -29,7 +29,7 @@ def _as_test(expr: Expr) -> tuple[Expr, bool]:
 
 
 def _guard(
-    stmt: Statement, dst: Expr, label: int | None, folder: Folder
+    stmt: Statement, dst: Expr, label: int | None, folder: Folder, reads_default: bool
 ) -> tuple[Expr, bool] | None:
     """Recognize a conditional arm whose successful value skips the default."""
     if stmt.kind != "if" or stmt.other:
@@ -49,6 +49,11 @@ def _guard(
         and len(body[1].body) in (1, 2)
     ):
         assign, gate = body
+        # The fallback can read the old destination when TESTSET copies
+        # only on success. An unconditional write before the test would
+        # instead expose the new value on the failed path.
+        if reads_default and _same(assign.lhs[0], dst):
+            return None
         jump = gate.body[-1]
         test, positive = _as_test(gate.rhs[0])
         if len(gate.body) == 1:
@@ -69,7 +74,7 @@ def _guard(
                 or (
                     assign.rhs[0].kind != "literal"
                     and (
-                        not folder.jit
+                        not folder.paired_tests
                         or assign.last + 1 != gate.start
                         or (assign.pc, gate.pc) in folder.guidance.retain
                         or assign.rhs[0].kind in ("wrapped", "function")
@@ -106,11 +111,12 @@ def _diamonds(
             continue
         dst = fallback.lhs[0]
         value = _single_value(fallback)
-        if folder.observed(dst, fallback.pc) or _reads(value, dst):
+        reads_default = _reads(value, dst)
+        if folder.observed(dst, fallback.pc) or (reads_default and not folder.paired_tests):
             at += 1
             continue
         start = at - 1
-        while start and (arm := _guard(items[start - 1], dst, label.dest, folder)):
+        while start and (arm := _guard(items[start - 1], dst, label.dest, folder, reads_default)):
             guard, positive = arm
             value = Expr("bin", "or" if positive else "and", (guard, value))
             start -= 1
@@ -309,15 +315,66 @@ def _table_exit(body: list[Statement], folder: Folder) -> Statement | None:
     return gate.body[0]
 
 
+def _structured(stmt: Statement) -> bool:
+    """No jump can enter the middle of this region or leave it for a label."""
+    return all(s.kind in ("assign", "call", "return", "break", "if") for s in stmt.walk())
+
+
+def _alternatives(items: list[Statement], counts: Counter[int]) -> None:
+    """Recover successive conditional arms that jump to one shared join."""
+    out: list[Statement] = []
+    for join in items:
+        end = join.dest
+        if join.kind != "label" or end is None or counts[end] < 1:
+            out.append(join)
+            continue
+        while len(out) >= 5:
+            arm, taken, jump, label, other = out[-5:]
+            if (
+                label.kind != "label"
+                or label.dest is None
+                or counts[label.dest] != 1
+                or jump.kind != "goto"
+                or jump.dest != end
+                or taken.kind not in ("assign", "call")
+                or not _structured(other)
+            ):
+                break
+            # Nested tests all have to pass to reach the next alternative.
+            # Leave a temporary assignment or side exit in its original arm.
+            node = arm
+            terms = []
+            last = arm.last
+            while node.kind == "if" and not node.other and len(node.body) == 1:
+                terms.append(node.rhs[0])
+                last = node.last
+                node = node.body[0]
+            if not terms or node.kind != "goto" or node.dest != label.dest:
+                break
+            test = terms[0]
+            for term in terms[1:]:
+                test = Expr("bin", "and", (test, term))
+            counts[label.dest] = 0
+            counts[end] -= 1
+            out[-5:] = [
+                replace(
+                    arm, rhs=(_condition(invert(test)),), body=[taken], other=[other], last=last
+                )
+            ]
+        if counts[end]:
+            out.append(join)
+    items[:] = out
+
+
 def _skip_guard(items: list[Statement], counts: Counter[int], folder: Folder) -> None:
-    """Replace a private jump over straight-line statements with a guard."""
+    """Replace a private jump over structured statements with a guard."""
     out: list[Statement] = []
     for item in items:
         if item.kind != "label" or item.dest is None or counts[item.dest] != 1:
             out.append(item)
             continue
         first = len(out)
-        while first and out[first - 1].kind in ("return", "break", "call", "assign"):
+        while first and _structured(out[first - 1]):
             first -= 1
         if not first or first == len(out):
             out.append(item)
@@ -568,6 +625,8 @@ def simplify(
             _diamonds(body, counts, folder, follow)
         if folder.jit:
             _private_joins(body, counts, folder)
+        if folder.paired_tests and counts:
+            _alternatives(body, counts)
             _skip_guard(body, counts, folder)
         if follow and follow.dest is not None:
             if body and body[-1] is follow:

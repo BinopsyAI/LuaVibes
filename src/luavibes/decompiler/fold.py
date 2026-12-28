@@ -76,6 +76,14 @@ class Folder:
         self.guidance = guidance
         self.stack_version = stack_version
         self.jit = jit
+        # Lua 5.1 and normalized LuaJIT use a paired JMP for TESTSET,
+        # without the implicit close action of a Lua 5.2/5.3 jump.
+        self.paired_tests = bool(
+            not stack_version
+            and not delayed_method
+            and ssa.cfg.code
+            and ssa.cfg.code[0].version == "5.1"
+        )
         self.empty_arguments = empty_arguments(jit, ssa) if jit else set()
         self.jit_starts = {v: pc for (pc, _), v in ssa.entries.items()} if jit else {}
         self.reserved_keys = (
@@ -781,8 +789,16 @@ class Folder:
         del self.output[start:]
         return True
 
+    def _private_prefix(self, init: Statement, owner: Value, stop: int) -> bool:
+        """Before the flush, only stores folded into this allocation may use it."""
+        reg = init.lhs[0].reg
+        return all(
+            pc >= stop or (pc <= init.last and (pc, reg) in self.consumed)
+            for pc in self.ssa.uses[owner]
+        )
+
     def delayed_constructors(self) -> None:
-        """Join an unobserved empty allocation and its first list flush.
+        """Join a private allocation and its first list flush.
 
         A short circuit while computing a field can prevent local folding.
         Leave the computations and any effects in place. Only the fresh,
@@ -799,7 +815,14 @@ class Folder:
                 stmt.kind == "assign"
                 and len(stmt.lhs) == len(stmt.rhs) == 1
                 and stmt.rhs[0].kind == "table"
-                and not stmt.rhs[0].args
+                and (
+                    not stmt.rhs[0].args
+                    or (
+                        not self.jit
+                        and not self.delayed_method
+                        and all(v.kind == "pair" and v.text for v in stmt.rhs[0].args)
+                    )
+                )
                 and cfg.code[stmt.pc].name == "NEWTABLE"
                 and (not self.jit or stmt.pc not in self.jit.templates)
             ):
@@ -819,7 +842,7 @@ class Folder:
             if (
                 value is None
                 or self.ssa.writes[init.pc].get(reg) != value
-                or any(at < stmt.pc for at in self.ssa.uses[value])
+                or not self._private_prefix(init, value, stmt.pc)
                 or any(node.reg == reg for item in stmt.rhs for node in item.walk())
             ):
                 continue
@@ -832,6 +855,10 @@ class Folder:
                 and not self.delayed_method
                 and self._ordered_fields(init, self.output[start + 1 : at], stmt)
             ):
+                continue
+            if init.rhs[0].args:
+                # Named fields can have effects. Keep the original allocation
+                # and those effects in place unless all fields joined in order.
                 continue
             stmt.kind, stmt.dest = "assign", None
             stmt.lhs, stmt.rhs = init.lhs, (replace(init.rhs[0], args=stmt.rhs),)
@@ -865,7 +892,8 @@ class Folder:
         if next_pc != flush.start:
             return False
         entries.extend(flush.rhs[len(pending) :])
-        init.rhs = (replace(init.rhs[0], args=tuple(entries)),)
+        table = init.rhs[0]
+        init.rhs = (replace(table, args=(*table.args, *entries)),)
         init.last = flush.last
         for item in [*pending, flush]:
             item.kind, item.dest, item.lhs, item.rhs = "nop", None, (), ()
@@ -936,7 +964,10 @@ class Folder:
             ):
                 self._guarded_method(output, stmt)
             if (
-                stmt.kind in ("return", "call", "assign", "forin")
+                (
+                    stmt.kind in ("return", "call", "assign", "forin")
+                    or (self.paired_tests and stmt.kind == "if")
+                )
                 and len(stmt.rhs) == 1
                 and stmt.rhs[0].kind == "call"
                 and len(stmt.rhs[0].args) > 1
@@ -948,8 +979,39 @@ class Folder:
                 output[-1] = arm
             if self.jit and self.reserved_keys and self._reserved_field(output, stmt):
                 continue
+            if self.paired_tests and output and self._conditional_store(output[-1], stmt):
+                output.pop()
             output.append(stmt)
         items[:] = output
+
+    def _conditional_store(self, tmp: Statement, store: Statement) -> bool:
+        """Inline a private conditional result into a stable, named field write."""
+        if (
+            store.kind != "assign"
+            or len(store.lhs) != 1
+            or store.lhs[0].kind != "field"
+            or len(store.rhs) != 1
+            or store.rhs[0].kind != "reg"
+            or len(tmp.rhs) != 1
+            or tmp.rhs[0].kind != "bin"
+            or store.rhs[0].reg not in self.ssa.phis.get(store.start, {})
+        ):
+            return False
+        base = store.lhs[0].args[0]
+        # The assignment may evaluate its address before the RHS. A lookup,
+        # captured receiver or a reused slot could observe a different value.
+        if (
+            base.kind != "reg"
+            or base.reg == store.rhs[0].reg
+            or base.text in self.captured
+            or "[" in base.text
+        ):
+            return False
+        value = self.inline_temporary(tmp, store, store.rhs[0])
+        if value is None:
+            return False
+        store.start, store.rhs = tmp.start, (value,)
+        return True
 
     def _reserved_field(self, output: list[Statement], store: Statement) -> bool:
         """Join a deferred LuaJIT field only while its template remains private."""
@@ -1034,6 +1096,7 @@ class Folder:
         )
         init.rhs = (replace(table, args=(*fields, pair)),)
         init.last = store.last
+        self.consumed.add((store.pc, reg))
         if tmp:
             output.pop()
         return True
@@ -1077,7 +1140,13 @@ class Folder:
         if phi:
             if (
                 tmp.rhs[0].kind != "bin"
-                or tmp.rhs[0].text not in ("and", "or")
+                or not (
+                    tmp.rhs[0].text in ("and", "or")
+                    or (
+                        self.ssa.cfg.code[store.pc].name == "SETTABLE"
+                        and tmp.rhs[0].text in ("==", "~=", "<", "<=", ">", ">=")
+                    )
+                )
                 or self.ssa.reads[ref.pc].get(ref.reg) != phi.value
                 or self.ssa.uses.get(phi.value) != [ref.pc]
                 or not all(
@@ -1090,12 +1159,13 @@ class Folder:
         return value.substitute(ref, _single_value(tmp))
 
     def join_open_tables(self, items: list[Statement], helper: str) -> bool:
-        """Retry LuaJIT list tails after short-circuit expressions take shape.
+        """Retry open list tails after short-circuit expressions take shape.
 
         Return whether any open store still needs the generic helper.
         """
         keep = False
         output: list[Statement] = []
+        joined: Expr | None = None
         for stmt in items:
             if stmt.body:
                 keep |= self.join_open_tables(stmt.body, helper)
@@ -1106,7 +1176,20 @@ class Folder:
                 and stmt.rhs[0].kind == "call"
                 and stmt.rhs[0].args[0] == Expr("name", helper)
             ):
-                keep |= not self._open_table(output, stmt)
+                joined = stmt.lhs[0] if self._open_table(output, stmt) else None
+                keep |= joined is None
+            else:
+                # An inner constructor may now be the final argument of a
+                # call whose result initializes the next outer field.
+                if (
+                    joined is not None
+                    and stmt.kind == "assign"
+                    and len(stmt.rhs) == 1
+                    and stmt.rhs[0].kind == "call"
+                    and any(arg.reg == joined.reg for arg in stmt.rhs[0].args[1:])
+                ):
+                    self._guarded_arguments(output, stmt, constructor=True)
+                joined = None
             output.append(stmt)
         items[:] = output
         return keep
@@ -1145,7 +1228,7 @@ class Folder:
         """Fold the producer without closing the final result list."""
         tail = tail_call.rhs[0]
         if tail.kind == "call":
-            self._guarded_arguments(pending, tail_call)
+            self._guarded_arguments(pending, tail_call, constructor=True)
             tail = tail_call.rhs[0]
             if pending and tail.args[0].kind == "reg":
                 prev = pending[-1]
@@ -1166,9 +1249,11 @@ class Folder:
 
     def _open_table(self, output: list[Statement], stmt: Statement) -> bool:
         args = stmt.rhs[0].args
-        if len(args) != 4 or not args[-1].expand or not args[2].text.isdecimal():
+        if len(args) < 4 or not args[-1].expand or not args[2].text.isdecimal():
             return False
-        base, offset, tail = args[1], int(args[2].text), args[3]
+        base, offset, tail = args[1], int(args[2].text), args[-1]
+        if (self.jit and len(args) != 4) or (not self.jit and offset):
+            return False
         reg = base.reg
         if base.kind != "reg" or reg < 0 or self.observed(base, stmt.pc) or "[" in base.text:
             return False
@@ -1196,16 +1281,48 @@ class Folder:
         ):
             return False
 
+        table = init.rhs[0]
+        fixed = args[3:-1]
+        if (
+            fixed
+            and at + 1 < len(output)
+            and self._private_prefix(init, owner, stmt.pc)
+            and all(
+                field.kind == "pair" and field.text and field.args[-1].kind == "literal"
+                for field in table.args
+            )
+            and not any(node.reg == reg for arg in args[3:] for node in arg.walk())
+        ):
+            # Leave fixed-result computations in place. Only a private
+            # allocation and constant named fields may move past them.
+            stmt.kind, stmt.lhs = "assign", init.lhs
+            stmt.rhs = (replace(table, args=(*table.args, *args[3:])),)
+            self.delayed_tables[init.pc] = tuple(range(init.pc, init.last + 1))
+            del output[at]
+            return True
+
         # Work on a private prefix. No actual statement is removed on a failed match.
         pending = [self._literal_argument(op) or op for op in output[at + 1 :]]
         tail_call = replace(stmt, rhs=(tail,))
-        self._open_tail(pending, tail_call)
-        tail = tail_call.rhs[0]
-        table = init.rhs[0]
+        if not fixed:
+            # A prefix evaluated before a fixed expression cannot move
+            # across it to become part of the final call.
+            self._open_tail(pending, tail_call)
+            tail = tail_call.rhs[0]
         fields = list(table.args)
         writes = {v.pc for v in fields if v.kind == "pair" and v.pc >= 0}
+        # Converting TSETB pairs to positional fields discards their key
+        # nodes. Count only stores already absorbed by this allocation.
+        writes.update(
+            pc
+            for pc in self.ssa.uses[owner]
+            if start < pc <= init.last
+            and (pc, reg) in self.consumed
+            and self.ssa.cfg.code[pc].name == "SETTABLE"
+            and self.ssa.cfg.code[pc].a == reg
+        )
         delayed: Statement | None = None
-        if pending and pending[0].kind == "if":
+        if self.jit and pending and pending[0].kind == "if":
             # A conditional may compute one later element. Moving an
             # earlier *read* is only safe for an invariant uncaptured slot
             # or literal. Never move an effect across the test.
@@ -1232,9 +1349,19 @@ class Folder:
         # Every use before the final open store must be one of these
         # writes. An alias, capture, or a computed key requires the helper.
         if any(pc < stmt.pc and pc not in writes for pc in self.ssa.uses[owner]) or any(
-            part.reg == reg for x in (*fields, tail) for part in x.walk()
+            part.reg == reg for x in (*fields, *fixed, tail) for part in x.walk()
         ):
             return False
+        if not self.jit:
+            # A PUC SETLIST offset counts earlier batches, not prior
+            # indexed writes. A record-only prefix cannot collide with
+            # a positional result. Never turn an indexed write into one.
+            if not all(
+                field.kind == "pair" and (_key(field) or "").startswith('"') for field in fields
+            ):
+                return False
+            fields.extend(fixed)
+            offset = len(fixed)
         result = open_constructor(table, fields, tail, offset)
         if result is None:
             return False
@@ -1244,11 +1371,16 @@ class Folder:
             self.delayed_tables[init.pc] = tuple(range(init.pc, init.last + 1))
             output[at:] = [delayed]
         else:
-            stmt.start = init.start
+            # The allocation owns the SSA definition. Make a nested table
+            # eligible for substitution only after proving all its stores.
+            self.consumed.update((pc, reg) for pc in writes | {stmt.pc})
+            stmt.pc, stmt.start = init.pc, init.start
             del output[at:]
         return True
 
-    def _guarded_arguments(self, output: list[Statement], stmt: Statement) -> None:
+    def _guarded_arguments(
+        self, output: list[Statement], stmt: Statement, *, constructor: bool = False
+    ) -> None:
         """Inline the ordered prefix of one call, including merged arguments."""
         call = stmt.rhs[0]
         pc = call.args[0].pc
@@ -1280,7 +1412,14 @@ class Folder:
             ):
                 return
             value = part.rhs[0]
-            if value.kind == "bin" and value.text in ("and", "or"):
+            if value.kind == "bin" and (
+                value.text in ("and", "or")
+                or (
+                    self.paired_tests
+                    and value.text in ("==", "~=", "<", "<=", ">", ">=")
+                    and arg.reg in self.ssa.phis.get(after, {})
+                )
+            ):
                 # No external control path enters this merge. Its value
                 # must feed this argument and no later read or phi input.
                 phi = self.ssa.phis.get(after, {}).get(arg.reg)
@@ -1295,7 +1434,9 @@ class Folder:
             elif after in self.targets or not self._single_use(part, arg.reg, arg):
                 return
             values.append(_single_value(part))
-        if not merged:
+        # A private constructor can depend on the whole contiguous
+        # call prefix, even when every argument has a single definition.
+        if not merged and not constructor:
             return
         stmt.start = parts[0].start
         stmt.rhs = (replace(call, args=(*values, *call.args[width:])),)
