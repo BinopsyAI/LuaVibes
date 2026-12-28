@@ -2,6 +2,12 @@
 
 The [snapshot catalog](research/catalog.json) records 446 public downloads from 6 archives and source hosts. 420 contained recognized source files. Their 77,392 files yielded 373 distinct sets of inspected source paths and bytes. These are counts of snapshots and content sets. A mirror can have additional documentation, and a port can contain an independent implementation of the same algorithm.
 
+## Credits
+
+[Coldzer0’s cLuaDecompiler](https://github.com/Coldzer0/LuaDecompiler/tree/e75c48a73008187e88cc5a50a2dd06b884247923) informed the architecture of LuaVibes. We adapted regression fixtures and an opcode table example from that project. [NOTICE](../NOTICE) records the attribution and license.
+
+Other projects shaped individual features. The LuaDec family informed function selection, unluac informed the reversible assembly workflow, and [JTE’s Lua decompiler](#follow-up-on-jte) helped us improve method calls and table constructors. The [findings table](#findings-and-decisions) credits the tools, papers and virtual machine sources behind these and other decisions. The [snapshot catalog](research/catalog.json) records the wider survey and the revisions we reviewed.
+
 ## Search the local catalog
 
 Open `luavibes-0.6.0-research.html` from the release bundle or build it from the source tree.

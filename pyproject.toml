@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "LuaVibes"
 version = "0.6.0"
-description = "Static Lua, LuaJIT and Luau bytecode analysis, disassembly, assembly and source recovery"
+description = "Lua decompiler and disassembler for reverse engineering, with support for LuaJIT, Luau and firmware for MIPS and ARM devices"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "AGPL-3.0-only"

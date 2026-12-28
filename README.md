@@ -1,6 +1,8 @@
 # LuaVibes
 
-Lua decompiler and disassembler for the Binopsy pipeline.
+LuaVibes is a Lua decompiler and disassembler for reverse engineering.
+
+While analyzing firmware for MIPS and ARM devices, we kept finding compiled Lua scripts that our tools couldn’t handle. Support varied by Lua version, byte order and number format. We vibe-coded LuaVibes to fill those gaps in our own work. Now we’re sharing it so you can use it in yours.
 
 LuaVibes disassembles PUC-Lua bytecode from **Lua 2.4 through 5.5**, **LuaJIT 2.0 and 2.1** and explicitly selected **Luau** dumps. It recovers source for the early stack and later register machines, supported LuaJIT operations and ordinary Luau 1–14 programs. The experimental Luau 100 class layout supports inspection and lossless listing round trips. See the [version guide](docs/versions.md) for supported layouts and limits.
 
@@ -205,6 +207,8 @@ The wheel is independent of native Lua and QEMU. For development, the [build gui
 - Unusual control flow can retain labels, explicit temporary variables or helper functions. Some patterns cannot be reconstructed safely. In that case the CLI reports an error and `-d` remains useful. Unknown instructions retain their raw word in the listing.
 - Treat recovered code as untrusted. Inspect it before deciding whether to run it.
 
-## License
+## License and credits
 
-LuaVibes is distributed under [AGPL-3.0-only](LICENSE). [NOTICE](NOTICE) credits cLuaDecompiler and its adapted fixtures. Upstream Lua, LuaJIT, musl, CPython and test dependencies retain their own licenses. The Pascal project is independent and is not needed at build time or runtime.
+LuaVibes is licensed under [AGPL-3.0-only](LICENSE). Third-party components retain their own licenses. See [NOTICE](NOTICE) for copyright notices and attribution for adapted materials.
+
+We drew inspiration from many Lua decompilers, disassemblers and research projects. Our [credits and research notes](docs/research.md#credits) link to those projects and explain how they shaped LuaVibes.
