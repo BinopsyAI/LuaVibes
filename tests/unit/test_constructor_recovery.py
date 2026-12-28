@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import pytest
 
-from luadec import decompile, listing, load, load_luau, reconstruct
-from luadec.decompiler.ast import Expr
-from luadec.decompiler.jit_tables import positional
+from luavibes import decompile, listing, load, load_luau, reconstruct
+from luavibes.decompiler.ast import Expr
+from luavibes.decompiler.jit_tables import positional
 
 
 @pytest.mark.parametrize("kind", ["luajit-v2.0", "luajit-fr1", "luajit-v2.1"])
@@ -70,7 +70,7 @@ def test_no_speculative_padding_or_reversed_dynamic_keys() -> None:
 
 @pytest.mark.parametrize("kind,gap", [("luajit-v2.0", 0), ("luajit-fr1", 0), ("luajit-v2.1", 1)])
 def test_native_luajit_call_windows(pattern_bytes: dict[str, bytes], kind: str, gap: int) -> None:
-    from luadec import assemble, assembly, disassemble
+    from luavibes import assemble, assembly, disassemble
 
     data = pattern_bytes[f"method-{kind}"]
     c = load(data)

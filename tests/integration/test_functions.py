@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from luadec import (
+from luavibes import (
     LuaError,
     apply_symbols,
     disassemble,
@@ -18,8 +18,8 @@ from luadec import (
     load_luau,
     reconstruct,
 )
-from luadec.analysis import dump_ssa
-from luadec.cli import main
+from luavibes.analysis import dump_ssa
+from luavibes.cli import main
 
 
 @pytest.mark.parametrize(

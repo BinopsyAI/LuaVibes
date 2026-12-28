@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__, apply_symbols, disassemble, reconstruct, scan, verify
-from .assembly import assemble
+from .assembly import ASSEMBLY_PREFIXES, assemble
 from .assembly import render as render_assembly
 from .binary.extractor import Embedded, identify
 from .binary.reader import Buffer, mapped
@@ -31,7 +31,7 @@ from .symbols import MissingSymbols, symbol_file, symbol_map
 
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        prog="luadec",
+        prog="luavibes",
         allow_abbrev=False,
         description="Inspect and recover PUC-Lua 2.4 through 5.5, LuaJIT 2.x and Luau bytecode.",
     )
@@ -100,14 +100,14 @@ def parser() -> argparse.ArgumentParser:
         dest="mode",
         action="store_const",
         const="assembly",
-        help="write a reversible LuaDec assembly listing",
+        help="write a reversible LuaVibes assembly listing",
     )
     mode.add_argument(
         "--assemble",
         dest="mode",
         action="store_const",
         const="assemble",
-        help="assemble a LuaDec listing to -o FILE, or use -o - for a pipe",
+        help="assemble a LuaVibes listing to -o FILE, or use -o - for a pipe",
     )
     mode.add_argument(
         "--compare",
@@ -294,7 +294,7 @@ def _output(path: Path | None, data: str | bytes, source: Path) -> None:
     if path.is_file() and not path.is_symlink() and path.stat().st_nlink > 1:
         # Existing reports can be hardlinked duplicates. Replacing only
         # this directory entry leaves the other results independent.
-        with tempfile.TemporaryDirectory(prefix=".luadec-", dir=path.parent) as tmp:
+        with tempfile.TemporaryDirectory(prefix=".luavibes-", dir=path.parent) as tmp:
             dest = Path(tmp) / "output"
             dest.write_bytes(payload)
             dest.chmod(path.stat().st_mode & 0o777)
@@ -312,7 +312,9 @@ def _write_pair(source: Path, text: str, sidecar: Path, document: str) -> None:
                 raise LuaError(f"expected a regular file for paired output: {dest}")
             dest.parent.mkdir(parents=True, exist_ok=True)
             scratch = Path(
-                stack.enter_context(tempfile.TemporaryDirectory(prefix=".luadec-", dir=dest.parent))
+                stack.enter_context(
+                    tempfile.TemporaryDirectory(prefix=".luavibes-", dir=dest.parent)
+                )
             )
             temp = scratch / "new"
             temp.write_bytes((body + "\n").encode())
@@ -334,7 +336,7 @@ def _write_pair(source: Path, text: str, sidecar: Path, document: str) -> None:
 
 
 def _prior_report(path: Path, verify_mode: bool) -> bool:
-    """Recognize only prior LuaDec reports when an output is also a tree input."""
+    """Recognize only prior LuaVibes reports when an output is also a tree input."""
     if path.stat().st_size > 64 * 1024 * 1024:
         return False
     try:
@@ -538,7 +540,7 @@ class _Run:
             receipt["inferred_names"] = [asdict(h) for h in result.inferred_names]
             if result.inferred_names:
                 print(
-                    f"luadec: {len(result.inferred_names)} labels inferred from bytecode",
+                    f"luavibes: {len(result.inferred_names)} labels inferred from bytecode",
                     file=sys.stderr,
                 )
         if result.function != "main":
@@ -574,13 +576,13 @@ class _Run:
                 raise LuaError("strict verification requires matching executable fields")
             if not a.json:
                 print(
-                    f"luadec: {receipt['file']} {item.offset:#x}: {check.status}: {check.message}",
+                    f"luavibes: {receipt['file']} {item.offset:#x}: {check.status}: {check.message}",
                     file=sys.stderr,
                 )
         if a.debug or a.strict or a.verify or a.source_map or a.symbols:
             for issue in result.diagnostics:
                 if issue.severity == "warning" or a.debug:
-                    print(f"luadec: {receipt['file']} {item.offset:#x}: {issue}", file=sys.stderr)
+                    print(f"luavibes: {receipt['file']} {item.offset:#x}: {issue}", file=sys.stderr)
         if result.source_map is not None:
             result.source_map["file"] = receipt["file"]
             if a.verify:
@@ -618,7 +620,9 @@ def _process(
         if args.mode == "assemble":
             dest = output
             if batch and output:
-                if path.suffix.lower() != ".lasm" and data[:10] != b".luadec 1 ":
+                if path.suffix.lower() != ".lasm" and not any(
+                    data[: len(prefix)] == prefix for prefix in ASSEMBLY_PREFIXES
+                ):
                     return 0
                 dest = batch.destination(output, ".luac")
             elif output is not None and output.is_dir():
@@ -710,7 +714,7 @@ def _process(
                             raise
                         receipt["symbols"] = None
                         if args.debug:
-                            print(f"luadec: {path}: no matching symbol file", file=sys.stderr)
+                            print(f"luavibes: {path}: no matching symbol file", file=sys.stderr)
                 sidecar = run.sidecar(path, dest, multiple)
                 run.check(path, dest, sidecar, batch, ref)
                 if ref is not None:
@@ -719,7 +723,7 @@ def _process(
                     assert chunk.symbols
                     receipt["symbols"] = asdict(chunk.symbols)
                     print(
-                        f"luadec: {path} {item.offset:#x}: candidate symbols from {ref}",
+                        f"luavibes: {path} {item.offset:#x}: candidate symbols from {ref}",
                         file=sys.stderr,
                     )
                 result: str | bytes
@@ -845,7 +849,7 @@ def main(argv: list[str] | None = None) -> int:
             _output(output, result, Path(__file__))
             return 0
         except (OSError, ValueError, OverflowError) as exc:
-            print(f"luadec: {exc}", file=sys.stderr)
+            print(f"luavibes: {exc}", file=sys.stderr)
             return 1
     if args.pattern_profile is not None:
         cli.error("--pattern-profile requires --pattern-catalog")
@@ -1036,7 +1040,7 @@ def main(argv: list[str] | None = None) -> int:
                                 executed=False,
                             )
                         )
-                    print(f"luadec: {path}: {exc}", file=sys.stderr)
+                    print(f"luavibes: {path}: {exc}", file=sys.stderr)
                     failures += 1
         else:
             try:
@@ -1083,7 +1087,7 @@ def main(argv: list[str] | None = None) -> int:
             _output(args.output, text, args.input)
         return 1 if failures else 0
     except (OSError, ValueError, OverflowError) as exc:
-        print(f"luadec: {exc}", file=sys.stderr)
+        print(f"luavibes: {exc}", file=sys.stderr)
         return 1
 
 

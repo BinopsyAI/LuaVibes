@@ -163,7 +163,7 @@ def lifetimes(
                 )
             f["blocks"] = blocks
     return dict(
-        schema="luadec.ssa.v1" if ssa else "luadec.locals.v1",
+        schema="luavibes.ssa.v1" if ssa else "luavibes.locals.v1",
         version=chunk.version,
         symbols=chunk.symbols.kind if chunk.symbols else None,
         block_positions="normalized"

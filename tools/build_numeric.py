@@ -125,7 +125,7 @@ def build(release: str, t: Target, *, offline: bool = True, force: bool = False)
             check=True,
             cwd=tmp,
         ).stdout
-        from luadec import load
+        from luavibes import load
 
         h = load(raw).header
         if (

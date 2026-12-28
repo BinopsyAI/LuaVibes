@@ -89,7 +89,7 @@ def _program(c: Chunk, explicit: str | Path | None) -> Path:
     # Only consider the project's own checksummed native build or tools
     # on an absolute PATH entry. Never search next to an input by default.
     pkg = Path(__file__).resolve().parent
-    configured = os.environ.get("LUADEC_COMPILER_ROOT")
+    configured = os.environ.get("LUAVIBES_COMPILER_ROOT")
     if (configured or pkg.parent.name == "src") and sys.platform.startswith("linux"):
         root = Path(configured).resolve() if configured else pkg.parent.parent
         version = c.version
@@ -223,7 +223,7 @@ def _compile(
     if os.name == "nt":
         env["SystemRoot"] = os.environ.get("SystemRoot", "")
     with (
-        tempfile.TemporaryDirectory(prefix="luadec-") as cwd,
+        tempfile.TemporaryDirectory(prefix="luavibes-") as cwd,
         tempfile.TemporaryFile() as out,
         tempfile.TemporaryFile() as err,
     ):

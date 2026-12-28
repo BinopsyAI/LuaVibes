@@ -11,7 +11,7 @@ import pytest
 from targets import ARTIFACTS, RELEASES
 from validate import execute, trusted
 
-from luadec import (
+from luavibes import (
     OpcodeTable,
     ReconstructionError,
     compare_chunks,
@@ -20,7 +20,7 @@ from luadec import (
     reconstruct,
     verify,
 )
-from luadec.cli import main
+from luavibes.cli import main
 
 
 def compile_source(version: str, text: str, stripped: bool = False):
@@ -239,9 +239,9 @@ def test_jit_cdata_and_condition_are_part_of_verification(kind: str) -> None:
 def test_configured_compiler_root(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     c = compile_source("5.4", "return 17")
     recovered = reconstruct(c)
-    monkeypatch.setenv("LUADEC_COMPILER_ROOT", str(tmp_path))
+    monkeypatch.setenv("LUAVIBES_COMPILER_ROOT", str(tmp_path))
     assert verify(c, recovered).status == "unavailable"
-    monkeypatch.setenv("LUADEC_COMPILER_ROOT", str(ARTIFACTS.parent))
+    monkeypatch.setenv("LUAVIBES_COMPILER_ROOT", str(ARTIFACTS.parent))
     assert verify(c, recovered).status == "exact"
 
 
@@ -274,7 +274,7 @@ def test_auto_compiler_is_protected_from_report(
     path.chmod(0o700)
     import importlib
 
-    module = importlib.import_module("luadec.verify")
+    module = importlib.import_module("luavibes.verify")
     monkeypatch.setattr(module, "_program", lambda chunk, compiler: path)
     src = tmp_path / "input"
     src.write_bytes(execute([str(ARTIFACTS / "x86_64/5.2/luac"), "-o", "-", "-"], b"return 1")[0])
@@ -312,7 +312,7 @@ def test_compiler_obeys_inherited_process_limits(tmp_path: Path) -> None:
         sys.executable,
         "-B",
         "-m",
-        "luadec",
+        "luavibes",
         "--compiler",
         str(program),
         "--verify",

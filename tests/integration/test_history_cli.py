@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from luadec.cli import main
+from luavibes.cli import main
 
 
 def test_explicit_luau_cli(fixtures: Path, tmp_path: Path, capsys) -> None:

@@ -130,7 +130,7 @@ def control_flow(
     """Return native basic blocks. Post-dominator zero is the synthetic exit."""
     data = native(chunk, function=function, children=children, table=table)
     return dict(
-        schema="luadec.cfg.v1",
+        schema="luavibes.cfg.v1",
         version=chunk.version,
         chunk_sha256=chunk.sha256,
         functions=[graph_for(f) for f in data["functions"]],
@@ -144,7 +144,7 @@ def _escape(value: str) -> str:
 def graphviz(doc: Record) -> str:
     """Render DOT without filenames, untrusted source labels or string constants."""
     lines = [
-        "digraph LuaDec {",
+        "digraph LuaVibes {",
         '  graph [rankdir=TB, bgcolor="#ffffff", fontname="sans-serif"];',
         '  node [shape=box, style="rounded,filled", color="#39716d", fillcolor="#f3fafa", fontname="monospace"];',
         '  edge [color="#536574", fontname="sans-serif", fontsize=10];',

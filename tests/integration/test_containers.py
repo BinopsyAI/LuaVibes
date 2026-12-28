@@ -5,9 +5,9 @@ from pathlib import Path
 
 import pytest
 
-from luadec import scan
-from luadec.binary.extractor import identify
-from luadec.chunk.header import MAGIC
+from luavibes import scan
+from luavibes.binary.extractor import identify
+from luavibes.chunk.header import MAGIC
 
 
 @pytest.mark.parametrize(

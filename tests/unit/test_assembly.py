@@ -8,10 +8,10 @@ from pathlib import Path
 
 import pytest
 
-from luadec import Limits, LuaError, assemble, assembly, load, scan
-from luadec.assembly.wire import variable
-from luadec.binary.reader import Reader
-from luadec.opcodes import TABLES, instructions
+from luavibes import Limits, LuaError, assemble, assembly, load, scan
+from luavibes.assembly.wire import variable
+from luavibes.binary.reader import Reader
+from luavibes.opcodes import TABLES, instructions
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
 SAMPLES = sorted(
@@ -26,7 +26,7 @@ def test_every_reference_word(name: str) -> None:
     raw = (FIXTURES / name).read_bytes()
     version = "luau" if name.startswith("luau/") else None
     text = assembly(raw, version=version)
-    assert text.startswith(".luadec 1 ")
+    assert text.startswith(".luavibes 1 ")
     assert ".code main " in text
     assert assemble(text) == raw
     assert assemble(text.replace("\n", "\r\n").encode()) == raw
@@ -109,7 +109,7 @@ def test_bad_sections_and_limits() -> None:
         text + "\n.bytes 00",
         text.replace(".end", "", 1),
         text.replace(".header", ".op", 1),
-        ".luadec 1 5.3 little 4",
+        ".luavibes 1 5.3 little 4",
     ):
         with pytest.raises(LuaError):
             assemble(changed)

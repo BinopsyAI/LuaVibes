@@ -15,7 +15,7 @@ from inspection_worker import digest, run
 from targets import ARTIFACTS, RELEASES, ROOT, TARGETS
 from validate import FIXTURES, execute, save_report, source_hashes, trusted
 
-from luadec import (
+from luavibes import (
     assemble,
     assembly,
     difference,
@@ -25,11 +25,11 @@ from luadec import (
     reconstruct,
     verify,
 )
-from luadec.comparison import changes
-from luadec.inspection.selection import selected
-from luadec.luau import LuauChunk
-from luadec.stack.lower import lower as lower_stack
-from luadec.verify import _compile, _program
+from luavibes.comparison import changes
+from luavibes.inspection.selection import selected
+from luavibes.luau import LuauChunk
+from luavibes.stack.lower import lower as lower_stack
+from luavibes.verify import _compile, _program
 
 WORKER = ROOT / "tools/inspection_worker.py"
 

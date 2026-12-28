@@ -6,14 +6,14 @@ When rebuilding this collection, compare the case names, compiler configurations
 
 ## Start with the capture test
 
-Extract `luadec-0.5.1-edge-cases.zip`, change into `edge-cases` and run these commands.
+Extract `luavibes-0.6.0-edge-cases.zip`, change into `edge-cases` and run these commands.
 
 ```sh
 sha256sum -c SHA256SUMS
 case_dir=cases/linux-x86_64-5.1.5/high_capture-debug
-luadec --disasm "$case_dir/input.luac"
-luadec --ssa-dump "$case_dir/input.luac"
-luadec --dec "$case_dir/input.luac" -o check.lua
+luavibes --disasm "$case_dir/input.luac"
+luavibes --ssa-dump "$case_dir/input.luac"
+luavibes --dec "$case_dir/input.luac" -o check.lua
 diff -u "$case_dir/recovered.lua" check.lua
 ```
 
@@ -26,7 +26,7 @@ The sample `legacy_excess` supplies a fourth expression to a generic `for`. In t
 ```sh
 for version in 5.3.3 5.3.4; do
   d=cases/linux-x86_64-$version/legacy_excess-debug
-  luadec -d "$d/input.luac"
+  luavibes -d "$d/input.luac"
   cat "$d/stdout.bin"
 done
 ```

@@ -1,6 +1,6 @@
-# LuaDec 0.2.1 changes and checks
+# LuaVibes 0.2.1 changes and checks
 
-Use `luadec --version` to identify the installed build. This patch covers the supported PUC-Lua 5.1 to 5.5 and LuaJIT 2.0 and 2.1 formats. The [example collection](edge-cases.md) contains small programs compiled for 70 configurations. The [validation guide](validation.md) gives the commands and prerequisites for repeating the checks.
+Use `luavibes --version` to identify the installed build. This patch covers the supported PUC-Lua 5.1 to 5.5 and LuaJIT 2.0 and 2.1 formats. The [example collection](edge-cases.md) contains small programs compiled for 70 configurations. The [validation guide](validation.md) gives the commands and prerequisites for repeating the checks.
 
 ## Observable differences
 

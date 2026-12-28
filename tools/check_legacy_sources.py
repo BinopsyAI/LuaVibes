@@ -16,7 +16,7 @@ from check_legacy import compile_source, modes
 from targets import ARTIFACTS, TARGETS, fetch
 from validate import save_report, source_hashes
 
-from luadec import assemble, assembly, compare_chunks, load, reconstruct
+from luavibes import assemble, assembly, compare_chunks, load, reconstruct
 
 REVISION = "51c6e775d573d0cffec79a9c69459bec914d6570"
 ARCHIVE = f"https://codeload.github.com/styinx/lua4dec/zip/{REVISION}"

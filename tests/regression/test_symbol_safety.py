@@ -9,8 +9,8 @@ from build_dialects import OUT
 from targets import ARTIFACTS, RELEASES
 from validate import execute
 
-from luadec import LuaError, apply_symbols, decompile, load, symbol_map
-from luadec.chunk.prototype import Chunk
+from luavibes import LuaError, apply_symbols, decompile, load, symbol_map
+from luavibes.chunk.prototype import Chunk
 
 VERSIONS = [*RELEASES, "luajit-v2.0", "luajit-v2.1", "luajit-fr1"]
 CAPTURE = b"""local x=1

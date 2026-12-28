@@ -6,7 +6,7 @@ import pytest
 from targets import ARTIFACTS, RELEASES
 from validate import execute
 
-from luadec import decompile, difference, load, reconstruct
+from luavibes import decompile, difference, load, reconstruct
 
 
 def compile_only(version: str, source: bytes, strip: bool = True):

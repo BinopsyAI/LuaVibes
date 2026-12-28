@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from luadec import (
+from luavibes import (
     LuaError,
     compiler_patterns,
     decompile,
@@ -16,8 +16,8 @@ from luadec import (
     pattern_catalog,
     reconstruct,
 )
-from luadec.opcodes import TABLES
-from luadec.patterns.signatures import fingerprint, profile
+from luavibes.opcodes import TABLES
+from luavibes.patterns.signatures import fingerprint, profile
 
 
 @pytest.mark.parametrize(
@@ -226,7 +226,7 @@ def test_luau_key_range_includes_auxiliary_word(pattern_bytes: dict[str, bytes])
 
 
 def test_suppressed_signatures_are_not_live():
-    from luadec.patterns.policy import policy
+    from luavibes.patterns.policy import policy
 
     data = policy()
     for meta in data["profiles"].values():

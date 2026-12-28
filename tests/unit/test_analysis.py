@@ -2,11 +2,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from luadec import load
-from luadec.analysis import analyze, dump_ssa
-from luadec.analysis.cfg import immediate_dominators
-from luadec.chunk.prototype import Prototype
-from luadec.opcodes import TABLES
+from luavibes import load
+from luavibes.analysis import analyze, dump_ssa
+from luavibes.analysis.cfg import immediate_dominators
+from luavibes.chunk.prototype import Prototype
+from luavibes.opcodes import TABLES
 
 
 def test_dominance_and_post_dominance() -> None:
@@ -72,7 +72,7 @@ def test_portable_constant_folding_and_lua_truth() -> None:
 
 
 def test_length_and_negation_follow_the_number_layout(fixtures: Path) -> None:
-    from luadec import listing
+    from luavibes import listing
 
     for version in TABLES:
         if version == "5.0":

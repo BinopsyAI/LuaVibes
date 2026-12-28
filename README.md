@@ -1,10 +1,16 @@
-# LuaDec
+# LuaVibes
 
 Lua decompiler and disassembler for the Binopsy pipeline.
 
-LuaDec disassembles PUC-Lua bytecode from **Lua 2.4 through 5.5**, **LuaJIT 2.0 and 2.1** and explicitly selected **Luau** dumps. It recovers source for the early stack and later register machines, supported LuaJIT operations and ordinary Luau 1–14 programs. The experimental Luau 100 class layout supports inspection and lossless listing round trips. See the [version guide](docs/versions.md) for supported layouts and limits.
+LuaVibes disassembles PUC-Lua bytecode from **Lua 2.4 through 5.5**, **LuaJIT 2.0 and 2.1** and explicitly selected **Luau** dumps. It recovers source for the early stack and later register machines, supported LuaJIT operations and ordinary Luau 1–14 programs. The experimental Luau 100 class layout supports inspection and lossless listing round trips. See the [version guide](docs/versions.md) for supported layouts and limits.
 
 The Python package uses only the standard library. It can locate and extract directly embedded chunks from ELF, Windows PE and Mach-O files. Analysis is static. The CLI never executes an input program. Optional verification sends generated text to a separate compiler.
+
+## Upgrading to LuaVibes 0.6
+
+Install the [current release](https://github.com/BinopsyAI/LuaVibes/releases/latest) or use the checkout below. Run `luavibes` or `python -m luavibes` and import the `luavibes` package. If you keep the optional reference compilers elsewhere, set `LUAVIBES_COMPILER_ROOT` to the directory containing their builds.
+
+Generated assembly starts with `.luavibes 1`. JSON schema identifiers use the `luavibes.` prefix. Existing version-one assembly files and symbol maps from the 0.5 series remain valid inputs. Scripts that consume JSON should use the new identifiers.
 
 ## Install and try it
 
@@ -14,15 +20,15 @@ Use Python 3.11 or newer from the project root.
 python -m venv .venv
 source .venv/bin/activate
 python -m pip install -e .
-luadec --help
+luavibes --help
 ```
 
 The sample below is big-endian Lua 5.5 from PowerPC64. It works on a little-endian host without emulation.
 
 ```sh
-luadec -d tests/fixtures/chunks/ppc64-5.5-debug.luac
-luadec --disasm --json tests/fixtures/chunks/ppc64-5.5-debug.luac -o listing.json
-luadec tests/fixtures/chunks/ppc64-5.5-debug.luac -o recovered.lua
+luavibes -d tests/fixtures/chunks/ppc64-5.5-debug.luac
+luavibes --disasm --json tests/fixtures/chunks/ppc64-5.5-debug.luac -o listing.json
+luavibes tests/fixtures/chunks/ppc64-5.5-debug.luac -o recovered.lua
 ```
 
 **`-d`, `--disasm` and `--dis` are equivalent.** The listing covers every nested function. The [opcode reference](docs/opcodes.md) lists ordinals and formats for the six Lua 5.x releases. It shows the instruction number, source line when available, mnemonic, numeric operands and resolved references.
@@ -37,13 +43,13 @@ luadec tests/fixtures/chunks/ppc64-5.5-debug.luac -o recovered.lua
 
 ```sh
 sample=tests/fixtures/chunks/ppc64-5.5-debug.luac
-luadec --html "$sample" -o program.html
-luadec --functions "$sample"
-luadec -d --raw -f main.0 "$sample"
-luadec --cfg --json "$sample" -o blocks.json
-luadec --strings "$sample"
-luadec --xref R1 "$sample"
-luadec --luau --dec tests/fixtures/luau/v14-shared.luac
+luavibes --html "$sample" -o program.html
+luavibes --functions "$sample"
+luavibes -d --raw -f main.0 "$sample"
+luavibes --cfg --json "$sample" -o blocks.json
+luavibes --strings "$sample"
+luavibes --xref R1 "$sample"
+luavibes --luau --dec tests/fixtures/luau/v14-shared.luac
 ```
 
 Open `program.html` locally to follow branches, inspect registers and values, and navigate between source lines and byte offsets. It embeds the analyzed program. Keep it private when the original is private.
@@ -51,7 +57,7 @@ Open `program.html` locally to follow branches, inspect registers and values, an
 Use `--function main.0` on its own to recover a child. A function with captures is exported as a factory that accepts the missing values. The [inspection guide](docs/inspection.md) covers function paths, the offline viewer, graphs, string searches and the Python API. To rebuild a binary from an editable listing, use [lossless assembly](docs/assembly.md).
 
 ```sh
-luadec --assembly "$sample" | luadec --assemble - -o - | cmp "$sample" -
+luavibes --assembly "$sample" | luavibes --assemble - -o - | cmp "$sample" -
 ```
 
 The [research report](docs/research.md) and [catalog](docs/research/catalog.json) record the surveyed implementations, format references and integration decisions, including the LuaJIT method and constructor work in 0.5.0. Run `python tools/research_catalog.py --html research.html` to browse the catalog offline.
@@ -59,84 +65,84 @@ The [research report](docs/research.md) and [catalog](docs/research/catalog.json
 ## Inspect compiler decisions
 
 ```sh
-luadec --patterns "$sample"
-luadec --patterns --json "$sample" -o evidence.json
-luadec --pattern-catalog
-luadec --pattern-catalog --html -o patterns.html
-luadec --pattern-catalog precision --html -o precision.html
-luadec --pattern-catalog gt.calls --pattern-profile "Lua 5.4"
+luavibes --patterns "$sample"
+luavibes --patterns --json "$sample" -o evidence.json
+luavibes --pattern-catalog
+luavibes --pattern-catalog --html -o patterns.html
+luavibes --pattern-catalog precision --html -o precision.html
+luavibes --pattern-catalog gt.calls --pattern-profile "Lua 5.4"
 ```
 
 Open `patterns.html` to compare two source forms, compiler versions or optimization levels side by side.
 
-The [compiler pattern database](docs/patterns.md) records pairs of source examples and the native programs emitted by the pinned compilers. The **Patterns** tab in the HTML explorer links the examples to matching instructions. A compiler can emit identical code for `return 42` and `return 6 * 7`. LuaDec keeps the resulting value and explains the ambiguity. A different pattern can preserve evidence of evaluation order, argument counts or a separate local binding.
+The [compiler pattern database](docs/patterns.md) records pairs of source examples and the native programs emitted by the pinned compilers. The **Patterns** tab in the HTML explorer links the examples to matching instructions. A compiler can emit identical code for `return 42` and `return 6 * 7`. LuaVibes keeps the resulting value and explains the ambiguity. A different pattern can preserve evidence of evaluation order, argument counts or a separate local binding.
 
-Source recovery uses the packaged rules by default. Compare `luadec --no-patterns "$sample"` with the normal result. Neither mode needs a compiler. Use `--verify` separately to compare the recovered code with a trusted compiler.
+Source recovery uses the packaged rules by default. Compare `luavibes --no-patterns "$sample"` with the normal result. Neither mode needs a compiler. Use `--verify` separately to compare the recovered code with a trusted compiler.
 
 ## Recovery checks
 
 Use a matching debug build to suggest names, generate a source map and ask a trusted compiler to check the reconstructed text.
 
 ```sh
-luadec tests/fixtures/chunks/ppc64-5.5-strip.luac \
+luavibes tests/fixtures/chunks/ppc64-5.5-strip.luac \
   --symbols tests/fixtures/chunks/x86_64-5.5-debug.luac \
   --source-map recovered.map.json --verify-report check.json \
   --compiler artifacts/x86_64/5.5/luac -o recovered.lua
 ```
 
-The compiler is optional. Build it as described in the [build guide](docs/build.md) or select your own trusted executable. Only generated text is compiled. LuaDec never runs that text. `--strict` refuses known reconstruction risks. Combined with `--verify` it also requires matching executable fields. The [recovery guide](docs/recovery.md) explains candidate symbols, source positions, compiler selection, comparison levels and error handling.
+The compiler is optional. Build it as described in the [build guide](docs/build.md) or select your own trusted executable. Only generated text is compiled. LuaVibes never runs that text. `--strict` refuses known reconstruction risks. Combined with `--verify` it also requires matching executable fields. The [recovery guide](docs/recovery.md) explains candidate symbols, source positions, compiler selection, comparison levels and error handling.
 
 ## Command line
 
 | Task | Command |
 |---|---|
-| Recover source to standard output | `luadec script.luac` |
-| Save recovered source | `luadec --dec script.luac -o recovered.lua` |
-| Import debug names and source lines | `luadec script.luac --symbols debug.luac` |
-| Map output lines to bytecode | `luadec script.luac --source-map -o recovered.lua` |
-| Decline known reconstruction risks | `luadec script.luac --strict` |
-| Verify with a compiler | `luadec script.luac --verify --compiler /path/to/luac` |
-| Compare two existing chunks | `luadec --compare other.luac script.luac` |
-| Export a matching symbol map | `luadec script.luac --export-symbols debug.luac -o map.json` |
-| Suggest names for stripped slots | `luadec --infer-names script.luac` |
-| Print the compiler comparison as JSON | `luadec script.luac --verify --json` |
-| Include disassembly comments | `luadec --annotate script.luac` |
-| Inspect a file offline | `luadec --html script.luac -o program.html` |
-| List functions or select one | `luadec --functions script.luac` or `luadec -f main.0 script.luac` |
-| Disassemble | `luadec --disasm script.luac` |
-| Show instruction bytes and absolute offsets | `luadec -d --raw script.luac` |
-| Write a reversible listing | `luadec --assembly script.luac -o program.lasm` |
-| Assemble a listing | `luadec --assemble program.lasm -o rebuilt.luac` |
-| Save structured disassembly | `luadec -d --json script.luac -o code.json` |
-| Inspect the header and source name | `luadec --info script.luac` |
-| Draw native control flow or direct calls | `luadec --cfg script.luac -o blocks.dot` or `luadec --callgraph script.luac` |
-| Inspect all call sites | `luadec --calls script.luac` |
-| List constants and string uses | `luadec --constants script.luac` or `luadec --strings script.luac` |
-| Search string bytes | `luadec --find print script.luac` or `luadec --find-hex 00ff script.luac` |
-| Locate cross-references | `luadec --xrefs script.luac` or `luadec --xref K2 script.luac` |
-| Show recorded and inferred intervals | `luadec --locals script.luac` |
-| Inspect blocks, SSA values and lifetimes | `luadec --ssa-dump script.luac` |
-| Write diagnostics to standard error | `luadec --debug script.luac` |
-| Override a changed version byte | `luadec --lua-version 51 script.luac` |
-| Apply a custom opcode map | `luadec -d --opcode-table custom.txt script.luac` |
-| Process a directory tree | `luadec --recursive scripts/ -o recovered/` |
+| Recover source to standard output | `luavibes script.luac` |
+| Save recovered source | `luavibes --dec script.luac -o recovered.lua` |
+| Import debug names and source lines | `luavibes script.luac --symbols debug.luac` |
+| Map output lines to bytecode | `luavibes script.luac --source-map -o recovered.lua` |
+| Decline known reconstruction risks | `luavibes script.luac --strict` |
+| Verify with a compiler | `luavibes script.luac --verify --compiler /path/to/luac` |
+| Compare two existing chunks | `luavibes --compare other.luac script.luac` |
+| Export a matching symbol map | `luavibes script.luac --export-symbols debug.luac -o map.json` |
+| Suggest names for stripped slots | `luavibes --infer-names script.luac` |
+| Print the compiler comparison as JSON | `luavibes script.luac --verify --json` |
+| Include disassembly comments | `luavibes --annotate script.luac` |
+| Inspect a file offline | `luavibes --html script.luac -o program.html` |
+| List functions or select one | `luavibes --functions script.luac` or `luavibes -f main.0 script.luac` |
+| Disassemble | `luavibes --disasm script.luac` |
+| Show instruction bytes and absolute offsets | `luavibes -d --raw script.luac` |
+| Write a reversible listing | `luavibes --assembly script.luac -o program.lasm` |
+| Assemble a listing | `luavibes --assemble program.lasm -o rebuilt.luac` |
+| Save structured disassembly | `luavibes -d --json script.luac -o code.json` |
+| Inspect the header and source name | `luavibes --info script.luac` |
+| Draw native control flow or direct calls | `luavibes --cfg script.luac -o blocks.dot` or `luavibes --callgraph script.luac` |
+| Inspect all call sites | `luavibes --calls script.luac` |
+| List constants and string uses | `luavibes --constants script.luac` or `luavibes --strings script.luac` |
+| Search string bytes | `luavibes --find print script.luac` or `luavibes --find-hex 00ff script.luac` |
+| Locate cross-references | `luavibes --xrefs script.luac` or `luavibes --xref K2 script.luac` |
+| Show recorded and inferred intervals | `luavibes --locals script.luac` |
+| Inspect blocks, SSA values and lifetimes | `luavibes --ssa-dump script.luac` |
+| Write diagnostics to standard error | `luavibes --debug script.luac` |
+| Override a changed version byte | `luavibes --lua-version 51 script.luac` |
+| Apply a custom opcode map | `luavibes -d --opcode-table custom.txt script.luac` |
+| Process a directory tree | `luavibes --recursive scripts/ -o recovered/` |
 
 Use `-` for standard input or output. `--luau` alone lists a known Luau file. Use `--luau --dec` to recover Luau source. `--json` is available for the inspection modes and compiler verification. `--infer-names` is optional. Its labels are hypotheses and can be reviewed in `--source-map` output.
 
 ### Recursive output
 
-Use a separate destination for `--recursive`. LuaDec skips symbolic links in the input tree and excludes the output subtree from batch conversion. A single `module.luac` becomes `module.lua`. If another input already needs that name, LuaDec retains the input extension or appends a number. Multiple chunks in one input get their own subdirectory.
+Use a separate destination for `--recursive`. LuaVibes skips symbolic links in the input tree and excludes the output subtree from batch conversion. A single `module.luac` becomes `module.lua`. If another input already needs that name, LuaVibes retains the input extension or appends a number. Multiple chunks in one input get their own subdirectory.
 
 The CLI reports individual failures on standard error and continues processing other chunks. Exit status 1 means at least one operation failed. Inspect the diagnostics even if some output files exist.
 
 ### Embedded chunks
 
 ```sh
-luadec --scan tests/fixtures/containers/sample.so
-luadec --scan --json tests/fixtures/containers/universal.macho
-luadec --extract tests/fixtures/containers/sample.exe -o chunks/
-luadec --extract --dec tests/fixtures/containers/sample.dll -o recovered/
-luadec --disasm --offset 0x860 tests/fixtures/containers/sample.so
+luavibes --scan tests/fixtures/containers/sample.so
+luavibes --scan --json tests/fixtures/containers/universal.macho
+luavibes --extract tests/fixtures/containers/sample.exe -o chunks/
+luavibes --extract --dec tests/fixtures/containers/sample.dll -o recovered/
+luavibes --disasm --offset 0x860 tests/fixtures/containers/sample.so
 ```
 
 Scanning reports the container CPU, absolute file offset, parsed length, Lua version, representation and available source metadata. The sample ELF has two valid chunks and a deliberately false signature. Its first chunk is big-endian even though its container is x86-64.
@@ -146,7 +152,7 @@ Use `--offset` for one chunk or `-o DIR` for multiple chunks. Plain `--extract` 
 ### Python API
 
 ```python
-from luadec import decompile, disassemble, listing, load, scan
+from luavibes import decompile, disassemble, listing, load, scan
 
 chunk = load("tests/fixtures/chunks/armv7-5.4-debug.luac")
 print(chunk.version, chunk.header.endian)
@@ -166,10 +172,10 @@ for item in scan("tests/fixtures/containers/sample.so"):
 The analyzer recognizes Lua 5.1 LNUM32 and LNUM64 integers, a compact little-endian Lua 5.4 header, and LuaJIT dump revisions 1 and 2. A leading shebang works with `load`, direct CLI input and recursive processing. The file offset is the start of the binary signature.
 
 ```sh
-luadec --info tests/fixtures/dialects/lnum32-strip.luac
-luadec -d tests/fixtures/dialects/jit-mips64-debug.luac
-luadec --disasm --json tests/fixtures/dialects/luajit-v2.0-strip.luac -o jit.json
-luadec tests/fixtures/dialects/compact54-le-debug.luac
+luavibes --info tests/fixtures/dialects/lnum32-strip.luac
+luavibes -d tests/fixtures/dialects/jit-mips64-debug.luac
+luavibes --disasm --json tests/fixtures/dialects/luajit-v2.0-strip.luac -o jit.json
+luavibes tests/fixtures/dialects/compact54-le-debug.luac
 ```
 
 Version 0.2.1 preserves ordered table writes, close scopes across loop exits, long expression chains, and the distinction between LNUM integers and floats. The [edge-case guide](docs/edge-cases.md) shows how to compare reconstructed code with the original compiler outputs.
@@ -201,4 +207,4 @@ The wheel is independent of native Lua and QEMU. For development, the [build gui
 
 ## License
 
-LuaDec is distributed under [AGPL-3.0-only](LICENSE). [NOTICE](NOTICE) credits cLuaDecompiler and its adapted fixtures. Upstream Lua, LuaJIT, musl, CPython and test dependencies retain their own licenses. The Pascal project is independent and is not needed at build time or runtime.
+LuaVibes is distributed under [AGPL-3.0-only](LICENSE). [NOTICE](NOTICE) credits cLuaDecompiler and its adapted fixtures. Upstream Lua, LuaJIT, musl, CPython and test dependencies retain their own licenses. The Pascal project is independent and is not needed at build time or runtime.

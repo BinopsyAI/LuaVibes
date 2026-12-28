@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from luadec import (
+from luavibes import (
     calls,
     constants,
     control_flow,
@@ -45,7 +45,7 @@ CASES = (
 def test_view_consistency(fixtures: Path, name: str) -> None:
     c = (load_luau if name.startswith("luau") else load)(fixtures / (name + ".luac"))
     flow = control_flow(c)
-    assert graphviz(flow).startswith("digraph LuaDec {")
+    assert graphviz(flow).startswith("digraph LuaVibes {")
     listing_data = listing(c)
     refs = references(c)
     pool = constants(c)
@@ -156,7 +156,7 @@ def test_luau_fast_return_registers(fixtures: Path) -> None:
 
 
 def test_inline_descriptors_are_not_assignments(fixtures: Path) -> None:
-    from luadec import assembly, disassemble
+    from luavibes import assembly, disassemble
 
     path = fixtures / "chunks/x86_64-5.1-debug.luac"
     c = load(path)
@@ -179,9 +179,9 @@ def test_jit_varg_preserves_callee(fixtures: Path) -> None:
 def test_custom_mnemonic_without_semantics(fixtures: Path) -> None:
     from dataclasses import replace
 
-    from luadec import LuaError, assemble, assembly, decompile
-    from luadec.analysis import dump_ssa
-    from luadec.opcodes import TABLES
+    from luavibes import LuaError, assemble, assembly, decompile
+    from luavibes.analysis import dump_ssa
+    from luavibes.opcodes import TABLES
 
     path = fixtures / "chunks/x86_64-5.4-debug.luac"
     c = load(path)

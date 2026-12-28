@@ -20,9 +20,9 @@ from pattern_compilers import Compiler, cross, native_compilers
 from targets import ARTIFACTS, TARGETS, digest
 from validate import execute, save_report, source_hashes
 
-from luadec import Chunk, Reconstruction, compare_chunks, compiler_patterns, reconstruct
-from luadec.patterns.policy import policy
-from luadec.patterns.signatures import profile
+from luavibes import Chunk, Reconstruction, compare_chunks, compiler_patterns, reconstruct
+from luavibes.patterns.policy import policy
+from luavibes.patterns.signatures import profile
 
 
 def runtime(c: Compiler) -> list[str]:

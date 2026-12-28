@@ -8,8 +8,8 @@ from check_legacy import compile_source, modes
 from targets import TARGETS
 from validate import execute
 
-from luadec import compare_chunks, lifetimes, load, reconstruct, verify
-from luadec.stack.numbers import decimal_value, spelling
+from luavibes import compare_chunks, lifetimes, load, reconstruct, verify
+from luavibes.stack.numbers import decimal_value, spelling
 
 EARLY = ("2.4", "2.5", "3.0")
 THREE = ("3.1", "3.2.1", "3.2.2")

@@ -14,7 +14,7 @@ from check_luau import compile_program
 from targets import ARTIFACTS
 from validate import execute, save_report, source_hashes
 
-from luadec import load_luau, reconstruct
+from luavibes import load_luau, reconstruct
 
 # Only this local grammar may be passed to the test VM. Examples used for
 # external listing checks are intentionally separate and never executed.

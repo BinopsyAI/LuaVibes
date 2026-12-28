@@ -25,13 +25,13 @@ TEMPLATE = DIRECTORY / "catalog.html.in"
 # Examples discussed in docs/research.md. Keyword matches in other archives
 # do not establish that those implementations support a particular feature.
 NOTES = {
-    "jte/lua-decompiler": "The call and constructor passes informed LuaJIT method recovery, placement of dynamic fields and handling of open result lists. LuaDec checks both frame layouts with compiler and behavior tests.",
-    "viruscamp/luadec": "Numbered function selection inspired support for paths such as 0_0 alongside main.0. LuaDec keeps the original offsets in a filtered listing.",
-    "Jeong-Min-Cho/unluac": "The separate assembly workflow motivated a reversible listing. LuaDec compares exact rebuilt bytes independently of source verification.",
-    "styinx/lua4dec": "The stack parser and its examples informed the Lua 4.0 work. LuaDec tracks heights on each branch and checks recovered source with the historical compiler.",
+    "jte/lua-decompiler": "The call and constructor passes informed LuaJIT method recovery, placement of dynamic fields and handling of open result lists. LuaVibes checks both frame layouts with compiler and behavior tests.",
+    "viruscamp/luadec": "Numbered function selection inspired support for paths such as 0_0 alongside main.0. LuaVibes keeps the original offsets in a filtered listing.",
+    "Jeong-Min-Cho/unluac": "The separate assembly workflow motivated a reversible listing. LuaVibes compares exact rebuilt bytes independently of source verification.",
+    "styinx/lua4dec": "The stack parser and its examples informed the Lua 4.0 work. LuaVibes tracks heights on each branch and checks recovered source with the historical compiler.",
     "dweekly/luad": "The cross-reference index informed searches for constants, registers, child prototypes and incoming jumps. Each reference retains a native PC.",
     "luau-lang/luau": "Official instructions, serialization and compiler outputs supplied the reference for Luau revisions 1 through 14 and experimental 100. Function identities survive optimizer sharing.",
-    "LuaJIT/LuaJIT": "The official reader and writer define both frame layouts. LuaDec keeps the numeric and GC constant pools separate and reports native PCs.",
+    "LuaJIT/LuaJIT": "The official reader and writer define both frame layouts. LuaVibes keeps the numeric and GC constant pools separate and reports native PCs.",
     "znixian/luajit-decompiler": "The LuaJIT pipeline provided a point of comparison for control-flow reconstruction. The community checks also compile selected public test sources.",
     "w3i1ong/LuaReSym": "Variable lifetimes and names require separate evidence. The inspector distinguishes recorded locals, imported candidates and inferred labels.",
     "katalash/DSLuaDecompiler": "The analysis passes helped identify useful checks on control flow, SSA and simplification. A subset of test sources is used in compiler comparisons.",
@@ -88,7 +88,7 @@ def download(doc: dict[str, Any], directory: Path) -> None:
             continue
         print(f"Downloading {item['file']}", flush=True)
         req = urllib.request.Request(
-            item["download"], headers={"User-Agent": "LuaDec research library"}
+            item["download"], headers={"User-Agent": "LuaVibes research library"}
         )
         with tempfile.TemporaryDirectory(dir=directory) as tmp:
             staged = Path(tmp) / "archive"
@@ -107,7 +107,7 @@ def download(doc: dict[str, Any], directory: Path) -> None:
 
 def inventory(path: Path = CATALOG, archives: Path | None = None) -> dict[str, Any]:
     doc = json.loads(path.read_bytes())
-    if doc["schema"] != "luadec.research.v1":
+    if doc["schema"] != "luavibes.research.v1":
         raise ValueError("unknown catalog schema")
     entries = doc["archives"]
     names = set()

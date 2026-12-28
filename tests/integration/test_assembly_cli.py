@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from luadec.cli import main
+from luavibes.cli import main
 
 
 def test_assembly_cli_roundtrip(tmp_path: Path, fixtures: Path, capsys) -> None:

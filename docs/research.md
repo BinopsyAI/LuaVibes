@@ -4,7 +4,7 @@ The [snapshot catalog](research/catalog.json) records 446 public downloads from 
 
 ## Search the local catalog
 
-Open `luadec-0.5.1-research.html` from the release bundle or build it from the source tree.
+Open `luavibes-0.6.0-research.html` from the release bundle or build it from the source tree.
 
 ```sh
 python tools/research_catalog.py --html research.html
@@ -32,17 +32,17 @@ The comparison below involved additional manual reading of selected implementati
 
 The first search returned [jte/lua-decompiler](https://github.com/jte/lua-decompiler/tree/feef0240126d8b0e34db0dff4c63608ccb2aa265), but the initial selection omitted it. The follow-up checked both the `ast` branch download and its commit snapshot. All 78 member records agreed. GitHub reports Apache 2.0 in its metadata. The project's README offers a choice of Apache 2.0 or MIT.
 
-Two ideas proved useful in the Rust decompiler. Its [call lifting pass](https://github.com/jte/lua-decompiler/blob/feef0240126d8b0e34db0dff4c63608ccb2aa265/decompiler/src/lift.rs#L280-L323) distinguishes a saved receiver from a repeated argument. Its [constructor pass](https://github.com/jte/lua-decompiler/blob/feef0240126d8b0e34db0dff4c63608ccb2aa265/decompiler/src/simplify.rs#L446-L574) considers positions and expression order together. LuaDec implements both ideas independently using its own SSA, source ranges and result counts.
+Two ideas proved useful in the Rust decompiler. Its [call lifting pass](https://github.com/jte/lua-decompiler/blob/feef0240126d8b0e34db0dff4c63608ccb2aa265/decompiler/src/lift.rs#L280-L323) distinguishes a saved receiver from a repeated argument. Its [constructor pass](https://github.com/jte/lua-decompiler/blob/feef0240126d8b0e34db0dff4c63608ccb2aa265/decompiler/src/simplify.rs#L446-L574) considers positions and expression order together. LuaVibes implements both ideas independently using its own SSA, source ranges and result counts.
 
 * For LuaJIT, check that `MOV` and the field lookup read the same definition. The two destinations must reach the function and first argument of a single call with the right frame spacing. A second pass revisits PUC-Lua and LuaJIT calls whose first explicit argument folds into a short-circuit expression. It checks that the merged value feeds only the call and that no outside branch enters the merge. A lookup followed by a move can read a different receiver if a metamethod updates the binding.
-* For constructors, a `TDUP` template can hold constants while later stores fill gaps. `TSETM` specifies where the final call or varargs expand. LuaDec keeps dynamic writes in evaluation order, bounds padding, and distinguishes a final one-result call from an open result list. Separate writes or a helper remain when the transformation cannot preserve the order.
-* The same [constructor analysis](https://github.com/jte/lua-decompiler/blob/feef0240126d8b0e34db0dff4c63608ccb2aa265/decompiler/src/simplify.rs#L489-L574) helped identify a PUC-Lua case. A named store can interrupt list evaluation before `SETLIST`. LuaDec checks the register definitions used by the flush before placing these expressions back in a mixed literal. Regression tests cover Lua 5.0 through 5.5, Luau, and separate 49, 50 and 51 element list boundaries.
+* For constructors, a `TDUP` template can hold constants while later stores fill gaps. `TSETM` specifies where the final call or varargs expand. LuaVibes keeps dynamic writes in evaluation order, bounds padding, and distinguishes a final one-result call from an open result list. Separate writes or a helper remain when the transformation cannot preserve the order.
+* The same [constructor analysis](https://github.com/jte/lua-decompiler/blob/feef0240126d8b0e34db0dff4c63608ccb2aa265/decompiler/src/simplify.rs#L489-L574) helped identify a PUC-Lua case. A named store can interrupt list evaluation before `SETLIST`. LuaVibes checks the register definitions used by the flush before placing these expressions back in a mixed literal. Regression tests cover Lua 5.0 through 5.5, Luau, and separate 49, 50 and 51 element list boundaries.
 
-The [native LuaJIT listing](https://github.com/jte/lua-decompiler/blob/feef0240126d8b0e34db0dff4c63608ccb2aa265/disassembler/src/luajit.rs#L139-L168) also highlighted that a call base alone says little about argument and result ranges. LuaDec now shares the register and pool effects used by its reference index with the disassembler. Tests compare the fields against the encoded words, including open tails, frame gaps, closure slots and loop region markers.
+The [native LuaJIT listing](https://github.com/jte/lua-decompiler/blob/feef0240126d8b0e34db0dff4c63608ccb2aa265/disassembler/src/luajit.rs#L139-L168) also highlighted that a call base alone says little about argument and result ranges. LuaVibes now shares the register and pool effects used by its reference index with the disassembler. Tests compare the fields against the encoded words, including open tails, frame gaps, closure slots and loop region markers.
 
 ## Findings and decisions
 
-| Evidence | Useful behavior or constraint | Application in LuaDec |
+| Evidence | Useful behavior or constraint | Application in LuaVibes |
 |---|---|---|
 | [Hisham Muhammad’s workshop presentation](https://www.lua.org/wshop05/Muhammad.pdf) and [LuaDec 0.1–0.6](https://archive.org/details/luadec-allversions) | Closure sites, closing instructions and jump destinations provide different evidence about a scope. A branch encountered in a backward pass can delimit a loop. | Retain instruction identities and capture sites separately from displayed source. Check early loop forms with actual compiler listings. |
 | [LuaDec51](https://github.com/sztupy/luadec51/tree/35cddc816df28f149daa3178636d061e34edb50f) and [viruscamp’s command parser](https://github.com/viruscamp/luadec/blob/895d92313fabaee260121c758c8320d1b21dd741/luadec/luadec.c) | Numbered nested functions allow a user to isolate a failed child and compare functions individually. | Reuse the `main.0.1` paths from source maps and support the familiar numeric notation for selection. |

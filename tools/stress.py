@@ -11,7 +11,7 @@ import random
 from targets import ARTIFACTS, RELEASES
 from validate import execute, save_report, source_hashes
 
-from luadec import decompile, load
+from luavibes import decompile, load
 
 MODES = ("bool", "if", "table", "loop", "captures", "returns")
 

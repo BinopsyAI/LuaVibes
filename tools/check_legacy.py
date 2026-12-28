@@ -22,7 +22,7 @@ from targets import ARTIFACTS, ROOT, Target
 from validate import execute, save_report, source_hashes
 
 sys.path.insert(0, str(ROOT / "src"))
-from luadec import (
+from luavibes import (
     apply_symbols,
     assemble,
     assembly,
@@ -35,8 +35,8 @@ from luadec import (
     symbol_map,
     verify,
 )
-from luadec.opcodes import TABLES
-from luadec.stack.model import StackPrototype
+from luavibes.opcodes import TABLES
+from luavibes.stack.model import StackPrototype
 
 SAMPLE = b'a=1\nb="example"\nif a>0 then a=a+3 end\nprint(a,b)\n'
 CHILD = b"function f(x) local y={x,5.25}; return y[1] end\n"

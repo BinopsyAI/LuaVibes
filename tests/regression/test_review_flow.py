@@ -173,7 +173,7 @@ def test_debug_52_keeps_original_iterator_frame() -> None:
     from targets import ARTIFACTS
     from validate import execute, trusted
 
-    from luadec import decompile, load
+    from luavibes import decompile, load
 
     compiler = [str(ARTIFACTS / "x86_64/5.2/luac"), "-o", "-", "-"]
     source = trusted()["legacy_excess"][1]

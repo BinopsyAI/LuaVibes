@@ -101,14 +101,14 @@ def report(c: Chunk, listing: Record, decisions: tuple[Evidence, ...], *, whole:
                     | dict(
                         kind="layout",
                         level="ambiguous",
-                        detail="The same register layout supports different source forms. LuaDec withheld this rule.",
+                        detail="The same register layout supports different source forms. LuaVibes withheld this rule.",
                     )
                 )
             witnesses.update((event.probe, event.contrast))
         facts.sort(key=lambda row: row["pc"])
         frames.append(dict(path=path, observations=facts, decisions=used))
     return dict(
-        schema="luadec.patterns.v1",
+        schema="luavibes.patterns.v1",
         version=c.version,
         profile=label,
         chunk_sha256=c.sha256,

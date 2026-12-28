@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from luadec import (
+from luavibes import (
     LuaError,
     ReconstructionError,
     apply_symbols,
@@ -23,8 +23,8 @@ from luadec import (
     scan,
     symbol_map,
 )
-from luadec.comparison import changes
-from luadec.jit.reader import JitPrototype, Table
+from luavibes.comparison import changes
+from luavibes.jit.reader import JitPrototype, Table
 
 CORPUS = Path(__file__).resolve().parents[1] / "fixtures"
 PAIRS = [

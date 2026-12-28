@@ -11,7 +11,7 @@ from check_luau import compile_program
 from targets import ARTIFACTS
 from validate import execute
 
-from luadec import ReconstructionError, compare_chunks, load, load_luau, reconstruct, verify
+from luavibes import ReconstructionError, compare_chunks, load, load_luau, reconstruct, verify
 
 
 def test_lua52_constant_nan_survives_source_verification() -> None:
@@ -110,7 +110,7 @@ def test_old_adjust_arity(version: str, debug: bool) -> None:
     from build_legacy import matches as legacy_built
     from check_legacy import compile_source
 
-    from luadec import functions
+    from luavibes import functions
 
     target = TARGETS["x86" if version == "2.4" else "x86_64"]
     if not legacy_built(version, target):
@@ -126,7 +126,7 @@ def test_old_capture_slots(version: str) -> None:
     from build_legacy import matches as legacy_built
     from check_legacy import compile_source
 
-    from luadec import functions, references
+    from luavibes import functions, references
 
     target = TARGETS["x86_64"]
     if not legacy_built(version, target):

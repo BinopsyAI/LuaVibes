@@ -276,7 +276,7 @@ def make_map(
             )
         )
     return {
-        "schema": "luadec.source-map.v1",
+        "schema": "luavibes.source-map.v1",
         "version": chunk.version,
         "variant": chunk.header.variant,
         "chunk_sha256": chunk.sha256,

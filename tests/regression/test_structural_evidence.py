@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 from pattern_compilers import Compiler, native_compilers
 
-from luadec import compare_chunks, reconstruct, verify
+from luavibes import compare_chunks, reconstruct, verify
 
 PRODUCERS = [
     c
@@ -307,8 +307,8 @@ def test_luau_capture_cell_recovers_fresh_writes_after_a_join(revision: int) -> 
 
 @pytest.mark.parametrize("revision", [7, 13, 14])
 def test_luau_cell_does_not_keep_stale_data_after_a_call(revision: int) -> None:
-    from luadec.luau.lower import IR_TABLE, lower
-    from luadec.verify import _facts
+    from luavibes.luau.lower import IR_TABLE, lower
+    from luavibes.verify import _facts
 
     compiler = next(c for c in PRODUCERS if c.revision == revision)
     checked(compiler)
@@ -343,7 +343,7 @@ def test_shifted_or_closed_constructor_tail(c: Compiler) -> None:
 
 @pytest.mark.parametrize("revision", range(1, 15))
 def test_luau_delayed_lookup_preserves_argument_width_and_vararg_origin(revision: int) -> None:
-    from luadec import listing
+    from luavibes import listing
 
     compilers = [
         c for c in native_compilers() if c.revision == revision and c.mode.endswith("g0c0")

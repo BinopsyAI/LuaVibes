@@ -21,7 +21,7 @@ from stress import program
 from targets import ARTIFACTS, RELEASES, ROOT, TARGETS, TOOLS, digest
 from validate import execute, source_hashes, trusted
 
-from luadec import __version__, decompile, disassemble, load
+from luavibes import __version__, decompile, disassemble, load
 
 
 @dataclass(frozen=True)
@@ -190,7 +190,7 @@ def main() -> None:
                     selected[k] = inputs[k][1]
         sources.update(selected)
         tasks.extend((t, k, v, strip) for k, v in selected.items() for strip in (False, True))
-    filename = ROOT / "dist" / f"luadec-{__version__}-edge-cases.zip"
+    filename = ROOT / "dist" / f"luavibes-{__version__}-edge-cases.zip"
     filename.parent.mkdir(exist_ok=True)
     tmp = filename.with_suffix(".tmp")
     rows = []
@@ -225,12 +225,12 @@ def main() -> None:
         add("revision.json", (json.dumps(revision, indent=2) + "\n").encode())
         add(
             "README.txt",
-            f"""LuaDec {__version__} compiler edge cases
+            f"""LuaVibes {__version__} compiler edge cases
 
 {len(rows)} compiler and fixture combinations from {len(targets)} producers, including debug
 and stripped inputs. Each directory in index.tsv holds input.luac, a native
 instruction listing, recovered.lua and the reference output. Find the
-original text under sources/<case>.lua. Use luadec -d on any input.luac.
+original text under sources/<case>.lua. Use luavibes -d on any input.luac.
 Only use a matching Lua implementation to execute the examples.
 
 This collection uses generated and reviewed synthetic examples. It contains

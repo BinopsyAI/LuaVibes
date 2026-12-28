@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from luadec.cli import main
+from luavibes.cli import main
 
 
 @pytest.mark.parametrize(
@@ -56,4 +56,4 @@ def test_pipes_and_comparison(
         main(["--find-hex", "q", str(path)])
     assert main(["--xref", "xyz", str(path)]) == 1
     assert main(["--cfg", str(path)]) == 0
-    assert "digraph LuaDec" in capsys.readouterr().out
+    assert "digraph LuaVibes" in capsys.readouterr().out

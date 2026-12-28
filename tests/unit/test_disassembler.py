@@ -6,9 +6,9 @@ from pathlib import Path
 
 import pytest
 
-from luadec import OpcodeTable, ReconstructionError, decompile, disassemble, listing, load
-from luadec.disassembler.operands import operands
-from luadec.opcodes import TABLES, decode, instructions
+from luavibes import OpcodeTable, ReconstructionError, decompile, disassemble, listing, load
+from luavibes.disassembler.operands import operands
+from luavibes.opcodes import TABLES, decode, instructions
 
 CORPUS = Path(__file__).resolve().parents[1] / "fixtures/chunks"
 RECORDS = json.loads((CORPUS / "manifest.json").read_text())

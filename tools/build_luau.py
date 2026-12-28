@@ -15,7 +15,7 @@ from zipfile import ZipFile
 from targets import CACHE, ROOT, TOOLS, digest, fetch, staged_tree
 
 sys.path.insert(0, str(ROOT / "src"))
-from luadec.luau.profiles import PROFILES
+from luavibes.luau.profiles import PROFILES
 
 PINS: dict[str, dict[str, str]] = json.loads((TOOLS / "luau.json").read_text())
 DEST = CACHE / "luau"

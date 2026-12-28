@@ -7,7 +7,7 @@ from targets import ARTIFACTS, RELEASES
 from validate import check_opcodes, execute, signature, trusted
 from validation_worker import process
 
-from luadec import decompile, load
+from luavibes import decompile, load
 
 CASES = trusted()
 
@@ -64,7 +64,7 @@ def test_generated_syntax(version: str) -> None:
 def test_extended_opcodes(version: str, tmp_path) -> None:
     from extended import extended_constant
 
-    from luadec import disassemble
+    from luavibes import disassemble
 
     base = ARTIFACTS / "x86_64" / version
     compiler = str(base / "luac")

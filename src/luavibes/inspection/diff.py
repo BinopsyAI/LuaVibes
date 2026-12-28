@@ -156,7 +156,7 @@ def difference(
         )
     same = layout and all(row["status"] == "equal" for row in results)
     return dict(
-        schema="luadec.diff.v1",
+        schema="luavibes.diff.v1",
         left=_header(left),
         right=_header(right),
         same_input_bytes=left.sha256 == right.sha256 if left.sha256 and right.sha256 else None,

@@ -14,7 +14,7 @@ from typing import Any
 from targets import ARTIFACTS, RELEASES, ROOT
 from validate import FIXTURES, save_report, source_hashes, trusted
 
-from luadec import (
+from luavibes import (
     Chunk,
     ReconstructionError,
     apply_symbols,

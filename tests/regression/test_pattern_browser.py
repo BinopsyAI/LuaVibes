@@ -6,8 +6,8 @@ import json
 
 import pytest
 
-from luadec import pattern_browser
-from luadec.cli import main
+from luavibes import pattern_browser
+from luavibes.cli import main
 
 
 def extract(html):

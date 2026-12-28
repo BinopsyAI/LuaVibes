@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run luadec inside one of the built Python environments."""
+"""Run luavibes inside one of the built Python environments."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ def main() -> int:
     if not (t.runtime / "bin/python3").is_file():
         p.error(f"first run python tools/build_targets.py --arch {t.name}")
     proc = subprocess.run(
-        [*python_command(t), "-m", "luadec", *cli], env=python_env(t), check=False
+        [*python_command(t), "-m", "luavibes", *cli], env=python_env(t), check=False
     )
     return proc.returncode
 

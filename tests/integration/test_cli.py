@@ -7,8 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from luadec import load, scan
-from luadec.cli import main
+from luavibes import load, scan
+from luavibes.cli import main
 
 
 @pytest.mark.parametrize("alias", ["--dis", "-d", "--disasm"])
@@ -78,7 +78,7 @@ def test_recursive_and_input_protection(tmp_path: Path, binary: bytes) -> None:
 
 def test_module_entrypoint(fixtures: Path) -> None:
     p = subprocess.run(
-        [sys.executable, "-m", "luadec", "--disasm", fixtures / "chunks/x86-5.3-strip.luac"],
+        [sys.executable, "-m", "luavibes", "--disasm", fixtures / "chunks/x86-5.3-strip.luac"],
         check=True,
         capture_output=True,
     )
@@ -88,8 +88,8 @@ def test_module_entrypoint(fixtures: Path) -> None:
 def test_external_opcode_table(fixtures: Path, tmp_path: Path, capsys) -> None:
     # Re-encode the ordinals only. The extraction and opcode interpretation
     # are independent of the machine on which this test runs.
-    from luadec import OpcodeTable, disassemble
-    from luadec.opcodes import instructions
+    from luavibes import OpcodeTable, disassemble
+    from luavibes.opcodes import instructions
 
     source = fixtures / "chunks/x86-5.1-debug.luac"
     data = bytearray(source.read_bytes())

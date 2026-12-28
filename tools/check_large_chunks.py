@@ -10,8 +10,8 @@ from targets import ARTIFACTS, RELEASES
 from validate import execute, save_report, signature, source_hashes
 from validation_worker import process
 
-from luadec import load
-from luadec.opcodes import instructions
+from luavibes import load
+from luavibes.opcodes import instructions
 
 
 def check(version: str) -> dict[str, int]:

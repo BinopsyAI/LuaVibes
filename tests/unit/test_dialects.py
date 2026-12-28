@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from luadec import (
+from luavibes import (
     ChunkError,
     Limits,
     LuaError,
@@ -17,9 +17,9 @@ from luadec import (
     load,
     scan,
 )
-from luadec.analysis import dump_ssa
-from luadec.jit.opcodes import NAMES, decode
-from luadec.jit.reader import JitPrototype
+from luavibes.analysis import dump_ssa
+from luavibes.jit.opcodes import NAMES, decode
+from luavibes.jit.reader import JitPrototype
 
 SAMPLES = Path(__file__).resolve().parents[1] / "fixtures/dialects"
 FILES = json.loads((SAMPLES / "manifest.json").read_text())
@@ -139,7 +139,7 @@ def test_lnum_type_is_not_accepted_in_a_stock_51_chunk() -> None:
 
 @pytest.mark.parametrize("variant", ["lnum32", "lnum64"])
 def test_lnum_decimal_literals_remain_floats(variant: str) -> None:
-    from luadec.literals import literal
+    from luavibes.literals import literal
 
     assert literal(2.0, "5.1", variant) == "2.0"
     assert literal(2, "5.1", variant) == "2"
@@ -147,7 +147,7 @@ def test_lnum_decimal_literals_remain_floats(variant: str) -> None:
 
 
 def test_classic_global_identifiers() -> None:
-    from luadec.literals import global_identifier, identifier
+    from luavibes.literals import global_identifier, identifier
 
     assert global_identifier(b"goto", "standard") == "goto"
     assert identifier(b"goto") is None

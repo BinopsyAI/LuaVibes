@@ -92,7 +92,7 @@ class Match:
 def policy() -> dict[str, Any]:
     """Load only the small decision index during normal source recovery."""
     row: dict[str, Any] = json.loads(files(__package__).joinpath("rules.json").read_bytes())
-    if row.get("schema") != "luadec.rules.v1":
+    if row.get("schema") != "luavibes.rules.v1":
         raise ValueError("unsupported compiler rules")
     return row
 

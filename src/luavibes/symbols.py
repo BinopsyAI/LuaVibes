@@ -65,7 +65,7 @@ def symbol_map(target: Chunk, reference: Chunk) -> dict[str, Any]:
             }
         )
     return {
-        "schema": "luadec.symbols.v1",
+        "schema": "luavibes.symbols.v1",
         "stripped_sha256": target.sha256,
         "reference_sha256": reference.sha256,
         "functions": functions,
@@ -309,7 +309,10 @@ def _validate_bindings(path: str, p: Prototype, version: str, table: OpcodeTable
 def _apply(
     target: Chunk, data: dict[str, Any], kind: str, digest: str | None, table: OpcodeTable | None
 ) -> Chunk:
-    if data.get("schema", "luadec.symbols.v1") != "luadec.symbols.v1":
+    if data.get("schema", "luavibes.symbols.v1") not in (
+        "luavibes.symbols.v1",
+        "luadec.symbols.v1",
+    ):
         raise LuaError("unsupported symbol map schema")
     if not target.sha256 or data.get("stripped_sha256") != target.sha256:
         raise LuaError("symbol map SHA-256 does not match this chunk")

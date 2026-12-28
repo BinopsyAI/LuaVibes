@@ -6,8 +6,8 @@ import hashlib
 import json
 from pathlib import Path
 
-from luadec import load, symbol_map
-from luadec.cli import main
+from luavibes import load, symbol_map
+from luavibes.cli import main
 
 
 def test_map_and_directory_selection(fixtures: Path, tmp_path: Path, capsys) -> None:

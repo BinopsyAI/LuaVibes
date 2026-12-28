@@ -1,4 +1,4 @@
-"""Translate the language-level subset of Luau into LuaDec's internal register form."""
+"""Translate the language-level subset of Luau into LuaVibes's internal register form."""
 
 from __future__ import annotations
 

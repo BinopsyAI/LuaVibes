@@ -9,7 +9,7 @@ from build_dialects import NATIVE_JIT, OUT
 from targets import ARTIFACTS, RELEASES
 from validate import execute
 
-from luadec import load, reconstruct, verify
+from luavibes import load, reconstruct, verify
 
 
 def compiler(path: Path, stripped: bool) -> list[str]:
@@ -174,7 +174,7 @@ def test_dead_loop_test_does_not_create_a_live_latch(loop: str, stripped: bool) 
 
 @pytest.mark.parametrize("kind", NATIVE_JIT)
 def test_repeatable_jit_compiler_driver(kind: str) -> None:
-    from luadec.verify import _compile
+    from luavibes.verify import _compile
 
     compiler = OUT / kind / "luajit"
     if not compiler.is_file():
@@ -189,8 +189,8 @@ def test_repeatable_jit_compiler_driver(kind: str) -> None:
 @pytest.mark.parametrize("version", ["5.4", "5.5"])
 def test_metamethod_destination_and_empty_local_scopes(version: str) -> None:
 
-    from luadec import lifetimes, listing, references
-    from luadec.inspection.locals import locals_text
+    from luavibes import lifetimes, listing, references
+    from luavibes.inspection.locals import locals_text
 
     compiler = ARTIFACTS / "x86_64" / version / "luac"
     if not compiler.is_file():
@@ -221,8 +221,8 @@ def test_metamethod_destination_and_empty_local_scopes(version: str) -> None:
 def test_jit_signed_zero_in_ssa(kind: str, expression: str) -> None:
     from math import copysign
 
-    from luadec import lifetimes
-    from luadec.analysis import dump_ssa
+    from luavibes import lifetimes
+    from luavibes.analysis import dump_ssa
 
     exe = OUT / kind / "luajit"
     if not exe.is_file():
@@ -240,7 +240,7 @@ def test_jit_signed_zero_in_ssa(kind: str, expression: str) -> None:
 @pytest.mark.parametrize("version", ["5.4", "5.5"])
 @pytest.mark.parametrize("strip", [False, True])
 def test_subtraction_by_zero_keeps_the_sign(version: str, strip: bool) -> None:
-    from luadec import compare_chunks
+    from luavibes import compare_chunks
 
     base = ARTIFACTS / "x86_64" / version
     cmd = compiler(base / "luac", strip)
@@ -264,7 +264,7 @@ def test_subtraction_by_zero_keeps_the_sign(version: str, strip: bool) -> None:
 def test_string_verification_recognizes_generated_helpers(
     kind: str, annotated: bool, hints: bool
 ) -> None:
-    from luadec import decompile
+    from luavibes import decompile
 
     exe = OUT / kind / "luajit" if kind.startswith("lua") else ARTIFACTS / "x86_64" / kind / "luac"
     if not exe.is_file():

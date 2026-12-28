@@ -17,7 +17,7 @@ from build_luau import DEST, PINS, PROFILES, matches
 from targets import ARTIFACTS, ROOT
 from validate import save_report, source_hashes
 
-from luadec import (
+from luavibes import (
     ReconstructionError,
     assemble,
     assembly,
@@ -27,7 +27,7 @@ from luadec import (
     reconstruct,
     verify,
 )
-from luadec.luau import LuauChunk
+from luavibes.luau import LuauChunk
 
 EXAMPLES = {
     "globals": b'local a,b=...; result=a or b;other=b and a;return a and 1,b or "none"',

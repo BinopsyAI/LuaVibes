@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-@@HASH@@'; connect-src 'none'; base-uri 'none'; form-action 'none'">
-<title>Lua bytecode projects · LuaDec</title>
+<title>Lua bytecode projects · LuaVibes</title>
 <style>
 :root{--ink:#152f38;--teal:#106355;--muted:#5d6e72;--rule:#d9e1df;--paper:#f5f7f5;--tint:#def3eb;--gold:#9d4b1b;--mono:ui-monospace,"SFMono-Regular",Consolas,"Liberation Mono",monospace}
 *{box-sizing:border-box}body{margin:0;color:var(--ink);background:var(--paper);font:15px/1.45 system-ui,sans-serif}
@@ -84,11 +84,11 @@ footer{padding-top:20px}.compact{display:none}
 <header>
 <div class="wrap">
   <nav>
-    <div class="brand row"><svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true"><circle cx="14" cy="18" r="12" fill="#8addbd"/><circle cx="20" cy="11" r="9" fill="#15343d"/><circle cx="24" cy="6" r="4" fill="#ffbf85"/><path d="M15 2Q3 3 1 15M30 15Q31 26 21 30" fill="none" stroke="#cde7de" stroke-linecap="round"/></svg>LuaDec<small>Research library</small></div>
+    <div class="brand row"><svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true"><circle cx="14" cy="18" r="12" fill="#8addbd"/><circle cx="20" cy="11" r="9" fill="#15343d"/><circle cx="24" cy="6" r="4" fill="#ffbf85"/><path d="M15 2Q3 3 1 15M30 15Q31 26 21 30" fill="none" stroke="#cde7de" stroke-linecap="round"/></svg>LuaVibes<small>Research library</small></div>
     <button id="about">Search methods</button>
   </nav>
   <div class="hero">
-    <div><h1>Lua bytecode projects</h1><p>Explore the tools, source archives and compiler references behind LuaDec. Select a snapshot for its archive record. Review notes explain how selected projects informed the implementation.</p></div>
+    <div><h1>Lua bytecode projects</h1><p>Explore the tools, source archives and compiler references behind LuaVibes. Select a snapshot for its archive record. Review notes explain how selected projects informed the implementation.</p></div>
     <div class="metrics">
       <div><b id="total"></b><span>Snapshots</span></div>
       <div><b id="unique"></b><span>Source groups</span></div>

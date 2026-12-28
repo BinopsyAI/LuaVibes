@@ -11,8 +11,8 @@ from pattern_compilers import Compiler
 from targets import RELEASES
 from validate import execute
 
-from luadec import compare_chunks, listing, load, reconstruct, references
-from luadec.chunk.prototype import Local
+from luavibes import compare_chunks, listing, load, reconstruct, references
+from luavibes.chunk.prototype import Local
 
 PROFILES = [
     *(Compiler("target", v[0], "strip") for v in RELEASES.values()),
@@ -472,7 +472,7 @@ print(saved(value("answer")))
 
 @pytest.mark.parametrize("kind", NATIVE_JIT)
 def test_empty_jit_template_consumed_by_method(kind: str) -> None:
-    from luadec.jit.reader import JitPrototype, Table
+    from luavibes.jit.reader import JitPrototype, Table
 
     c = Compiler("luajit", kind, "strip")
     try:
@@ -541,8 +541,8 @@ choose(false,'skip',23)
 
 
 def test_grouped_forward_guards_have_no_invented_offsets() -> None:
-    from luadec.decompiler.ast import Expr, Statement
-    from luadec.decompiler.structure import forward_skips
+    from luavibes.decompiler.ast import Expr, Statement
+    from luavibes.decompiler.structure import forward_skips
 
     jump = Statement("goto", 0, dest=100)
     body = [
@@ -556,7 +556,7 @@ def test_grouped_forward_guards_have_no_invented_offsets() -> None:
 
 
 def test_long_declaration_groups_preserve_variable_order() -> None:
-    from luadec.decompiler import _local_lines
+    from luavibes.decompiler import _local_lines
 
     names = [f"observed_value_{i}" for i in range(42)]
     lines = _local_lines(names)
@@ -773,7 +773,7 @@ def test_field_ranges_include_register_keys_in_a_large_constructor(compiler: Com
     rebuilt = compiler.compile(result.source)
     assert result.source_map
     if compiler.family == "luajit":
-        from luadec.jit.reader import JitPrototype, Table
+        from luavibes.jit.reader import JitPrototype, Table
 
         # TDUP is one instruction for the entire template. LuaJIT 2.0 can
         # reorder its serialized hash entries when rebuilding the table.

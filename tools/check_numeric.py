@@ -12,7 +12,7 @@ from targets import ARTIFACTS, CACHE, RELEASES, TARGETS, Target
 from validate import execute, save_report, signature, source_hashes, trusted
 from validation_worker import process
 
-from luadec import load
+from luavibes import load
 
 
 def check(t: Target, version: str, source: bytes) -> int:

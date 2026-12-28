@@ -6,10 +6,18 @@ import pytest
 from build_luau import PROFILES, matches
 from check_luau import compile_program
 
-from luadec import ChunkError, control_flow, disassemble, lifetimes, listing, load_luau, references
-from luadec.luau import LuauPrototype
-from luadec.luau.disasm import instruction
-from luadec.luau.opcodes import NAMES, decode
+from luavibes import (
+    ChunkError,
+    control_flow,
+    disassemble,
+    lifetimes,
+    listing,
+    load_luau,
+    references,
+)
+from luavibes.luau import LuauPrototype
+from luavibes.luau.disasm import instruction
+from luavibes.luau.opcodes import NAMES, decode
 
 LOOPS = b"""
 local t = ...

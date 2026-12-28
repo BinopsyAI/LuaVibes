@@ -14,15 +14,15 @@ For these dialects, the JSON header field `variant` is `standard`, `lnum32`, `ln
 ## How to inspect a dump
 
 ```sh
-luadec --info --json tests/fixtures/dialects/lnum64-debug.luac
-luadec --disasm tests/fixtures/dialects/jit-armv7-debug.luac
-luadec -d --json tests/fixtures/dialects/jit-mips64-strip.luac -o mips.json
-luadec --ssa-dump tests/fixtures/dialects/luajit-fr1-debug.luac
-luadec --annotate tests/fixtures/dialects/luajit-v2.1-debug.luac
+luavibes --info --json tests/fixtures/dialects/lnum64-debug.luac
+luavibes --disasm tests/fixtures/dialects/jit-armv7-debug.luac
+luavibes -d --json tests/fixtures/dialects/jit-mips64-strip.luac -o mips.json
+luavibes --ssa-dump tests/fixtures/dialects/luajit-fr1-debug.luac
+luavibes --annotate tests/fixtures/dialects/luajit-v2.1-debug.luac
 ```
 
 ```python
-from luadec import decompile, listing, load
+from luavibes import decompile, listing, load
 
 chunk = load("tests/fixtures/dialects/jit-mips64-debug.luac")
 assert chunk.is_jit and chunk.header.endian == "big"
@@ -35,7 +35,7 @@ print(decompile(chunk))
 
 LuaJIT uses little-significance-first base-128 integers, a postorder prototype stream and a zero-length terminator. The first byte in an instruction word is the low eight bits after converting from the dump byte order. The decoder retains both the ABC and AD fields, signed short immediates, biased jumps and the original PC. GC constants are addressed in reverse wire order. Numeric constants can have an extra tag bit. Debug records have variable-width line deltas, terminated upvalue names and compressed local lifetimes.
 
-The native disassembler operates directly on the dump. For SSA and source reconstruction the translator maps LuaJIT operations into the register semantics used by LuaDec, records PC relocations, preserves the FR2 argument gap and handles table templates, open results and captures. A LuaJIT close instruction can branch to an appended copy of a return instruction. The translator reconnects that return to its original expression. The lifted instruction sequence is internal and is never sent to a Lua VM. `--ssa-dump` labels its normalized PC numbering explicitly.
+The native disassembler operates directly on the dump. For SSA and source reconstruction the translator maps LuaJIT operations into the register semantics used by LuaVibes, records PC relocations, preserves the FR2 argument gap and handles table templates, open results and captures. A LuaJIT close instruction can branch to an appended copy of a return instruction. The translator reconnects that return to its original expression. The lifted instruction sequence is internal and is never sent to a Lua VM. `--ssa-dump` labels its normalized PC numbering explicitly.
 
 The disassembler shows the function register, fixed argument range, open tail and result range for each call. For example, `CALLMT 1 3` under FR2 calls `R1` with the three fixed arguments in `R3..R5` followed by any results starting at `R6`. The gap at `R2` is part of the frame layout. The JSON fields `argument_base`, `fixed_arguments` and `open_arguments` describe the input. `result_count` is null for a call that produces an open result list and absent for a tail call. The `reads` and `writes` lists show potential registers inside the declared frame. They cannot determine the number of values in an open list at runtime.
 
@@ -43,11 +43,11 @@ The disassembler shows the function register, fixed argument range, open tail an
 
 A long string preview ends at an escape boundary and reports the full byte count. The constant pool and JSON hex value retain every byte. For specialized iteration, `ISNEXT` initializes an internal control slot and `ITERN` can advance it. A key-only loop can also write a value to an in-frame scratch slot. Inspect `control_register`, `scratch_register` and `result_count` separately. A generic iterator uses the copy on `ITERL`.
 
-LuaJIT method recovery checks the definition read by both the receiver copy and field lookup. It also checks the two call operands, register lifetimes and the FR1 or FR2 argument position. A long constant pool can require `KSTR` followed by `TGETV` in place of `TGETS`. Both forms can recover `Build():render(Input()):finish(...)`. An ordinary `t.render(t, ...)` can observe a different receiver after an effectful lookup, so LuaDec keeps its original operation order.
+LuaJIT method recovery checks the definition read by both the receiver copy and field lookup. It also checks the two call operands, register lifetimes and the FR1 or FR2 argument position. A long constant pool can require `KSTR` followed by `TGETV` in place of `TGETS`. Both forms can recover `Build():render(Input()):finish(...)`. An ordinary `t.render(t, ...)` can observe a different receiver after an effectful lookup, so LuaVibes keeps its original operation order.
 
-A literal can be split among a template, individual field stores and an open result list. LuaDec uses the template's pool position as a clue to where the constant fields belong and reads the list offset from `TSETM`. The compiler can discard the placement of isolated `nil` entries and the order of unrelated constant fields. Where that information is ambiguous, equivalent source can produce a different pool layout. LuaDec preserves the order of dynamic expressions. Conflicting keys or very sparse positions can still require separate assignments or a helper.
+A literal can be split among a template, individual field stores and an open result list. LuaVibes uses the template's pool position as a clue to where the constant fields belong and reads the list offset from `TSETM`. The compiler can discard the placement of isolated `nil` entries and the order of unrelated constant fields. Where that information is ambiguous, equivalent source can produce a different pool layout. LuaVibes preserves the order of dynamic expressions. Conflicting keys or very sparse positions can still require separate assignments or a helper.
 
-An open list can include explicit keys and a variable number of final values. The `TSETM` offset gives the number of preceding positions, including holes. LuaDec keeps runtime writes in order if a computed index could alias a reserved field. It folds a final call or vararg expression only when it can account for the table's earlier uses. This avoids extra lookups of `select` in ordinary constructors.
+An open list can include explicit keys and a variable number of final values. The `TSETM` offset gives the number of preceding positions, including holes. LuaVibes keeps runtime writes in order if a computed index could alias a reserved field. It folds a final call or vararg expression only when it can account for the table's earlier uses. This avoids extra lookups of `select` in ordinary constructors.
 
 When a table has holes, several boundaries may be valid for `#t`. A LuaJIT dump can lose information about the original allocation. On the pinned builds, `local t={1,nil,4,x=2} print(#t)` can print 1 when parsed from source and 3 after an ordinary dump and reload. Compare two serialized programs when checking the recovered bytecode. No tool can infer the discarded allocation from identical dumps.
 

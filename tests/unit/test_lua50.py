@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from luadec import (
+from luavibes import (
     ChunkError,
     LuaError,
     apply_symbols,
@@ -18,8 +18,8 @@ from luadec import (
     reconstruct,
     symbol_map,
 )
-from luadec.analysis import dump_ssa
-from luadec.opcodes import TABLES, decode
+from luavibes.analysis import dump_ssa
+from luavibes.opcodes import TABLES, decode
 
 ROOT = Path(__file__).resolve().parents[1] / "fixtures/legacy"
 INDEX = json.loads((ROOT / "manifest.json").read_bytes())

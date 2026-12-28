@@ -14,9 +14,9 @@ from pathlib import Path
 from targets import ARTIFACTS, CACHE, TARGETS, TOOLS, digest, fetch, run_logged, unpack
 from validate import execute, save_report, signature, source_hashes, trusted
 
-from luadec import decompile, load
-from luadec.disassembler.operands import operands
-from luadec.opcodes import instructions
+from luavibes import decompile, load
+from luavibes.disassembler.operands import operands
+from luavibes.opcodes import instructions
 
 OUT = CACHE / "patch-releases"
 
@@ -99,7 +99,7 @@ def check(release: str, sha: str, offline: bool, cases: dict[str, tuple[str, byt
                 expected = data.splitlines()
                 if release in ("5.4.0", "5.4.1", "5.4.2", "5.4.3"):
                     # Those luac releases did not display the k bit for these
-                    # two instructions. The raw word and LuaDec listing keep it.
+                    # two instructions. The raw word and LuaVibes listing keep it.
                     for index, row in enumerate(actual):
                         if row.endswith("k") and row.split()[2] in ("RETURN", "TAILCALL"):
                             actual[index] = row[:-1]

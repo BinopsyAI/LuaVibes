@@ -8,7 +8,7 @@ from check_luau import compile_program, examples
 from check_luau_behavior import PROGRAMS
 from validate import execute
 
-from luadec import load_luau, reconstruct, verify
+from luavibes import load_luau, reconstruct, verify
 
 
 @pytest.mark.parametrize("version", range(1, 15))
@@ -65,7 +65,7 @@ def test_luau_behavior(program: str, settings: tuple[int, int, int]) -> None:
 
 
 def test_protected_call_register_effects() -> None:
-    from luadec import calls, listing
+    from luavibes import calls, listing
 
     if not matches("0.751"):
         pytest.skip("optional Luau compiler")
@@ -91,8 +91,8 @@ def test_vector_table_initializer() -> None:
 
 
 def test_shared_native_selection() -> None:
-    from luadec import difference, functions, lifetimes
-    from luadec.analysis import dump_ssa
+    from luavibes import difference, functions, lifetimes
+    from luavibes.analysis import dump_ssa
 
     if not matches("0.751"):
         pytest.skip("optional Luau compiler")
@@ -119,8 +119,8 @@ return use"""
 
 
 def test_detached_function_analysis() -> None:
-    from luadec import lifetimes
-    from luadec.analysis import dump_ssa
+    from luavibes import lifetimes
+    from luavibes.analysis import dump_ssa
 
     if not matches("0.751"):
         pytest.skip("optional Luau compiler")
@@ -286,7 +286,7 @@ def test_class_can_retry_exact_when_normalization_is_unavailable(settings) -> No
 @pytest.mark.parametrize("optimization", [1, 2])
 @pytest.mark.parametrize("guard", ["A and false", "A or true", "A and nil", "A or 17"])
 def test_boolean_materialization_before_guard(version: int, optimization: int, guard: str) -> None:
-    from luadec import compare_chunks
+    from luavibes import compare_chunks
 
     if not matches(PROFILES[version][0]):
         pytest.skip("optional Luau compiler")

@@ -10,7 +10,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
-from luadec import (
+from luavibes import (
     Chunk,
     assemble,
     assembly,
@@ -22,9 +22,9 @@ from luadec import (
     load_luau,
     reconstruct,
 )
-from luadec.inspection.flow import graph_for, graphviz
-from luadec.inspection.native import native
-from luadec.inspection.references import call_graph, call_view, pool_view, reference_view
+from luavibes.inspection.flow import graph_for, graphviz
+from luavibes.inspection.native import native
+from luavibes.inspection.references import call_graph, call_view, pool_view, reference_view
 
 
 def digest(value: object) -> str:

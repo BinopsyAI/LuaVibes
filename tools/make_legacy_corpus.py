@@ -11,7 +11,7 @@ from build_legacy import matches
 from check_legacy import compare_listing, compile_source, examples, modes
 from targets import ROOT, TARGETS
 
-from luadec import listing, load
+from luavibes import listing, load
 
 CASES = [
     ("2.4", "x86", "debug", "sample"),

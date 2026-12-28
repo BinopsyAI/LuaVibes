@@ -6,7 +6,7 @@ recursive-include tests *.py
 recursive-include tests/fixtures *.luac *.lua *.list *.txt *.json *.exe *.dll *.macho *.dylib *.so *.o *.elf
 include docs/research/catalog.json docs/research/catalog.html.in
 include toolchains/luau.json toolchains/community.json tools/luau_fixture.cpp tools/luau_behavior.cpp
-include src/luadec/py.typed
-include src/luadec/patterns/browser.html src/luadec/patterns/browser.css src/luadec/patterns/browser.js
-include src/luadec/patterns/catalog.json src/luadec/patterns/programs.json src/luadec/patterns/rules.json
-include src/luadec/inspection/explorer.html src/luadec/inspection/explorer.css src/luadec/inspection/explorer.js
+include src/luavibes/py.typed
+include src/luavibes/patterns/browser.html src/luavibes/patterns/browser.css src/luavibes/patterns/browser.js
+include src/luavibes/patterns/catalog.json src/luavibes/patterns/programs.json src/luavibes/patterns/rules.json
+include src/luavibes/inspection/explorer.html src/luavibes/inspection/explorer.css src/luavibes/inspection/explorer.js

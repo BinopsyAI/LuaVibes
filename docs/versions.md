@@ -2,7 +2,7 @@
 
 ## Identify the file
 
-For a PUC-Lua or LuaJIT file, start with `luadec --info file.luac`. For a file you already know is Luau, use `luadec --luau --info file.luac`. Byte order and storage widths come from the serialized representation. Use the containing executable to identify a processor when possible. Different processors can emit identical standalone files.
+For a PUC-Lua or LuaJIT file, start with `luavibes --info file.luac`. For a file you already know is Luau, use `luavibes --luau --info file.luac`. Byte order and storage widths come from the serialized representation. Use the containing executable to identify a processor when possible. Different processors can emit identical standalone files.
 
 | Producer | Format | Listing and assembly | Source recovery |
 |---|---|---|---|
@@ -17,17 +17,17 @@ For a PUC-Lua or LuaJIT file, start with `luadec --info file.luac`. For a file y
 | Luau revisions 1 through 14 | Explicit `--luau` | Yes | Ordinary language operations, with the limits below |
 | Luau experimental revision 100 | Explicit `--luau` | Experimental, checked against 0.751 | No |
 
-The Lua versions in this table describe formats read by the program. Every individual instruction sequence still needs to be representable by the requested output. The [official distribution archive](https://www.lua.org/ftp/) includes several early releases without a `luac` tool. The first inspected release with a writer was 2.4. It labels the format `0x23`. Lua 2.5 and 3.0 share a version marker, so LuaDec reports `2.5-3.0` unless a version was explicitly supplied. It does not infer a unique patch release from a shared header.
+The Lua versions in this table describe formats read by the program. Every individual instruction sequence still needs to be representable by the requested output. The [official distribution archive](https://www.lua.org/ftp/) includes several early releases without a `luac` tool. The first inspected release with a writer was 2.4. It labels the format `0x23`. Lua 2.5 and 3.0 share a version marker, so LuaVibes reports `2.5-3.0` unless a version was explicitly supplied. It does not infer a unique patch release from a shared header.
 
 ## Stack programs
 
 ```sh
-luadec -d --raw tests/fixtures/legacy/x86-2.4-debug.luac
-luadec --functions tests/fixtures/legacy/mips64-3.2.2-native.luac
-luadec --cfg tests/fixtures/legacy/x86-4.0-strip.luac -o blocks.dot
-luadec --html tests/fixtures/legacy/ppc64-4.0.1-debug.luac -o history.html
-luadec --dec tests/fixtures/legacy/x86_64-4.0.1-debug.luac --verify -o restored.lua
-luadec --ssa-dump --json tests/fixtures/legacy/x86-3.1-debug.luac
+luavibes -d --raw tests/fixtures/legacy/x86-2.4-debug.luac
+luavibes --functions tests/fixtures/legacy/mips64-3.2.2-native.luac
+luavibes --cfg tests/fixtures/legacy/x86-4.0-strip.luac -o blocks.dot
+luavibes --html tests/fixtures/legacy/ppc64-4.0.1-debug.luac -o history.html
+luavibes --dec tests/fixtures/legacy/x86_64-4.0.1-debug.luac --verify -o restored.lua
+luavibes --ssa-dump --json tests/fixtures/legacy/x86-3.1-debug.luac
 ```
 
 - Use `pc` for the one-based row number within the function. `byte` is the zero-based position in the function's original code vector. The `offset` in JSON is the absolute position in the input file. A jump distance in bytes can span a different number of rows.
@@ -46,7 +46,7 @@ Several historical behaviors affect recovered text.
 
 - The early compiler resets main-program local names after each named function. Generated temporaries end before the next declaration, and any remaining stack entries keep their order.
 - Lua 3 uses distinct tag methods for `>`, `>=`, `<` and `<=`. A comparison can return a tag method's actual result. Pre-5.0 `not` produces `1` or `nil`.
-- The 3.1 and 3.2 decimal readers round differently. LuaDec tests numeric spellings with the matching arithmetic. Lua 3.2's default text dump saves 16 significant digits, so precision lost before loading cannot be recovered. Verification also requests a native numeric dump with `-n`. The receipt reports `native_number_status` and `text_redump_status`. A second rounding can produce a structural result when the native values agree and the differences are entirely explained by that conversion.
+- The 3.1 and 3.2 decimal readers round differently. LuaVibes tests numeric spellings with the matching arithmetic. Lua 3.2's default text dump saves 16 significant digits, so precision lost before loading cannot be recovered. Verification also requests a native numeric dump with `-n`. The receipt reports `native_number_status` and `text_redump_status`. A second rounding can produce a structural result when the native values agree and the differences are entirely explained by that conversion.
 - Lua 4.0 can thread an empty-loop path directly to an enclosing loop or past an alternative branch. The source emitter checks that the physical loop words agree with the resolved destinations. Unreachable nested functions appear in disabled blocks, with placeholder captures labeled in the source and map.
 
 The compiler check compares native stack listings and pools first. For differing encodings it checks the normalized functions, constants, calls, returns and arithmetic. It selects 3.0 for the shared 2.5–3.0 marker, 3.2.2 for 3.2, and 4.0.1 for 4.0. Supply `--lua-version 2.5` or an explicit matching `--compiler` when the producer is known. Historical symbol import is independent of the stack analysis and remains unavailable for these early formats.
@@ -54,8 +54,8 @@ The compiler check compares native stack listings and pools first. For differing
 ## Lua 5.0
 
 ```sh
-luadec -d tests/fixtures/legacy/armv7-5.0-debug.luac
-luadec tests/fixtures/legacy/x86_64-5.0.3-strip.luac \
+luavibes -d tests/fixtures/legacy/armv7-5.0-debug.luac
+luavibes tests/fixtures/legacy/x86_64-5.0.3-strip.luac \
   --symbols tests/fixtures/legacy/ppc64-5.0.3-debug.luac \
   --source-map -o capture.lua --verify
 ```
@@ -67,20 +67,20 @@ The source emitter accounts for the explicit subtraction and jump before a numer
 ## Luau
 
 ```sh
-luadec --luau tests/fixtures/luau/v07-table.luac
-luadec --luau --dec tests/fixtures/luau/v14-shared.luac -o shared.luau
-luadec --luau --functions --json tests/fixtures/luau/v14-shared.luac
-luadec --luau -f '#0' --dec tests/fixtures/luau/v14-shared.luac
-luadec --luau --html tests/fixtures/luau/v12-closure.luac -o luau.html
+luavibes --luau tests/fixtures/luau/v07-table.luac
+luavibes --luau --dec tests/fixtures/luau/v14-shared.luac -o shared.luau
+luavibes --luau --functions --json tests/fixtures/luau/v14-shared.luac
+luavibes --luau -f '#0' --dec tests/fixtures/luau/v14-shared.luac
+luavibes --luau --html tests/fixtures/luau/v12-closure.luac -o luau.html
 ```
 
 Luau uses a version byte without a fixed signature. Searching an arbitrary container for that byte would return many unrelated matches. Supply a known offset with `--luau --offset N`. A standalone CLI input must end at the end of its single chunk. The Python API `load_luau(path_or_bytes, offset=0)` returns the parsed offset and length.
 
-Each prototype retains its native zero-based `id`. Path selection additionally accepts `#ID`. A prototype can be shared after compiler inlining. Repeated uses of one `DUPCLOSURE` constant can share a function value. LuaDec binds a zero-capture constant once. With ordinary copied values it can generate a factory that checks the captured values using raw equality. A self-capture, unusual environment change or distinct lexical parent can require different handling. The listing presents it once. When the source needs two closure instances, the emitter can bind them in separate lexical contexts and map both occurrences to the original instructions. The listing includes every `AUX` word and `PREPVARARGS`, even when the upstream compiler's text printer hides them. Version 12 can omit a zero feedback count in a sized prototype without an inlining cost. The reader requires the declared record end in that case.
+Each prototype retains its native zero-based `id`. Path selection additionally accepts `#ID`. A prototype can be shared after compiler inlining. Repeated uses of one `DUPCLOSURE` constant can share a function value. LuaVibes binds a zero-capture constant once. With ordinary copied values it can generate a factory that checks the captured values using raw equality. A self-capture, unusual environment change or distinct lexical parent can require different handling. The listing presents it once. When the source needs two closure instances, the emitter can bind them in separate lexical contexts and map both occurrences to the original instructions. The listing includes every `AUX` word and `PREPVARARGS`, even when the upstream compiler's text printer hides them. Version 12 can omit a zero feedback count in a sized prototype without an inlining cost. The reader requires the declared record end in that case.
 
 Use `--luau --dec` for source. The source backend translates supported native operations into register instructions for analysis. It reconstructs import paths, ordinary calls, method calls, numeric and generic loops, table templates, conditional jumps, copied captures and shared upvalues. Fast calls use their ordinary fallback call sequence. Type annotations and original spelling are unavailable. Type data remains in the JSON listing. Unusual environment changes, function identity, userdata behavior, coverage counters and profiler observations can differ. Luau 8 integer literals and vector constants require compatible language and runtime settings. Class-specific instructions and unsupported intrinsics stop recovery with a diagnostic. Revision 100 is experimental. Recheck its [upstream layout](https://github.com/luau-lang/luau/blob/658989e5a686c2983fc47bbf28c20a4733aef232/Common/include/Luau/Bytecode.h) when switching compiler builds. Symbol import currently targets PUC-Lua register chunks and LuaJIT.
 
-`--luau --verify` looks for a matching reference compiler or accepts `--compiler /path/to/luau-compile`. The local driver uses the [recorded revision switches](../src/luadec/luau/profiles.py). The upstream CLI has its own format defaults and must pass a probe. The receipt identifies the optimization level used for the comparison. The verifier can retry at other optimizer levels. With the reference driver it matches the optional call feedback mode on revisions 12 and 13 and can try all optimization and coverage combinations when coverage instructions are present. Where a native layout cannot be lowered, exact native comparison can still work on supplied source text. Experimental revision 100 remains inspection-only. Exact comparison includes native fields. A structural result compares normalized functions, calls, constants, returns and operations. Optimizations can change the result of these checks. Neither grade establishes behavioral equivalence.
+`--luau --verify` looks for a matching reference compiler or accepts `--compiler /path/to/luau-compile`. The local driver uses the [recorded revision switches](../src/luavibes/luau/profiles.py). The upstream CLI has its own format defaults and must pass a probe. The receipt identifies the optimization level used for the comparison. The verifier can retry at other optimizer levels. With the reference driver it matches the optional call feedback mode on revisions 12 and 13 and can try all optimization and coverage combinations when coverage instructions are present. Where a native layout cannot be lowered, exact native comparison can still work on supplied source text. Experimental revision 100 remains inspection-only. Exact comparison includes native fields. A structural result compares normalized functions, calls, constants, returns and operations. Optimizations can change the result of these checks. Neither grade establishes behavioral equivalence.
 
 ## Build and repeat
 

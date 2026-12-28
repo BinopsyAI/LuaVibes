@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from luadec import (
+from luavibes import (
     ChunkError,
     Limits,
     LuaError,
@@ -21,9 +21,9 @@ from luadec import (
     scan,
     verify,
 )
-from luadec.analysis import dump_ssa
-from luadec.stack import opcodes
-from luadec.stack.model import StackPrototype
+from luavibes.analysis import dump_ssa
+from luavibes.stack import opcodes
+from luavibes.stack.model import StackPrototype
 
 ROOT = Path(__file__).resolve().parents[1] / "fixtures/legacy"
 SAMPLES = json.loads((ROOT / "manifest.json").read_bytes())

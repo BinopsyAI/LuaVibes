@@ -20,10 +20,15 @@ from .wire import field, gaps, metadata, number, sections
 
 __all__ = ["assemble", "assembly"]
 
+# Keep version-one listings written before the rename readable.
+_DIRECTIVE = ".luavibes"
+_DIRECTIVES = (_DIRECTIVE, ".luadec")
+ASSEMBLY_PREFIXES = tuple(f"{cmd} 1 ".encode("ascii") for cmd in _DIRECTIVES)
+
 
 def _codec(header: list[str], mapping: list[str]) -> Codec:
-    if len(header) != 5 or header[:2] != [".luadec", "1"]:
-        raise LuaError("expected .luadec 1 VERSION ENDIAN WIDTH")
+    if len(header) != 5 or header[0] not in _DIRECTIVES or header[1] != "1":
+        raise LuaError("expected .luavibes 1 VERSION ENDIAN WIDTH")
     version = header[2].replace("LuaJIT-", "LuaJIT ").replace("Luau-", "Luau ")
     order = header[3]
     width = number(header[4])
@@ -49,7 +54,7 @@ def _codec(header: list[str], mapping: list[str]) -> Codec:
 
 def _preamble(chunk: Chunk, table: OpcodeTable | None) -> tuple[Codec, list[str]]:
     header = [
-        ".luadec",
+        _DIRECTIVE,
         "1",
         chunk.version.replace(" ", "-"),
         chunk.header.endian,
@@ -155,8 +160,8 @@ class _Assembler:
             return
         cmd, *rest = tokens
         if not self.profile:
-            if cmd != ".luadec":
-                raise LuaError("missing .luadec declaration")
+            if cmd not in _DIRECTIVES:
+                raise LuaError("missing .luavibes declaration")
             self.profile = tokens
         elif self.codec is None:
             if cmd == ".op":
@@ -236,12 +241,12 @@ class _Assembler:
 
 
 def assemble(text: str | bytes, *, limits: Limits = DEFAULT_LIMITS) -> bytes:
-    """Assemble a LuaDec listing, checking the resulting chunk statically."""
+    """Assemble a LuaVibes listing, checking the resulting chunk statically."""
     if isinstance(text, bytes):
         try:
             text = text.decode("utf-8-sig")
         except UnicodeError as exc:
-            raise LuaError("expected UTF-8 LuaDec assembly") from exc
+            raise LuaError("expected UTF-8 LuaVibes assembly") from exc
     builder = _Assembler(limits)
     for line, body in enumerate(text.splitlines(), 1):
         try:

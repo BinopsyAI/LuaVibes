@@ -1,4 +1,4 @@
-"""Translate LuaJIT dumps to the 5.1 register semantics used by LuaDec's IR.
+"""Translate LuaJIT dumps to the 5.1 register semantics used by LuaVibes's IR.
 
 The intermediate words are never written as a runnable chunk. Preserve the
 native dump for disassembly and use a separate PC map for lifted statements.

@@ -90,7 +90,7 @@ An output can compile while omitting a function or moving an observable operatio
 
 `tools/check_inspection.py` reads 124 local examples covering the historical, Luau, LuaJIT, LNUM, compact and ordinary register layouts. It reassembles each chunk and checks graph reachability, block boundaries, branch targets, reference offsets, pool use sites, recorded scopes, SSA intervals, calls, source maps and viewer generation. It hashes outputs independently for each file. `--portable` repeats this corpus on all seven target Python builds. These checks require no Lua compiler.
 
-Add `--all` in place of `--portable` after the full matrix, historical, dialect and Luau builds. The full inspection set includes the 732 x86-64 matrix examples. Each target Python analyzes all 856 inputs, and all 5,124 matrix outputs are separately reassembled on the host. Every eligible nested function is exported and submitted as text to a matching compiler. If `--infer-names` changes the text, LuaDec also compares the compiled fields of the ordinary and suggested versions. No assembled input is executed by this script.
+Add `--all` in place of `--portable` after the full matrix, historical, dialect and Luau builds. The full inspection set includes the 732 x86-64 matrix examples. Each target Python analyzes all 856 inputs, and all 5,124 matrix outputs are separately reassembled on the host. Every eligible nested function is exported and submitted as text to a matching compiler. If `--infer-names` changes the text, LuaVibes also compares the compiled fields of the ordinary and suggested versions. No assembled input is executed by this script.
 
 ## Historical and Luau checks
 
@@ -121,7 +121,7 @@ These checks cannot recover original names from stripped programs or prove seman
 
 The [edge-case walkthrough](edge-cases.md) identifies individual instruction sequences, expected outputs and failure modes.
 
-After running the build and release checks above, `python tools/make_edge_pack.py` assembles `dist/luadec-0.5.1-edge-cases.zip`. It pairs each compiled input with a source fixture, an instruction listing, recovered Lua and the output of the original program. It verifies those outputs against the recompiled source before packaging. Its TSV index maps each case name to its directory and records compiler configuration, byte order, format, size and SHA-256.
+After running the build and release checks above, `python tools/make_edge_pack.py` assembles `dist/luavibes-0.6.0-edge-cases.zip`. It pairs each compiled input with a source fixture, an instruction listing, recovered Lua and the output of the original program. It verifies those outputs against the recompiled source before packaging. Its TSV index maps each case name to its directory and records compiler configuration, byte order, format, size and SHA-256.
 
 The collection uses 30 x86-64 Lua releases, 30 additional PUC-Lua architecture/version combinations, seven LuaJIT configurations, two LNUM layouts and one synthetic compact header. The count is per producer and debug setting. Multiple compilers can emit identical bytes. The source comes from reviewed fixtures and fixed generators. No external firmware is included.
 

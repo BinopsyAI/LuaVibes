@@ -7,7 +7,7 @@ from check_patterns import runtime
 from pattern_compilers import Compiler
 from validate import execute
 
-from luadec import compare_chunks, reconstruct, verify
+from luavibes import compare_chunks, reconstruct, verify
 
 
 @pytest.mark.parametrize("family", ["puc", "float32"])

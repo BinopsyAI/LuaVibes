@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from luadec import (
+from luavibes import (
     ChunkError,
     Limits,
     LuaError,
@@ -21,8 +21,8 @@ from luadec import (
     scan,
     verify,
 )
-from luadec.luau import LuauChunk
-from luadec.luau.opcodes import Op, name_of
+from luavibes.luau import LuauChunk
+from luavibes.luau.opcodes import Op, name_of
 
 ROOT = Path(__file__).resolve().parents[1] / "fixtures/luau"
 SAMPLES = json.loads((ROOT / "manifest.json").read_bytes())

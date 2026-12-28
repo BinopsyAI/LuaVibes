@@ -553,7 +553,7 @@
     get("details").scrollTop=0;
   }
   get("filename").textContent=doc.title||"Bytecode explorer";
-  document.title=(doc.title||version)+" · LuaDec";
+  document.title=(doc.title||version)+" · LuaVibes";
   get("badge").textContent=version;
   element("b","",version,get("navFoot"));
   element("span","",doc.header.endian+"-endian · "+plural(doc.length,"byte"),get("navFoot"));

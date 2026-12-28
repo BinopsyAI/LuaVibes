@@ -1,4 +1,4 @@
-LuaDec is an independent Python implementation, distributed under AGPL-3.0-only.
+LuaVibes is an independent Python implementation, distributed under AGPL-3.0-only.
 The regression fixtures and opcode table example are adapted from cLuaDecompiler
 (https://github.com/Coldzer0/LuaDecompiler, e75c48a73008187e88cc5a50a2dd06b884247923),
 copyright (C) 2019-present XENOM-X TECHNOLOGY LLC, licensed under AGPL-3.0.

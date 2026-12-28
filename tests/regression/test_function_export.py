@@ -6,7 +6,7 @@ import pytest
 from targets import ARTIFACTS, RELEASES
 from validate import execute
 
-from luadec import load, reconstruct, verify
+from luavibes import load, reconstruct, verify
 
 
 @pytest.mark.parametrize("version", RELEASES)

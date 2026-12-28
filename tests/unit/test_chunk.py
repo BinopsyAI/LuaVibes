@@ -6,11 +6,11 @@ from pathlib import Path
 
 import pytest
 
-from luadec import ChunkError, Limits, load
-from luadec.binary.reader import Reader
-from luadec.chunk.header import CHECK, MAGIC, read_header
-from luadec.chunk.lua55 import Lua55
-from luadec.literals import literal
+from luavibes import ChunkError, Limits, load
+from luavibes.binary.reader import Reader
+from luavibes.chunk.header import CHECK, MAGIC, read_header
+from luavibes.chunk.lua55 import Lua55
+from luavibes.literals import literal
 
 VERSIONS = ["5.1", "5.2", "5.3", "5.4", "5.5"]
 
@@ -107,7 +107,7 @@ def test_full_matrix_manifest(fixtures: Path) -> None:
 
 
 def test_invalid_operand_is_not_a_candidate(binary: bytes) -> None:
-    from luadec import scan
+    from luavibes import scan
 
     data = bytearray(binary)
     offset = load(data).main.code_offset
@@ -117,7 +117,7 @@ def test_invalid_operand_is_not_a_candidate(binary: bytes) -> None:
 
 
 def test_short_and_extended_strings() -> None:
-    from luadec.chunk.lua53 import Lua53
+    from luavibes.chunk.lua53 import Lua53
 
     value = b"hello\0" * 100
     header = read_header(

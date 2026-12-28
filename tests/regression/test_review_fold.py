@@ -56,8 +56,8 @@ def test_template_fields_cannot_bypass_dynamic_writes(kind: str) -> None:
 def test_explicit_nil_field_retains_its_key(kind: str) -> None:
     from validate import execute
 
-    from luadec import decompile, load
-    from luadec.jit.reader import JitPrototype, Table
+    from luavibes import decompile, load
+    from luavibes.jit.reader import JitPrototype, Table
 
     exe = OUT / kind / "luajit"
     if not exe.is_file():

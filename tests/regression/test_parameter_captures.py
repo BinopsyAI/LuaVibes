@@ -7,7 +7,7 @@ from build_dialects import OUT
 from targets import ARTIFACTS, RELEASES
 from validate import execute
 
-from luadec import load, reconstruct
+from luavibes import load, reconstruct
 
 
 def _program(limit: int, full_frame: bool, key: str) -> bytes:

@@ -73,7 +73,7 @@ def pool_view(data: Record, *, strings: bool = False, search: bytes | None = Non
                         )
                     )
         output.append(dict(path=f["path"], entries=entries))
-    return dict(schema="luadec.constants.v1", version=data["version"], functions=output)
+    return dict(schema="luavibes.constants.v1", version=data["version"], functions=output)
 
 
 def constants(
@@ -198,7 +198,7 @@ def reference_view(data: Record, target: str | None = None) -> Record:
         ]
         output.append(dict(path=f["path"], references=sites))
     return dict(
-        schema="luadec.references.v1", version=data["version"], target=target, functions=output
+        schema="luavibes.references.v1", version=data["version"], target=target, functions=output
     )
 
 
@@ -280,7 +280,7 @@ def call_view(data: Record) -> Record:
                 if origin is not None:
                     known[row["a"]] = origin
         output.append(dict(path=f["path"], sites=sites))
-    return dict(schema="luadec.calls.v1", version=data["version"], functions=output)
+    return dict(schema="luavibes.calls.v1", version=data["version"], functions=output)
 
 
 def calls(

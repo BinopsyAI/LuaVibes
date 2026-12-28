@@ -128,7 +128,7 @@ def _model(
             frame["calls"] = []
             warnings.append(dict(code="flow", function=path, message=str(exc)))
     return dict(
-        schema="luadec.explorer.v1",
+        schema="luavibes.explorer.v1",
         title=name,
         version=chunk.version,
         header=data["header"],
@@ -158,7 +158,7 @@ def explorer(
     model = _model(chunk, table, function, name, infer_names)
     data = json.dumps(model, allow_nan=False, ensure_ascii=True, separators=(",", ":"))
     data = data.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
-    assets = files("luadec.inspection")
+    assets = files("luavibes.inspection")
     template = assets.joinpath("explorer.html").read_text(encoding="utf8")
     style = assets.joinpath("explorer.css").read_text(encoding="utf8")
     script = assets.joinpath("explorer.js").read_text(encoding="utf8")

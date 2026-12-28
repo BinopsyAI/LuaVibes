@@ -19712,5 +19712,5 @@
     "fffe04124824b91850814c53863a797ce9125a933c7418e0f6a7d30ca0f66d06": {"functions":[["main",{"captures":[],"children":[],"constants":["f4008000000000000","s58",null],"cost":2,"feedback":[],"flags":10,"frame":[0,1,2],"id":0,"listing":["PREPVARARGS 0 0 0","GETIMPORT 1 2","AUX 0x40100000","DIVK 0 1 0","RETURN 0 2 0"],"special":{"2":{"keys":[1],"type":"import","value":1074790400}},"type_info":"","words":[65,131340,1074790400,65578,131094]}]],"types":3,"userdata":{}},
     "ffffb2c7aeca4ae606a518c9dc479e100cf8b6859e887069975e8707439a15ab": {"functions":[["main",{"captures":[],"children":[],"constants":["s58",null,"f407f400000000000"],"cost":2,"feedback":[],"flags":10,"frame":[0,1,2],"id":0,"listing":["PREPVARARGS 0 0 0","COVERAGE 0","GETIMPORT 0 1","AUX 0x40000000","COVERAGE 0","JUMPXEQKN 0 2","AUX 0x00000002","LOADB 1 0 1","LOADB 1 1 0","RETURN 1 2 0"],"special":{"1":{"keys":[0],"type":"import","value":1073741824}},"type_info":"","words":[65,69,65548,1073741824,69,131151,2,16777475,65795,131350]}]],"types":3,"userdata":{}}
   },
-  "schema": "luadec.programs.v1"
+  "schema": "luavibes.programs.v1"
 }

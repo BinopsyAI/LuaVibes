@@ -9,7 +9,7 @@ from check_luau import compile_program
 from targets import ARTIFACTS
 from validate import execute
 
-from luadec import (
+from luavibes import (
     compare_chunks,
     compiler_patterns,
     decompile,
@@ -18,8 +18,8 @@ from luadec import (
     load_luau,
     reconstruct,
 )
-from luadec.luau import LuauChunk
-from luadec.patterns.signatures import profile
+from luavibes.luau import LuauChunk
+from luavibes.patterns.signatures import profile
 
 
 def luau(version: int, source: str, level: int = 1, *, feedback: bool = False) -> LuauChunk:
@@ -185,7 +185,7 @@ print(test(),t.key)"""
 
 @pytest.mark.parametrize("version", ["5.2", "5.3", "5.4", "5.5"])
 def test_inferred_callee_name_cannot_shadow_global_declaration(version: str, fixtures) -> None:
-    from luadec import difference
+    from luavibes import difference
 
     base = ARTIFACTS / "x86_64" / version
     if not (base / "luac").is_file():

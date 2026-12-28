@@ -10,7 +10,7 @@ from check_patterns import runtime
 from pattern_compilers import Compiler
 from validate import execute
 
-from luadec import (
+from luavibes import (
     assemble,
     assembly,
     compare_chunks,
@@ -22,9 +22,9 @@ from luadec import (
     reconstruct,
     references,
 )
-from luadec.inspection.selection import function_text
-from luadec.jit.lower import lower
-from luadec.literals import literal
+from luavibes.inspection.selection import function_text
+from luavibes.jit.lower import lower
+from luavibes.literals import literal
 
 
 @pytest.fixture(params=NATIVE_JIT)

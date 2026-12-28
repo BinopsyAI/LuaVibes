@@ -24,7 +24,7 @@ from targets import ARTIFACTS, RELEASES, ROOT, SOURCES, Target, arguments, diges
 sys.path.insert(0, str(ROOT / "src"))
 from extended import extended_constant
 
-from luadec.opcodes import TABLES
+from luavibes.opcodes import TABLES
 
 FIXTURES = ROOT / "tests/fixtures"
 WORKER = ROOT / "tools/validation_worker.py"
@@ -198,7 +198,7 @@ def target_tests(t: Target) -> int:
     # Run the subprocess smoke test here so QEMU is explicit even when the
     # host has no binfmt handler for a foreign sys.executable.
     cli, err = execute(
-        [*python_command(t), "-m", "luadec", "-d", str(FIXTURES / "chunks/x86-5.3-strip.luac")],
+        [*python_command(t), "-m", "luavibes", "-d", str(FIXTURES / "chunks/x86-5.3-strip.luac")],
         python=t,
         seconds=120,
         diagnostic=t.name,
@@ -214,7 +214,7 @@ def source_hashes() -> dict[str, str]:
     """Inputs defining the implementation, test harness and checked-in examples."""
     files = [
         p
-        for directory in ("src/luadec", "tests", "tools")
+        for directory in ("src/luavibes", "tests", "tools")
         for p in (ROOT / directory).rglob("*.py")
     ]
     files.extend(p for p in FIXTURES.rglob("*") if p.is_file() and "__pycache__" not in p.parts)
@@ -223,16 +223,16 @@ def source_hashes() -> dict[str, str]:
         for name in (
             "docs/research/catalog.json",
             "docs/research/catalog.html.in",
-            "src/luadec/py.typed",
-            "src/luadec/patterns/browser.html",
-            "src/luadec/patterns/browser.css",
-            "src/luadec/patterns/browser.js",
-            "src/luadec/patterns/catalog.json",
-            "src/luadec/patterns/programs.json",
-            "src/luadec/patterns/rules.json",
-            "src/luadec/inspection/explorer.html",
-            "src/luadec/inspection/explorer.css",
-            "src/luadec/inspection/explorer.js",
+            "src/luavibes/py.typed",
+            "src/luavibes/patterns/browser.html",
+            "src/luavibes/patterns/browser.css",
+            "src/luavibes/patterns/browser.js",
+            "src/luavibes/patterns/catalog.json",
+            "src/luavibes/patterns/programs.json",
+            "src/luavibes/patterns/rules.json",
+            "src/luavibes/inspection/explorer.html",
+            "src/luavibes/inspection/explorer.css",
+            "src/luavibes/inspection/explorer.js",
             "pyproject.toml",
             "MANIFEST.in",
             "toolchains/SHA512SUMS",

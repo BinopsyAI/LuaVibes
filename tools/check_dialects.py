@@ -15,12 +15,12 @@ from stress import MODES, program
 from targets import ARTIFACTS, digest
 from validate import execute, save_report, signature, source_hashes, trusted
 
-from luadec import decompile, load
-from luadec.chunk.prototype import Prototype
-from luadec.disassembler.operands import operands
-from luadec.jit.opcodes import NAMES, decode, modes, validate
-from luadec.jit.reader import JitPrototype
-from luadec.opcodes import instructions
+from luavibes import decompile, load
+from luavibes.chunk.prototype import Prototype
+from luavibes.disassembler.operands import operands
+from luavibes.jit.opcodes import NAMES, decode, modes, validate
+from luavibes.jit.reader import JitPrototype
+from luavibes.opcodes import instructions
 
 LNUM_CASES = {
     "decimal_power": b"local x=2.0; print(((x^60)+1)==x^60)",

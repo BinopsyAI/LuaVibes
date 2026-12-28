@@ -6,11 +6,11 @@ A Lua chunk records a program after parsing, register assignment and any compile
 
 ```sh
 sample=tests/fixtures/chunks/ppc64-5.5-debug.luac
-luadec --patterns "$sample"
-luadec --patterns --json -f main.0 --no-children "$sample"
-luadec --html "$sample" -o study.html
-luadec --source-map recovered.map.json -o recovered.lua "$sample"
-luadec --no-patterns -o baseline.lua "$sample"
+luavibes --patterns "$sample"
+luavibes --patterns --json -f main.0 --no-children "$sample"
+luavibes --html "$sample" -o study.html
+luavibes --source-map recovered.map.json -o recovered.lua "$sample"
+luavibes --no-patterns -o baseline.lua "$sample"
 ```
 
 Use the **Patterns** tab in `study.html`. Each row links to an instruction and shows the pair of reference examples behind the observation. Select a row to inspect the native instruction and the recovered line. Use the filter to search the examples, a mnemonic or a decision. A complete match appears only for whole-program inspection.
@@ -27,8 +27,8 @@ Both the command line and the library perform static analysis. Only the separate
 ## Compare compilers offline
 
 ```sh
-luadec --pattern-catalog --html -o patterns.html
-luadec --pattern-catalog constant --html --pattern-profile 'Lua 5.4' -o constants.html
+luavibes --pattern-catalog --html -o patterns.html
+luavibes --pattern-catalog constant --html --pattern-profile 'Lua 5.4' -o constants.html
 ```
 
 Open `patterns.html` locally. The initial comparison shows how Luau 14 compiles `return 6 * 7` at two optimization levels. At level 0 the multiplication is still present. At level 2 the program loads `42`. Use **Use on A** under the optimized listing to compare it with a different source that compiled to the same program. Both sides can switch between compiler versions, targets and options. Each panel includes its compiler source pin and decoded program fingerprint.
@@ -40,17 +40,17 @@ Use `pattern_browser()` in Python to produce the same offline page. With a probe
 ### Recovering evaluation order
 
 ```sh
-luadec --pattern-catalog gt.calls --pattern-profile 'Lua 5.4'
+luavibes --pattern-catalog gt.calls --pattern-profile 'Lua 5.4'
 ```
 
-The source `return F() > G()` first evaluates `F()` and then `G()`. The compiler compares their results with `LT` in the opposite operand order. Simply printing `G() < F()` could reverse side effects. LuaDec checks the order in which the operands were produced, the comparison polarity and the surrounding control flow. When the evidence agrees, it emits `F() > G()`. It never converts `not (a < b)` to `a >= b`, which can change behavior for NaN or tag methods.
+The source `return F() > G()` first evaluates `F()` and then `G()`. The compiler compares their results with `LT` in the opposite operand order. Simply printing `G() < F()` could reverse side effects. LuaVibes checks the order in which the operands were produced, the comparison polarity and the surrounding control flow. When the evidence agrees, it emits `F() > G()`. It never converts `not (a < b)` to `a >= b`, which can change behavior for NaN or tag methods.
 
 ### Identical operations can have different spellings
 
 ```sh
-luadec --pattern-catalog constant --pattern-profile 'Lua 5.4'
-luadec --pattern-catalog immediate --pattern-profile 'Lua 4.0'
-luadec --pattern-catalog immediate --pattern-profile 'Lua 5.4'
+luavibes --pattern-catalog constant --pattern-profile 'Lua 5.4'
+luavibes --pattern-catalog immediate --pattern-profile 'Lua 4.0'
+luavibes --pattern-catalog immediate --pattern-profile 'Lua 5.4'
 ```
 
 In the 5.4 reference builds `return 42`, `return 6 * 7` and `return 17 + 25` give identical executable output. The decompiler returns the value `42`. It cannot infer which arithmetic was written.
@@ -60,8 +60,8 @@ The 4.0 writer emits the same negative addition immediate for `X - 3` and `X + (
 ### Precision lost in the compiler
 
 ```sh
-luadec --pattern-catalog precision --html -o precision.html
-luadec --pattern-catalog precision.next --pattern-profile 'Lua 5.4 float32 int32'
+luavibes --pattern-catalog precision --html -o precision.html
+luavibes --pattern-catalog precision.next --pattern-profile 'Lua 5.4 float32 int32'
 ```
 
 Compare `return 16777217.0` in the standard and 32-bit numeric builds. The standard build preserves the value. The 32-bit build rounds it to `16777216.0`, which also has its own source spelling. An integer literal without the decimal point can still have the exact integer value on Lua 5.3 and later. The database retains that distinction.
@@ -71,8 +71,8 @@ A 32-bit processor can use 64-bit floating-point numbers. A 64-bit processor can
 ### When releases disagree
 
 ```sh
-luadec --pattern-catalog gt.call-number.direct --pattern-profile 'Lua 5.1' --json
-luadec --pattern-catalog lt.number-call --pattern-profile 'Lua 5.1' --json
+luavibes --pattern-catalog gt.call-number.direct --pattern-profile 'Lua 5.1' --json
+luavibes --pattern-catalog lt.number-call --pattern-profile 'Lua 5.1' --json
 ```
 
 For `F() > 3` and `3 < F()`, the pinned 5.1.1 compiler can place the global name and numeric constant in the same order. The 5.1.5 compiler distinguishes them. The shared 5.1 header does not identify which patch release was used. A conflicting allocation rule is withheld. On supported profiles where the pool evidence is consistent, the rule requires first use at function entry. A previously interned constant is insufficient.
@@ -80,7 +80,7 @@ For `F() > 3` and `3 < F()`, the pinned 5.1.1 compiler can place the global name
 ## Use from Python
 
 ```python
-from luadec import compiler_patterns, load, pattern_catalog, reconstruct
+from luavibes import compiler_patterns, load, pattern_catalog, reconstruct
 
 chunk = load("tests/fixtures/chunks/ppc64-5.5-debug.luac")
 view = compiler_patterns(chunk)
@@ -98,7 +98,7 @@ print(example["probes"])
 
 Use `load_luau` or `--luau` for Luau. `compiler_patterns` accepts `function` and `children` in the same way as other [inspection views](inspection.md). `pattern_catalog()` returns the profile summary, available topics and examples. A query accepts a topic, probe name, dotted prefix or the exact probe ID from an evidence record. With a query, `results` maps probe IDs to program fingerprints and compiler configurations. `producers` records the source pins, target, flags and optimizer options. `programs` contains the corresponding decoded frames, words or stack rows, native listings and constant pools.
 
-The chunk report uses `luadec.patterns.v1`. Native PC numbers in the report and source maps start at one. `first` and `last` bound the matched region, inclusive. `pc` identifies the instruction that consumes the matched operands. A Luau auxiliary word belongs to its owner. In `signature`, register numbers following `@` are offsets from the first input slot, so a pattern can match in a larger function. A report can include separate observations and decisions at the same PC.
+The chunk report uses `luavibes.patterns.v1`. Native PC numbers in the report and source maps start at one. `first` and `last` bound the matched region, inclusive. `pc` identifies the instruction that consumes the matched operands. A Luau auxiliary word belongs to its owner. In `signature`, register numbers following `@` are offsets from the first input slot, so a pattern can match in a larger function. A report can include separate observations and decisions at the same PC.
 
 The source map and verification JSON include applied decisions under `pattern_evidence`. `pattern_conflicts` records matched layouts with incompatible examples. A program with no evidence can still be reconstructed normally. The source text is generated by the normal expression and statement emitter. Probe sources are for explanation only.
 
@@ -113,7 +113,7 @@ The source map and verification JSON include applied decisions under `pattern_ev
 
 ## Rebuild and validate
 
-Build the [reference toolchains](build.md) first. The generator works offline using verified local compiler receipts. The generated resources in `src/luadec/patterns` ship in the wheel and source archive.
+Build the [reference toolchains](build.md) first. The generator works offline using verified local compiler receipts. The generated resources in `src/luavibes/patterns` ship in the wheel and source archive.
 
 ```sh
 python tools/build_numeric.py --all --offline -j 6

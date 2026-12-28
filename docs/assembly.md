@@ -1,37 +1,37 @@
 # Lossless assembly
 
-Use `-d` to read a listing and `--assembly` when the next step is to rebuild a chunk. A LuaDec assembly file carries instruction fields, serialized data and native function order. It can reproduce bytes that have no unique source-level spelling, including padding, string references, floating-point payloads and stripped metadata.
+Use `-d` to read a listing and `--assembly` when the next step is to rebuild a chunk. A LuaVibes assembly file carries instruction fields, serialized data and native function order. It can reproduce bytes that have no unique source-level spelling, including padding, string references, floating-point payloads and stripped metadata.
 
 ## Rebuild a chunk
 
 ```sh
 sample=tests/fixtures/chunks/ppc64-5.5-debug.luac
-luadec --assembly "$sample" -o example.lasm
-luadec --assemble example.lasm -o rebuilt.luac
+luavibes --assembly "$sample" -o example.lasm
+luavibes --assemble example.lasm -o rebuilt.luac
 cmp "$sample" rebuilt.luac
-luadec --compare "$sample" rebuilt.luac
+luavibes --compare "$sample" rebuilt.luac
 ```
 
 The same operation works through pipes.
 
 ```sh
-luadec --assembly "$sample" | luadec --assemble - -o - | cmp "$sample" -
-luadec --luau --assembly tests/fixtures/luau/v07-table.luac -o table.lasm
-luadec --assemble table.lasm -o table.luac
+luavibes --assembly "$sample" | luavibes --assemble - -o - | cmp "$sample" -
+luavibes --luau --assembly tests/fixtures/luau/v07-table.luac -o table.lasm
+luavibes --assemble table.lasm -o table.luac
 ```
 
-Specify `-o FILE` for binary output. An explicit `-o -` permits a pipe. LuaDec refuses to write assembled bytes to a terminal. For batch use, select separate directories.
+Specify `-o FILE` for binary output. An explicit `-o -` permits a pipe. LuaVibes refuses to write assembled bytes to a terminal. For batch use, select separate directories.
 
 ```sh
-luadec --recursive --assembly tests/fixtures/chunks/ -o listings/
-luadec --recursive --assemble listings/ -o rebuilt/
+luavibes --recursive --assembly tests/fixtures/chunks/ -o listings/
+luavibes --recursive --assemble listings/ -o rebuilt/
 ```
 
 The reproducible unit is one chunk, from the first signature byte or explicit Luau start through the final record. A shebang, container, surrounding data and adjacent chunks are excluded. A container with several chunks needs `-o DIR` or `--offset N`. Original file offsets are comments. The assembled chunk begins at byte zero.
 
 ```python
 from pathlib import Path
-from luadec import assemble, assembly, scan
+from luavibes import assemble, assembly, scan
 
 data = Path("tests/fixtures/containers/sample.so").read_bytes()
 for item in scan(data):
@@ -44,7 +44,7 @@ for item in scan(data):
 The following lines are an excerpt from `example.lasm`. Use the complete file for assembly.
 
 ```text
-.luadec 1 5.5 big 4
+.luavibes 1 5.5 big 4
 ...
 .code main
   1: VARARGPREP 0 0 0 0
@@ -86,6 +86,6 @@ Metadata fields occupy their original positions. Comments beginning with `;` are
 
 In `example.lasm`, changing only `4: LOADI 1 0` to `4: LOADI 1 3` changes the immediate at PC 4. Rebuild and run `--compare` to inspect the first different instruction and its two offsets. This changes the program.
 
-The assembler checks field ranges, PC numbering, closed sections, decoded word boundaries and function paths. It reparses the completed bytes and checks supported references before writing. A length-changing edit may require adjusting counts, alignment, debug ranges, labels and enclosing record sizes. The format is specific to LuaDec. Use a matching compiler for general source edits.
+The assembler checks field ranges, PC numbering, closed sections, decoded word boundaries and function paths. It reparses the completed bytes and checks supported references before writing. A length-changing edit may require adjusting counts, alignment, debug ranges, labels and enclosing record sizes. The format is specific to LuaVibes. Use a matching compiler for general source edits.
 
 The checks establish layout consistency only. They neither prove that a chunk is safe to execute nor establish the behavior of modified bytecode.

@@ -8,10 +8,10 @@ import struct
 import sys
 from pathlib import Path
 
-from luadec import disassemble, load, reconstruct
-from luadec.binary.extractor import validate_references
-from luadec.disassembler.operands import operands
-from luadec.opcodes import instructions
+from luavibes import disassemble, load, reconstruct
+from luavibes.binary.extractor import validate_references
+from luavibes.disassembler.operands import operands
+from luavibes.opcodes import instructions
 
 
 def checksum(text: str) -> str:

@@ -5,10 +5,10 @@ from pathlib import Path
 
 import pytest
 
-from luadec import load, reconstruct
-from luadec.cli import main
-from luadec.decompiler import _declare
-from luadec.decompiler.ast import Expr, Statement
+from luavibes import load, reconstruct
+from luavibes.cli import main
+from luavibes.decompiler import _declare
+from luavibes.decompiler.ast import Expr, Statement
 
 
 def test_name_sort_does_not_reorder_hoisted_locals() -> None:

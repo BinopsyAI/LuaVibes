@@ -18,7 +18,7 @@ from check_luau import compile_program
 from targets import ARTIFACTS, CACHE, RELEASES, TOOLS, fetch
 from validate import execute, save_report, signature, source_hashes
 
-from luadec import (
+from luavibes import (
     assemble,
     assembly,
     compare_chunks,
@@ -26,9 +26,9 @@ from luadec import (
     load,
     reconstruct,
 )
-from luadec.binary.extractor import validate_references
-from luadec.disassembler.operands import operands
-from luadec.opcodes import instructions
+from luavibes.binary.extractor import validate_references
+from luavibes.disassembler.operands import operands
+from luavibes.opcodes import instructions
 
 PINS = json.loads((TOOLS / "community.json").read_text())
 CONFORMANCE = set(

@@ -22,7 +22,7 @@ Record = dict[str, Any]
 def _catalog() -> Record:
     directory = files(__package__)
     data: Record = json.loads(directory.joinpath("catalog.json").read_bytes())
-    if data.get("schema") != "luadec.catalog.v1" or (
+    if data.get("schema") != "luavibes.catalog.v1" or (
         hashlib.sha256(directory.joinpath("rules.json").read_bytes()).hexdigest()
         != data["rules_sha256"]
     ):
@@ -36,7 +36,7 @@ def _traces(wanted: set[str]) -> Record:
     if hashlib.sha256(raw).hexdigest() != _catalog()["programs_sha256"]:
         raise LuaError("inconsistent compiler program data")
     data = json.loads(raw)
-    if data.get("schema") != "luadec.programs.v1":
+    if data.get("schema") != "luavibes.programs.v1":
         raise LuaError("unsupported compiler program data")
     return {key: data["programs"][key] for key in sorted(wanted)}
 
@@ -88,7 +88,7 @@ def pattern_catalog(
             conflicts=item["conflicts"],
         )
     out: Record = dict(
-        schema="luadec.pattern-catalog.v1",
+        schema="luavibes.pattern-catalog.v1",
         query=query,
         profile=profile,
         total=dict(data["counts"]),

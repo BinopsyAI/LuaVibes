@@ -9,7 +9,7 @@ from build_dialects import NATIVE_JIT, OUT
 from targets import ARTIFACTS, RELEASES
 from validate import execute
 
-from luadec import Chunk, decompile, listing, load, reconstruct
+from luavibes import Chunk, decompile, listing, load, reconstruct
 
 
 def _compile(version: str, source: str, stripped: bool = False) -> Chunk:

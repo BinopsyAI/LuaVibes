@@ -18,7 +18,7 @@ from pattern_probes import Probe, probes
 from targets import ARTIFACTS, RELEASES, TARGETS, TOOLS, digest
 from validate import execute
 
-from luadec import Chunk, load, load_luau
+from luavibes import Chunk, load, load_luau
 
 
 @dataclass(frozen=True, slots=True)

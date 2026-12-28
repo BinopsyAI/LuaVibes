@@ -13,16 +13,16 @@ import validate
 def test_validation_report_pins_executable_inputs() -> None:
     names = validate.source_hashes()
     for path in (
-        "src/luadec/cli.py",
-        "src/luadec/inspection/explorer.js",
-        "src/luadec/patterns/browser.html",
-        "src/luadec/patterns/browser.css",
-        "src/luadec/patterns/browser.js",
-        "src/luadec/patterns/catalog.json",
-        "src/luadec/patterns/programs.json",
-        "src/luadec/patterns/rules.json",
-        "src/luadec/inspection/explorer.html",
-        "src/luadec/inspection/explorer.css",
+        "src/luavibes/cli.py",
+        "src/luavibes/inspection/explorer.js",
+        "src/luavibes/patterns/browser.html",
+        "src/luavibes/patterns/browser.css",
+        "src/luavibes/patterns/browser.js",
+        "src/luavibes/patterns/catalog.json",
+        "src/luavibes/patterns/programs.json",
+        "src/luavibes/patterns/rules.json",
+        "src/luavibes/inspection/explorer.html",
+        "src/luavibes/inspection/explorer.css",
         "docs/research/catalog.json",
         "docs/research/catalog.html.in",
         "tools/research_catalog.py",
@@ -43,7 +43,7 @@ def test_validation_report_pins_executable_inputs() -> None:
     ):
         assert path in names
     assert all(
-        name.startswith(("src/luadec/", "tests/", "tools/", "toolchains/"))
+        name.startswith(("src/luavibes/", "tests/", "tools/", "toolchains/"))
         or name
         in {
             "pyproject.toml",
@@ -75,7 +75,7 @@ def test_release_requires_complete_matrix(tmp_path: Path, monkeypatch: pytest.Mo
     report.write_text(json.dumps(results))
     with pytest.raises(ValueError, match="incomplete release matrix"):
         package_release.check_report()
-    revision.pop("src/luadec/cli.py")
+    revision.pop("src/luavibes/cli.py")
     report.write_text(json.dumps(results))
     with pytest.raises(ValueError, match="revision"):
         package_release.check_report()

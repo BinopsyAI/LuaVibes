@@ -22,7 +22,7 @@ def count_label(value: int, noun: str) -> str:
 
 
 def resolve(chunk: Chunk, function: str | None = None) -> tuple[str, Prototype]:
-    """Resolve a canonical path, a LuaDec number or a native Luau #id."""
+    """Resolve a canonical path, a LuaVibes number or a native Luau #id."""
     if function is None or function in ("main", "0"):
         return "main", chunk.main
     if _NUMBERED.fullmatch(function):
@@ -87,7 +87,7 @@ def functions(
             )
         )
     return dict(
-        schema="luadec.functions.v1",
+        schema="luavibes.functions.v1",
         version=chunk.version,
         chunk_sha256=chunk.sha256,
         offset=chunk.offset,

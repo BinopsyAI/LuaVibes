@@ -7,7 +7,7 @@ from edge_programs import programs
 from targets import ARTIFACTS, RELEASES
 from validate import execute
 
-from luadec import decompile, load
+from luavibes import decompile, load
 
 CASES = programs()
 

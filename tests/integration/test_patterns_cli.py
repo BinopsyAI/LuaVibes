@@ -7,8 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from luadec import explorer, load
-from luadec.cli import main
+from luavibes import explorer, load
+from luavibes.cli import main
 
 
 def test_modes(tmp_path: Path, pattern_bytes: dict[str, bytes], capsys) -> None:
@@ -18,7 +18,7 @@ def test_modes(tmp_path: Path, pattern_bytes: dict[str, bytes], capsys) -> None:
     assert "reconstruction" in capsys.readouterr().out
     assert main(["--patterns", "--json", str(path)]) == 0
     doc = json.loads(capsys.readouterr().out)
-    assert doc["schema"] == "luadec.patterns.v1" and doc["chunk_sha256"]
+    assert doc["schema"] == "luavibes.patterns.v1" and doc["chunk_sha256"]
     decision = doc["functions"][0]["decisions"][0]
     assert decision["probe"] in doc["probes"] and decision["contrast"] in doc["probes"]
     out = tmp_path / "result.lua"

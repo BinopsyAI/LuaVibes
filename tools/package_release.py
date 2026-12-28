@@ -16,10 +16,10 @@ from research_catalog import inventory, render
 from targets import ARTIFACTS, RELEASES, ROOT, TARGETS, digest
 from validate import check_installation, runtime_digest, runtime_files, source_hashes, trusted
 
-from luadec import __version__, pattern_browser
+from luavibes import __version__, pattern_browser
 
 DIST = ROOT / "dist"
-PREFIX = f"luadec-{__version__}"
+PREFIX = f"luavibes-{__version__}"
 REPORT = ARTIFACTS / "validation/all/report.json"
 
 
@@ -81,7 +81,7 @@ def pack(name: str, python: bool) -> Path:
 
 def bundle(products: list[Path]) -> Path:
     """Combine standalone downloads, license notices and an offline quick start."""
-    guide = f"""LuaDec {__version__} for Linux
+    guide = f"""LuaVibes {__version__} for Linux
 
 The portable Python package requires Python 3.11 or later. Verify the
 contents in this directory and install the wheel with these commands.
@@ -89,21 +89,21 @@ contents in this directory and install the wheel with these commands.
     sha256sum -c SHA256SUMS
     python -m venv .venv
     source .venv/bin/activate
-    python -m pip install --no-deps ./luadec-{__version__}-py3-none-any.whl
-    luadec --help
+    python -m pip install --no-deps ./luavibes-{__version__}-py3-none-any.whl
+    luavibes --help
 
 For the sources, sample chunks, documentation and test tools, unpack the
 source distribution. Run the example disassembly from that directory.
 
-    tar -xzf luadec-{__version__}.tar.gz
-    cd luadec-{__version__}
-    luadec -d tests/fixtures/chunks/ppc64-5.5-debug.luac
+    tar -xzf luavibes-{__version__}.tar.gz
+    cd luavibes-{__version__}
+    luavibes -d tests/fixtures/chunks/ppc64-5.5-debug.luac
 
-    luadec --html tests/fixtures/chunks/ppc64-5.5-debug.luac -o example.html
-    luadec --luau --dec tests/fixtures/luau/v14-shared.luac
-    luadec --functions tests/fixtures/legacy/ppc64-5.0.3-debug.luac
-    luadec --patterns tests/fixtures/chunks/ppc64-5.5-debug.luac
-    luadec --pattern-catalog gt.calls --pattern-profile "Lua 5.4"
+    luavibes --html tests/fixtures/chunks/ppc64-5.5-debug.luac -o example.html
+    luavibes --luau --dec tests/fixtures/luau/v14-shared.luac
+    luavibes --functions tests/fixtures/legacy/ppc64-5.0.3-debug.luac
+    luavibes --patterns tests/fixtures/chunks/ppc64-5.5-debug.luac
+    luavibes --pattern-catalog gt.calls --pattern-profile "Lua 5.4"
 
 Open example.html in a browser for the offline explorer. See docs/inspection.md
 for graphs, references, symbol export and function selection. See docs/patterns.md
@@ -117,19 +117,19 @@ inputs are excluded from this distribution.
 The optional Linux bundles add 35 builds of Lua and seven Python test
 environments. Extract them from inside the source directory.
 
-    tar -xJf ../luadec-{__version__}-linux-lua.tar.xz
-    tar -xJf ../luadec-{__version__}-linux-python.tar.xz
+    tar -xJf ../luavibes-{__version__}-linux-lua.tar.xz
+    tar -xJf ../luavibes-{__version__}-linux-python.tar.xz
 
 Foreign binaries require the corresponding QEMU user-mode executables.
 GCC cross toolchains and the upstream download cache are not redistributed
 in this bundle. See docs/build.md for acquiring and verifying them.
 
 To map generated lines and check reconstruction against the trusted
-native Lua compiler, set LUADEC_COMPILER_ROOT to the extracted source
+native Lua compiler, set LUAVIBES_COMPILER_ROOT to the extracted source
 directory containing artifacts, then run a compile-only check.
 
-    export LUADEC_COMPILER_ROOT="$PWD"
-    luadec tests/fixtures/chunks/ppc64-5.5-strip.luac --verify --source-map -o checked.lua
+    export LUAVIBES_COMPILER_ROOT="$PWD"
+    luavibes tests/fixtures/chunks/ppc64-5.5-strip.luac --verify --source-map -o checked.lua
 
 This writes checked.lua and checked.lua.map.json. See docs/recovery.md
 for symbol imports, strict mode, comparison levels and diagnostic limits.
@@ -176,7 +176,7 @@ def check_packages(wheel: Path, sdist: Path, revision: dict[str, str]) -> None:
     }
     with ZipFile(wheel) as package:
         names = package.namelist()
-        actual = {name for name in names if name.startswith("luadec/") and not name.endswith("/")}
+        actual = {name for name in names if name.startswith("luavibes/") and not name.endswith("/")}
         if actual != set(modules) or len(names) != len(set(names)):
             raise ValueError("unexpected or missing wheel modules")
         for name, expected in modules.items():
@@ -192,7 +192,7 @@ def check_packages(wheel: Path, sdist: Path, revision: dict[str, str]) -> None:
         actual = {
             name.removeprefix(f"{PREFIX}/src/")
             for name in files
-            if name.startswith(f"{PREFIX}/src/luadec/")
+            if name.startswith(f"{PREFIX}/src/luavibes/")
         }
         if actual != set(modules):
             raise ValueError("unexpected or missing source distribution modules")

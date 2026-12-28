@@ -7,8 +7,8 @@ from build_luau import PROFILES
 from pattern_compilers import Compiler
 from targets import RELEASES
 
-from luadec import control_flow, disassemble, listing, reconstruct, references
-from luadec.luau.lower import lower as lower_luau
+from luavibes import control_flow, disassemble, listing, reconstruct, references
+from luavibes.luau.lower import lower as lower_luau
 
 COMPILERS = [
     *(Compiler("target", pin[0], "strip") for pin in RELEASES.values()),

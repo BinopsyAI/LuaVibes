@@ -1,30 +1,30 @@
 # Inspect a program
 
-Run the examples from the project directory with LuaDec on your path. All these views work offline. A matching compiler is needed only for the optional source verification step.
+Run the examples from the project directory with LuaVibes on your path. All these views work offline. A matching compiler is needed only for the optional source verification step.
 
 ```sh
 sample=tests/fixtures/chunks/ppc64-5.5-debug.luac
-luadec --html "$sample" -o program.html
-luadec --functions "$sample"
-luadec --patterns "$sample"
-luadec -d --raw -f main.0 "$sample"
+luavibes --html "$sample" -o program.html
+luavibes --functions "$sample"
+luavibes --patterns "$sample"
+luavibes -d --raw -f main.0 "$sample"
 ```
 
 Open `program.html` locally. The left panel selects a function. Select an instruction to see its file bytes, branch destinations, register and constant references, and matching source line. Use `J` and `K` for adjacent instructions, `/` to filter the current tab and the back button to revisit a location with its filter, page, reference and scroll position. On a phone, open **Functions** or **Inspect** above the title.
 
 The **Source** tab shows the complete reconstruction of the selected input, including nested bodies. Follow a PC to the owning function. Click a generated line to inspect that specific occurrence when a Luau function was inlined multiple times. The **Flow** tab links blocks to their first instruction. Orange edges return to a dominating block. An edge leading off the filtered page is still visible in the inspector. Each graph page contains at most 48 blocks. Use DOT for a complete unpaginated graph. The **Constants** tab searches displayed values and their raw string hex data. **Calls** distinguishes a known closure from a dynamic target. **Locals** separates recorded names from inferred value spans.
 
-The **Patterns** tab links each compiler observation to its native instructions. It distinguishes encodings, ambiguous source forms and rules used by source recovery. Use `luadec --pattern-catalog --html -o patterns.html` to compare the reference compilers without opening a chunk. The [pattern guide](patterns.md) explains the examples and matching criteria.
+The **Patterns** tab links each compiler observation to its native instructions. It distinguishes encodings, ambiguous source forms and rules used by source recovery. Use `luavibes --pattern-catalog --html -o patterns.html` to compare the reference compilers without opening a chunk. The [pattern guide](patterns.md) explains the examples and matching criteria.
 
 The viewer embeds the listing, constants, metadata and any recovered source. It loads no remote resources and sends no data to a service. Treat an HTML result as private when its input is private. The **Save Lua** button saves an untrusted text file. It does not run the source.
 
 ## Isolate a nested function
 
 ```sh
-luadec --functions --json "$sample"
-luadec -pn "$sample"
-luadec -d -ns -f 0 "$sample"
-luadec -f 0_0 "$sample" --source-map -o nested.lua
+luavibes --functions --json "$sample"
+luavibes -pn "$sample"
+luavibes -d -ns -f 0 "$sample"
+luavibes -f 0_0 "$sample" --source-map -o nested.lua
 ```
 
 `main` and `0` select the root. `main.0.1` and `0_0_1` select the second child of the root's first child. Paths and offsets in filtered views keep their original numbering. For Luau, `-f '#2'` selects a native prototype ID. The selected function appears first. A shared child keeps its whole-file path, which can lie outside the selected path prefix. Optimized files can also retain detached functions such as `proto0`. Use `--no-children` or `-ns` for just the named prototype in a listing, graph, index, SSA or comparison. Recovered source includes the nested bodies it needs.
@@ -36,14 +36,14 @@ The map records `selected_function`, `capture_parameters` and `capture_table`. F
 ## Inspect values and uses
 
 ```sh
-luadec --constants "$sample"
-luadec --strings "$sample"
-luadec --find 'print' "$sample"
-luadec --find-hex '00 7a ff' "$sample"
-luadec -f main --no-children --xref K5 "$sample"
-luadec --xrefs --json "$sample" -o references.json
-luadec --calls "$sample"
-luadec --callgraph "$sample" -o calls.dot
+luavibes --constants "$sample"
+luavibes --strings "$sample"
+luavibes --find 'print' "$sample"
+luavibes --find-hex '00 7a ff' "$sample"
+luavibes -f main --no-children --xref K5 "$sample"
+luavibes --xrefs --json "$sample" -o references.json
+luavibes --calls "$sample"
+luavibes --callgraph "$sample" -o calls.dot
 ```
 
 All indices in a reference are local to its function. `R3` is a register, `K5` a constant, `GC0` a LuaJIT object and `U0` an upvalue. `PC7` is an instruction destination. `--xref main.0` locates a child creation site. A capture record contains the child path and upvalue slot as well as the binding instruction PC. For Lua 5.0 and 5.1, those binding words look like normal moves but are consumed by `CLOSURE`.
@@ -55,10 +55,10 @@ The call analysis identifies direct closure loads and register copies within a b
 ## Analyze control flow and lifetimes
 
 ```sh
-luadec --cfg "$sample" -o blocks.dot
-luadec --cfg --json "$sample" -o blocks.json
-luadec --locals "$sample"
-luadec --ssa-dump --json "$sample" -o values.json
+luavibes --cfg "$sample" -o blocks.dot
+luavibes --cfg --json "$sample" -o blocks.json
+luavibes --locals "$sample"
+luavibes --ssa-dump --json "$sample" -o values.json
 ```
 
 If Graphviz is installed, `dot -Tsvg blocks.dot -o blocks.svg` renders a local copy. The JSON uses one-based native instruction numbers and zero-based absolute file offsets. Blocks include both endpoints. `idom` and `ipdom` denote immediate dominators and post-dominators. The synthetic exit has ID zero. A missing post-dominator can indicate a loop without a terminating path. A back edge targets a block that dominates its source.
@@ -74,9 +74,9 @@ Recorded local ranges are one-based and end-exclusive in `--locals`. An empty ra
 ## Suggest readable names
 
 ```sh
-luadec --infer-names tests/fixtures/chunks/x86_64-5.1-strip.luac \
+luavibes --infer-names tests/fixtures/chunks/x86_64-5.1-strip.luac \
   --source-map -o suggested.lua
-luadec --infer-names --html tests/fixtures/chunks/x86_64-5.1-strip.luac -o names.html
+luavibes --infer-names --html tests/fixtures/chunks/x86_64-5.1-strip.luac -o names.html
 ```
 
 `--infer-names` is optional. It uses local evidence such as a module argument to `require`, a repeated field lookup, an assignment of a closure to a field or a getter call. It leaves existing debug scopes and parameters alone. Ambiguous positions, multiple competing names and merged bindings retain their generated labels. Suggestions never modify the original chunk or a symbol map. Each reported hint includes a register, a PC, a function path, the chosen label and a reason. They appear under `inferred_names` in the source map and verification receipt. The offline explorer shows them in **Locals**. These labels are guesses. LuaJIT can select a specialized iterator from a local name. To avoid introducing that optimization, inferred labels use `next_value` or `pairs_value` where appropriate. Original debug names stay intact.
@@ -86,8 +86,8 @@ For a known matching debug build, prefer a portable symbol file.
 ```sh
 target=tests/fixtures/chunks/armv7-5.4-strip.luac
 debug=tests/fixtures/chunks/ppc64-5.4-debug.luac
-luadec --export-symbols "$debug" "$target" -o names.json
-luadec --symbols names.json "$target" -o assisted.lua
+luavibes --export-symbols "$debug" "$target" -o names.json
+luavibes --symbols names.json "$target" -o assisted.lua
 ```
 
 The exporter requires a single complete donor, permits a leading shebang and checks that the new map can be applied. An existing output directory receives `<chunk-sha256>.json`. The [recovery guide](recovery.md) explains how to assess matching donors and the trust limits of a candidate name.
@@ -97,9 +97,9 @@ The exporter requires a single complete donor, permits a leading shebang and che
 A filtered comparison covers the selected functions and their own serialized fields. In Lua 5.0, Lua 5.1 and Luau, the capture instructions live in the parent. Include that parent to compare which outer values the child captures.
 
 ```sh
-luadec --compare "$debug" "$target"
-luadec --compare "$debug" --json "$target" -o differences.json
-luadec --compare "$debug" - < "$target"
+luavibes --compare "$debug" "$target"
+luavibes --compare "$debug" --json "$target" -o differences.json
+luavibes --compare "$debug" - < "$target"
 ```
 
 `--compare` or `--diff` uses existing files. `--verify` recompiles recovered text. A successful comparison command returns zero when a report was produced. Read `decoded_equal` in its JSON to decide whether the compared fields match. `same_input_bytes` compares the original chunk digests including the wire layout. The report separates signature, stack, capture, instruction and typed constant changes from debug metadata. For a changed vector it records the two lengths and first different position. Different programs can share a structural profile, and different file layouts can represent the same program.
@@ -108,7 +108,7 @@ luadec --compare "$debug" - < "$target"
 
 ```python
 from pathlib import Path
-from luadec import (
+from luavibes import (
     calls, constants, control_flow, difference, disassemble, explorer,
     functions, graphviz, lifetimes, load, reconstruct, references,
 )

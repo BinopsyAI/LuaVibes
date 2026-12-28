@@ -1,4 +1,4 @@
-# Working with LuaDec
+# Working with LuaVibes
 
 ## Inspecting a binary
 
@@ -7,7 +7,7 @@
 The example selects one embedded chunk without invoking a platform loader.
 
 ```python
-from luadec import load, scan
+from luavibes import load, scan
 
 path = "tests/fixtures/containers/sample.so"
 first, second = scan(path)
@@ -50,7 +50,7 @@ See [inspection](inspection.md) for native block graphs, operand references, fun
 Use `Limits` to choose tighter ceilings. The defaults allow a nesting depth of 100, 20,000 prototypes, two million aggregate vector entries and 64 MiB of aggregate string content. Reused Lua 5.5 strings count toward the expanded byte budget. The scanner bounds the number of candidate signatures per input. Very large listings can still require significant memory. These limits do not sandbox subsequently running the output.
 
 ```python
-from luadec import Limits, LuaError, load
+from luavibes import Limits, LuaError, load
 
 try:
     load("tests/fixtures/chunks/armv7-5.5-debug.luac", limits=Limits(depth=0))
@@ -77,7 +77,7 @@ HASKFLAG FALSE
 Use a complete map for a real input. Multiple ordinals can map to the same operation. Missing entries appear as `UNKNOWN_n`. The declared fields and optional k bit must total 32 bits. Supported format names include `ABC`, `vABC`, `ABx`, `AsBx`, `Ax` and `sJ`. Semantics and register/constant conventions still follow the selected stock Lua version. A mapping does not implement an arbitrary modified VM.
 
 ```python
-from luadec import OpcodeTable, disassemble, load
+from luavibes import OpcodeTable, disassemble, load
 
 table = OpcodeTable.read("tests/fixtures/idle_heroes.txt")
 # For a chunk using this specific mapping
@@ -94,16 +94,16 @@ table = OpcodeTable.read("tests/fixtures/idle_heroes.txt")
 6. The structurer recognizes loop headers and latches, nested branches, short-circuit diamonds, early exits and lexical close boundaries. Remaining transfers can use `goto` on Lua 5.2 or later. Lua 5.1 can represent some forward transfers with a guard variable. Jumps to an enclosing loop header can be routed to its end so the guard clears before the next iteration. Ambiguous or unsupported shapes raise `ReconstructionError`.
 7. The emitter renders an AST. It can introduce temporaries to preserve side effects and use a small helper for open-ended table flushes that cannot be combined with their constructor. A helper that handles an open list captures `select` at chunk entry. Lua 5.5 duplicate-global checks capture `error`. When a Lua 5.1 or LuaJIT global key cannot round-trip as an identifier, the emitter indexes the current function's environment with the escaped key. This requires `getfenv`. The generated code assumes the relevant standard functions are available at chunk entry and can tolerate later reassignment.
 
-The analysis API exposes `luadec.analysis.analyze(prototype, version)` and `luadec.analysis.dump_ssa(chunk)`. No analysis step uses a platform Lua interpreter.
+The analysis API exposes `luavibes.analysis.analyze(prototype, version)` and `luavibes.analysis.dump_ssa(chunk)`. No analysis step uses a platform Lua interpreter.
 
 ## Reconstruction details
 
 - The listing reports possible register writes, including conversion of the initial index, limit and step by a numeric loop. Lua 5.4 also initializes a separate control variable. In 5.5 the loop step stays in `A+1` during the latch.
 - Capture analysis follows open upvalues across branches and back edges. When a close can reach an open binding, an escaping closure must keep the old value cell if the slot is reused. Separate captures can instead use independent locals when the earlier binding is confined to one straight-line region. A captured iterator variable closed on every pass can belong directly to its `for` loop.
-- Multiple transfers to the same loop header can represent alternative arms of one loop. LuaDec checks for actions on the closing jump before combining them. Adjacent predicate jumps are combined only when no other edge can enter the tests. The source may keep explicit guards where there is no such proof.
-- Table constructor folding stops when a later write can overlap an earlier entry. The VM may flush a pending array part after keyed fields or use a precompiled LuaJIT template. The order matters even when the later value is a constant. For an unobserved empty table followed by a single list fill, LuaDec can keep intermediate computations in place and emit a constructor at the fill. This avoids an additional global lookup of `select`.
+- Multiple transfers to the same loop header can represent alternative arms of one loop. LuaVibes checks for actions on the closing jump before combining them. Adjacent predicate jumps are combined only when no other edge can enter the tests. The source may keep explicit guards where there is no such proof.
+- Table constructor folding stops when a later write can overlap an earlier entry. The VM may flush a pending array part after keyed fields or use a precompiled LuaJIT template. The order matters even when the later value is a constant. For an unobserved empty table followed by a single list fill, LuaVibes can keep intermediate computations in place and emit a constructor at the fill. This avoids an additional global lookup of `select`.
 - The structurer checks the lifetime of each to-be-closed variable before it replaces a branch with a loop. A zero-iteration loop and a loop whose body always returns still have a normal exit.
-- PUC-Lua 5.1 through 5.3.3 can keep excess expressions in a generic `for` active through the first local declaration. LuaDec retains that structure when it affects a live slot. Use the same compiler revision to reproduce this behavior. Newer compilers may treat that source differently.
+- PUC-Lua 5.1 through 5.3.3 can keep excess expressions in a generic `for` active through the first local declaration. LuaVibes retains that structure when it affects a live slot. Use the same compiler revision to reproduce this behavior. Newer compilers may treat that source differently.
 - The emitter prints long operator chains using the parser's associativity. It keeps grouping for arithmetic and comparison operands. Consecutive `and` or `or` terms can use a flat chain when they select the same operand in the same order. Side effects, integer operations and overloaded operators can distinguish a change of grouping.
 - In JSON, the `semantic` field identifies the operation family. `LEN` is the length operation. `LE` compares two operands. The SSA dump follows the chunk's numeric layout when computing a constant string length. Library callers can pass `header=chunk.header` to `analyze` to retain this information.
 

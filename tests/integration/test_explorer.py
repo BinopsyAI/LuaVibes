@@ -9,8 +9,8 @@ from pathlib import Path
 
 import pytest
 
-from luadec import explorer, load, load_luau
-from luadec.cli import main
+from luavibes import explorer, load, load_luau
+from luavibes.cli import main
 
 
 def unpack(html: str) -> dict:

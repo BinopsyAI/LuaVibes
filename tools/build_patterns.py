@@ -17,22 +17,22 @@ from pattern_compilers import Compiler, compilers
 from pattern_probes import Probe
 from targets import ROOT
 
-from luadec import Chunk, listing
-from luadec.analysis import analyze
-from luadec.inspection.native import native
-from luadec.jit.lower import IR_TABLE as jit_table
-from luadec.jit.lower import lower as lower_jit
-from luadec.luau.lower import IR_TABLE as luau_table
-from luadec.luau.lower import lower as lower_luau
-from luadec.opcodes.tables import BINARY, COMPARE, STACK_COMPARE, UNARY
-from luadec.patterns.features import features
-from luadec.patterns.policy import Rule
-from luadec.patterns.signatures import decoded, fingerprint, profile
-from luadec.patterns.windows import copied_values, windows
-from luadec.stack.lower import IR_TABLE as stack_table
-from luadec.stack.lower import lower as lower_stack
+from luavibes import Chunk, listing
+from luavibes.analysis import analyze
+from luavibes.inspection.native import native
+from luavibes.jit.lower import IR_TABLE as jit_table
+from luavibes.jit.lower import lower as lower_jit
+from luavibes.luau.lower import IR_TABLE as luau_table
+from luavibes.luau.lower import lower as lower_luau
+from luavibes.opcodes.tables import BINARY, COMPARE, STACK_COMPARE, UNARY
+from luavibes.patterns.features import features
+from luavibes.patterns.policy import Rule
+from luavibes.patterns.signatures import decoded, fingerprint, profile
+from luavibes.patterns.windows import copied_values, windows
+from luavibes.stack.lower import IR_TABLE as stack_table
+from luavibes.stack.lower import lower as lower_stack
 
-DEST = ROOT / "src/luadec/patterns"
+DEST = ROOT / "src/luavibes/patterns"
 Record = dict[str, Any]
 Action = Rule
 
@@ -340,7 +340,7 @@ def combine(runs: Iterator[Run]) -> tuple[bytes, bytes, bytes, Record]:
         )
     policy = _lines(
         dict(
-            schema="luadec.rules.v1",
+            schema="luavibes.rules.v1",
             profiles=profiles,
             sets=sets,
             signals=dict(signals),
@@ -358,10 +358,10 @@ def combine(runs: Iterator[Run]) -> tuple[bytes, bytes, bytes, Record]:
         rules=sum(x["count"] for x in profiles.values()),
         abstentions=sum(x["conflicts"] for x in profiles.values()),
     )
-    programs = _lines(dict(schema="luadec.programs.v1", programs=traces))
+    programs = _lines(dict(schema="luavibes.programs.v1", programs=traces))
     catalogue = _lines(
         dict(
-            schema="luadec.catalog.v1",
+            schema="luavibes.catalog.v1",
             counts=info,
             max_words=max(
                 sum(len(f["listing"]) for _, f in t["functions"]) for t in traces.values()

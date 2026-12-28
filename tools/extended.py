@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from luadec import load
-from luadec.opcodes import TABLES, instructions
+from luavibes import load
+from luavibes.opcodes import TABLES, instructions
 
 
 def extended_constant(binary: bytes) -> bytes:

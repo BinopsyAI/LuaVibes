@@ -1,6 +1,6 @@
 # Disassembler reference
 
-Use `luadec -d file.luac` for a text listing, `luadec --disasm --json file.luac` for machine-readable output, and `luadec --ssa-dump file.luac` to follow register definitions through branches. The names and ordinals below apply to the stock compilers. The same table applies on every CPU once the reader has converted each instruction word from the file's byte order.
+Use `luavibes -d file.luac` for a text listing, `luavibes --disasm --json file.luac` for machine-readable output, and `luavibes --ssa-dump file.luac` to follow register definitions through branches. The names and ordinals below apply to the stock compilers. The same table applies on every CPU once the reader has converted each instruction word from the file's byte order.
 
 ## Instruction fields
 

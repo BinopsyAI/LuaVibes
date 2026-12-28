@@ -1,4 +1,4 @@
 # Generated reference files have byte-for-byte reproducibility checks.
-src/luadec/patterns/*.json text eol=lf
+src/luavibes/patterns/*.json text eol=lf
 tests/fixtures/compiler-patterns.json text eol=lf
 tools/luau_fixture.cpp text eol=lf

@@ -7,9 +7,9 @@ from build_luau import PROFILES, TEST_VM, matches
 from check_luau import compile_program
 from validate import execute
 
-from luadec import load_luau, reconstruct, verify
-from luadec.luau import LuauChunk, LuauPrototype
-from luadec.luau.lower import Lowerer
+from luavibes import load_luau, reconstruct, verify
+from luavibes.luau import LuauChunk, LuauPrototype
+from luavibes.luau.lower import Lowerer
 
 PROGRAM = b"""local function numeric(n, tag)
     for i=1,n do break end

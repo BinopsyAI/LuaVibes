@@ -1,5 +1,5 @@
 {
- "schema": "luadec.research.v1",
+ "schema": "luavibes.research.v1",
  "date_utc": "2026-12-23",
  "scope": "Public Lua bytecode language tools, compiler references, ports and mirrors. See research.md for the methodology and coverage limits.",
  "summary": {

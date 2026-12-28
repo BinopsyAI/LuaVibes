@@ -1,6 +1,6 @@
 # Source recovery and verification
 
-LuaDec supports symbol import, strict reconstruction, source maps and an optional compiler comparison. Normal analysis runs in Python. Only `--verify` and `--verify-report` start a compiler. They send it a small text probe and the generated source. They never send the original dump, run a reconstructed function or run a firmware program.
+LuaVibes supports symbol import, strict reconstruction, source maps and an optional compiler comparison. Normal analysis runs in Python. Only `--verify` and `--verify-report` start a compiler. They send it a small text probe and the generated source. They never send the original dump, run a reconstructed function or run a firmware program.
 
 ## Try a complete example
 
@@ -8,7 +8,7 @@ From the checkout, build the trusted host compiler once. The two example chunks 
 
 ```sh
 python tools/build_lua.py --arch x86_64 --version 5.5
-luadec tests/fixtures/chunks/ppc64-5.5-strip.luac \
+luavibes tests/fixtures/chunks/ppc64-5.5-strip.luac \
   --symbols tests/fixtures/chunks/x86_64-5.5-debug.luac \
   --source-map recovered.map.json --verify-report check.json \
   -o recovered.lua
@@ -22,14 +22,14 @@ The emitter checks the packaged [compiler patterns](patterns.md) by default. `--
 
 A source map can include `compiler_profile`, `pattern_evidence` and `pattern_conflicts`. A decision records the original function and native PC range, a normalized operand signature, an action, and the identifiers of two compiler examples. A conflict records incompatible observations for the same layout. It cannot activate a rewrite. The verifier uses the matching rendering when restoring helper information from raw source text.
 
-A zero-distance jump after a register test can leave both paths evaluating the same table field. For example, the tested PUC-Lua compilers emit identical code for `{first = flag and nil or value, follow = 2}` and the form with `false` in place of `nil`. In this case LuaDec uses `nil` and reports `falsy-alternative` in the diagnostics. The test and evaluation of `value` survive recompilation. The original choice of falsy operand cannot be recovered.
+A zero-distance jump after a register test can leave both paths evaluating the same table field. For example, the tested PUC-Lua compilers emit identical code for `{first = flag and nil or value, follow = 2}` and the form with `false` in place of `nil`. In this case LuaVibes uses `nil` and reports `falsy-alternative` in the diagnostics. The test and evaluation of `value` survive recompilation. The original choice of falsy operand cannot be recovered.
 
 ## Importing symbols
 
 `--symbols PATH` accepts a matching unstripped dump, a JSON map or a directory of maps. It works with source recovery, `-d` and `--ssa-dump`. The original bytecode and its stripped status are preserved. Names may be sanitized, renamed to avoid collisions or replaced by temporaries.
 
-- With a debug dump, LuaDec compares every nested prototype in order. It checks the version, numeric and call layouts, instruction words, typed constants, parameter flags, stack size and capture descriptors. It also compares LuaJIT templates, child objects and FFI values. Pointer width and byte order may differ when these decoded fields agree.
-- A JSON map binds to the SHA-256 of the original chunk, from its first signature byte to the end of its last record. The hash excludes container padding and a leading shebang. LuaDec checks function paths, instruction counts, local scope boundaries, upvalue indices, capture consistency and line ranges. It never opens a path named inside the JSON document.
+- With a debug dump, LuaVibes compares every nested prototype in order. It checks the version, numeric and call layouts, instruction words, typed constants, parameter flags, stack size and capture descriptors. It also compares LuaJIT templates, child objects and FFI values. Pointer width and byte order may differ when these decoded fields agree.
+- A JSON map binds to the SHA-256 of the original chunk, from its first signature byte to the end of its last record. The hash excludes container padding and a leading shebang. LuaVibes checks function paths, instruction counts, local scope boundaries, upvalue indices, capture consistency and line ranges. It never opens a path named inside the JSON document.
 - A directory can contain `<sha256>.json` directly or in a `maps/` subdirectory. This supports the earlier private debug-reference maps. A missing entry fails a single-file request. In a batch the default is to recover unmatched inputs without additional symbols. Use `--strict` to require matches in the batch. Invalid or conflicting maps always fail the affected input.
 
 Matching code can come from sources with different variable names. A digest identifies the input. It cannot authenticate an invented name or a plausible source location. Use references whose origin you trust. The map flags imported locations as `symbols`. When a function's retained definition range disagrees with the reference, the binary importer omits that function's line table. A JSON map offering conflicting lines is rejected.
@@ -39,7 +39,7 @@ Generate a portable JSON map from an independently verified pair with the Python
 ```python
 from pathlib import Path
 import json
-from luadec import apply_symbols, load, symbol_map
+from luavibes import apply_symbols, load, symbol_map
 
 target = load("tests/fixtures/chunks/ppc64-5.5-strip.luac")
 debug = load("tests/fixtures/chunks/x86_64-5.5-debug.luac")
@@ -50,11 +50,11 @@ assisted = apply_symbols(target, path)
 assert assisted.sha256 == target.sha256
 ```
 
-The `luadec.symbols.v1` format uses `stripped_sha256` and an array of `functions`. Each function has `path`, `instructions`, `target_definition_range`, `reference_definition_ranges`, `candidate_line_by_pc`, `locals` and `upvalues`. An unavailable line table is `null`. Names have a display value and a lossless `name_hex`. Local lifetimes use one-based `start_pc` and `end_pc_exclusive`. Upvalue indices begin at zero.
+The `luavibes.symbols.v1` format uses `stripped_sha256` and an array of `functions`. Each function has `path`, `instructions`, `target_definition_range`, `reference_definition_ranges`, `candidate_line_by_pc`, `locals` and `upvalues`. An unavailable line table is `null`. Names have a display value and a lossless `name_hex`. Local lifetimes use one-based `start_pc` and `end_pc_exclusive`. Upvalue indices begin at zero.
 
 ## Reading a source map
 
-`--source-map FILE` writes `luadec.source-map.v1` JSON. With the flag alone after the input, a file named `example.lua` gets `example.lua.map.json`. Without `-o` the default sidecar is next to the input. Use `--source-map -` with a single `-o FILE` to print the map. In a batch, an explicit map directory mirrors the output tree. LuaDec stages paired source and map files together before replacing either result.
+`--source-map FILE` writes `luavibes.source-map.v1` JSON. With the flag alone after the input, a file named `example.lua` gets `example.lua.map.json`. Without `-o` the default sidecar is next to the input. Use `--source-map -` with a single `-o FILE` to print the map. In a batch, an explicit map directory mirrors the output tree. LuaVibes stages paired source and map files together before replacing either result.
 
 The array `lines` has one entry per physical output line, including annotations, nested function bodies and helper code. Index it by generated line number minus one. The map's `source_sha256` covers the UTF-8 output including the final newline written by the CLI. Check this hash again after editing the source.
 
@@ -65,7 +65,7 @@ The array `lines` has one entry per physical output line, including annotations,
 | `kind` | Statement, annotation, delimiter, generated wrapper or prelude |
 | `pc` | Anchor instruction, numbered from 1 within this function |
 | `start_pc`, `end_pc` | Inclusive span associated with a folded statement or a control transfer |
-| `offset` | Absolute, zero-based byte offset in the input supplied to LuaDec |
+| `offset` | Absolute, zero-based byte offset in the input supplied to LuaVibes |
 | `source_line` | Source position from a retained or imported line table, or `null` |
 | `line_origin` | `input`, `symbols` or `null` |
 | `related_pcs` | Additional native locations such as a relocated LuaJIT return |
@@ -90,7 +90,7 @@ print(doc["lines"][4 - 1])
 
 ## Interpreting recovered locals
 
-Lua treats `_` as an ordinary variable. If a debug table identifies several unused results of the same call or vararg assignment as `_`, LuaDec can preserve their spelling. When one of those values is read, written or captured, separate names protect the binding. A missing result still occupies its original position.
+Lua treats `_` as an ordinary variable. If a debug table identifies several unused results of the same call or vararg assignment as `_`, LuaVibes can preserve their spelling. When one of those values is read, written or captured, separate names protect the binding. A missing result still occupies its original position.
 
 One register can hold several locals at different times. The decompiler can give a captured value its own local if all paths preserve that binding. When a loop or a wide call reuses a closed slot, the output may use a wrapper and an indexed cell to keep a previous closure bound to its own value. Those extra functions count toward the structural comparison.
 
@@ -98,19 +98,19 @@ One register can hold several locals at different times. The decompiler can give
 
 `--strict` refuses reconstructions with known semantic risks. These include unbound top-level upvalues, anomalous legacy iterator slots, incomplete symbol line tables and helpers that require a standard global at chunk entry. An ordinary stripped input can still be reconstructed with generated names. Missing debug metadata alone is informational. Unknown opcodes and invalid references remain errors in ordinary mode.
 
-Some older Lua compilers leave excess generic-for expressions active during the first local declaration. On Lua 5.2, compatible debug records let LuaDec restore the control expressions and initializer group together. The observed result of some stripped programs can depend on the original runtime's garbage-collection timing. Strict mode declines that identifiable pattern. Keep the original dump and its disassembly whenever a result depends on host state.
+Some older Lua compilers leave excess generic-for expressions active during the first local declaration. On Lua 5.2, compatible debug records let LuaVibes restore the control expressions and initializer group together. The observed result of some stripped programs can depend on the original runtime's garbage-collection timing. Strict mode declines that identifiable pattern. Keep the original dump and its disassembly whenever a result depends on host state.
 
 Line numbers, local names, error messages and stack traces may change. If an application reads error strings as program data, compare that text explicitly in a trusted test. A source map cannot recreate deleted debug records.
 
 ## Selected functions and suggestions
 
-`--function main.0` preserves all child bodies needed by that function. An exported function with upvalues takes the values through a separate factory. The source map retains the original path and offset. The verifier checks the recompiled child inside that factory. A match says nothing about the original captured values. `--infer-names` can annotate an unnamed slot with a candidate derived from local def-use evidence. LuaDec checks which definitions still have visible bindings after expression folding. It withholds suggestions when the evidence disappeared or the same name would label unrelated definitions. In the source map, `inferred_names` is separate from imported debug metadata. See [function selection and inspection](inspection.md).
+`--function main.0` preserves all child bodies needed by that function. An exported function with upvalues takes the values through a separate factory. The source map retains the original path and offset. The verifier checks the recompiled child inside that factory. A match says nothing about the original captured values. `--infer-names` can annotate an unnamed slot with a candidate derived from local def-use evidence. LuaVibes checks which definitions still have visible bindings after expression folding. It withholds suggestions when the evidence disappeared or the same name would label unrelated definitions. In the source map, `inferred_names` is separate from imported debug metadata. See [function selection and inspection](inspection.md).
 
 The `--luau --dec` source backend uses the original dump's PC positions and matches the language revision for compiler checks. It can introduce aliases for `table.pack` and `table.unpack` to preserve open results across a delayed function lookup. When several Luau creation sites reference the same captured closure constant, a generated factory can use `rawequal` to compare snapshots. The first instance is cached. A different capture produces a new instance. The standard-helper warning and strict refusal apply. For a Luau comparison, an unused numeric initializer may disappear if it has no data-flow use, capture or other live reference. This is recorded as `unused_number_loads`. The exact grade still requires native field equality. See [versions and limits](versions.md).
 
 ## Compiler selection
 
-Use `--compiler PATH` for a trusted, matching `luac`, `luau-compile` or LuaJIT executable. Do not point this option at a program from an untrusted input tree. In a Linux checkout the default is a native build whose hash matches its build record. For an installed wheel set `LUADEC_COMPILER_ROOT` to a trusted extracted project directory containing `artifacts/` for Lua 5.1 through 5.5. Optional builds use `.cache/numeric/` for matched 32-bit number layouts, `.cache/dialects/` for LuaJIT and LNUM, `.cache/legacy/` for Lua 2.4 through 5.0, and `.cache/luau/` for Luau. An explicitly configured root must contain the selected compiler and record. Without a configured root or checkout build, LuaDec searches absolute entries in `PATH` for a versioned or generic compiler. The portable wheel itself contains no Lua tools.
+Use `--compiler PATH` for a trusted, matching `luac`, `luau-compile` or LuaJIT executable. Do not point this option at a program from an untrusted input tree. In a Linux checkout the default is a native build whose hash matches its build record. For an installed wheel set `LUAVIBES_COMPILER_ROOT` to a trusted extracted project directory containing `artifacts/` for Lua 5.1 through 5.5. Optional builds use `.cache/numeric/` for matched 32-bit number layouts, `.cache/dialects/` for LuaJIT and LNUM, `.cache/legacy/` for Lua 2.4 through 5.0, and `.cache/luau/` for Luau. An explicitly configured root must contain the selected compiler and record. Without a configured root or checkout build, LuaVibes searches absolute entries in `PATH` for a versioned or generic compiler. The portable wheel itself contains no Lua tools.
 
 The probe checks the Lua version, integer and number representation, and LuaJIT call frame. The chunk header generally identifies a minor release. If patch-level behavior matters, select the exact patch release yourself. A compact Lua 5.4 header can be checked with a stock 5.4 writer. LNUM32 and LNUM64 need their matching builds. LuaJIT needs the corresponding dump revision and FR1 or FR2 call layout. See [dialect builds](dialects.md).
 
@@ -130,10 +130,10 @@ Each invocation uses a temporary working directory and a minimal environment. Th
 | `timeout`, `compiler-stopped`, `compiler-error` | The compiler timed out, stopped or reported a failure. When available, `details.origin` connects the diagnostic to a generated line. |
 | `invalid-source`, `invalid-output`, `failed`, `output-error` | Input to the compiler was unsuitable, the compiler did not return a valid dump, recovery failed or the output could not be written. |
 
-The structural comparison checks callable signatures, helper counts, referenced literal values, selected comparison operands, arithmetic operator counts and call-site lower bounds. It accounts for iterator calls, reachable empty returns and fixed prefixes preceding open results. When aligned functions have the same number of ordinary calls, the verifier compares argument widths, fixed groups of multiple results and the first expanding position of open table lists. A mismatch can flag `fixed_result_conflict` or `open_list_conflict`. LuaDec relates groups to input widths and checks directly visible names on calls with no arguments. These checks use counts so independent statements can move. The verifier recognizes a wide-result table unpack by checking sequential reads from the first slot and stopping at changes to the packed table. Luau can put a method or builtin lookup between a producer and its call. The verifier follows that sequence when counting fixed arguments before the open tail. Luau checks include initialized table fields and extended literals. LuaDec tracks changed child indices for its own generated helper functions. A compiler may legitimately remove a constant in a test or replace a pair of boolean assignments with double negation. Checks on sets of literals or counts cannot catch every change of order, control flow, table layout or side effect. Neither status proves runtime equivalence.
+The structural comparison checks callable signatures, helper counts, referenced literal values, selected comparison operands, arithmetic operator counts and call-site lower bounds. It accounts for iterator calls, reachable empty returns and fixed prefixes preceding open results. When aligned functions have the same number of ordinary calls, the verifier compares argument widths, fixed groups of multiple results and the first expanding position of open table lists. A mismatch can flag `fixed_result_conflict` or `open_list_conflict`. LuaVibes relates groups to input widths and checks directly visible names on calls with no arguments. These checks use counts so independent statements can move. The verifier recognizes a wide-result table unpack by checking sequential reads from the first slot and stopping at changes to the packed table. Luau can put a method or builtin lookup between a producer and its call. The verifier follows that sequence when counting fixed arguments before the open tail. Luau checks include initialized table fields and extended literals. LuaVibes tracks changed child indices for its own generated helper functions. A compiler may legitimately remove a constant in a test or replace a pair of boolean assignments with double negation. Checks on sets of literals or counts cannot catch every change of order, control flow, table layout or side effect. Neither status proves runtime equivalence.
 
 ```python
-from luadec import load, reconstruct, verify
+from luavibes import load, reconstruct, verify
 
 chunk = load("tests/fixtures/chunks/ppc64-5.5-strip.luac")
 result = reconstruct(chunk, annotate=True)

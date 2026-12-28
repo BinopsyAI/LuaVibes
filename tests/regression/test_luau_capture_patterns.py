@@ -7,7 +7,7 @@ from build_luau import TEST_VM, matches
 from check_luau import compile_program
 from validate import execute
 
-from luadec import load_luau, reconstruct, verify
+from luavibes import load_luau, reconstruct, verify
 
 
 def checked() -> None:

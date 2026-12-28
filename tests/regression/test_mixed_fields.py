@@ -9,7 +9,7 @@ from pattern_compilers import Compiler
 from targets import RELEASES
 from test_review import compare
 
-from luadec import compare_chunks, listing, reconstruct
+from luavibes import compare_chunks, listing, reconstruct
 
 METHODS = """
 local current
@@ -161,7 +161,7 @@ def test_table_writes_after_initialization(kind: str, mode: str) -> None:
 
     # For a table with holes the original parser's array allocation can
     # differ from that of the dumped chunk. Compare the two serialized forms.
-    from luadec import load
+    from luavibes import load
 
     vm = runtime(compiler)
     for source in (
@@ -215,7 +215,7 @@ def test_wide_arguments_keep_fixed_nils_before_varargs(kind: str) -> None:
 
 @pytest.mark.parametrize("kind", NATIVE_JIT)
 def test_jit_capture_slots_and_loop_marker(kind: str) -> None:
-    from luadec import assemble, assembly, load
+    from luavibes import assemble, assembly, load
 
     if not (OUT / kind / "luajit").exists():
         pytest.skip("optional LuaJIT compiler")

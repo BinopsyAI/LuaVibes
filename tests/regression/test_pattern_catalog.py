@@ -10,15 +10,15 @@ from importlib.resources import files
 import pytest
 from pattern_compilers import compilers
 
-from luadec import pattern_catalog
-from luadec.cli import main
-from luadec.patterns.policy import Rule
-from luadec.patterns.report import AMBIGUOUS, NOTES
+from luavibes import pattern_catalog
+from luavibes.cli import main
+from luavibes.patterns.policy import Rule
+from luavibes.patterns.report import AMBIGUOUS, NOTES
 
 
 @pytest.fixture(scope="module")
 def data():
-    root = files("luadec.patterns")
+    root = files("luavibes.patterns")
     catalog = json.loads(root.joinpath("catalog.json").read_bytes())
     for key in ("programs", "rules"):
         content = root.joinpath(key + ".json").read_bytes()
@@ -28,8 +28,8 @@ def data():
 
 def test_all_program_hashes(data):
     catalog, _ = data
-    doc = json.loads(files("luadec.patterns").joinpath("programs.json").read_bytes())
-    assert doc["schema"] == "luadec.programs.v1"
+    doc = json.loads(files("luavibes.patterns").joinpath("programs.json").read_bytes())
+    assert doc["schema"] == "luavibes.programs.v1"
     referenced = {sha for group in catalog["series"].values() for sha in group.values()}
     assert set(doc["programs"]) == referenced
     assert len(referenced) == catalog["counts"]["programs"]
@@ -49,8 +49,8 @@ def test_all_program_hashes(data):
 
 def test_compiler_matrix(data):
     catalog, rules = data
-    assert catalog["schema"] == "luadec.catalog.v1"
-    assert rules["schema"] == "luadec.rules.v1"
+    assert catalog["schema"] == "luavibes.catalog.v1"
+    assert rules["schema"] == "luavibes.rules.v1"
     counts = catalog["counts"]
     assert set(catalog["producers"]) == {c.name for c in compilers()}
     assert len(catalog["producers"]) == counts["producers"]
@@ -128,7 +128,7 @@ def test_automatic_numeric_verification_uses_the_correct_compiler(version):
     from build_numeric import directory, matches
     from targets import RELEASES, TARGETS
 
-    from luadec import reconstruct, verify
+    from luavibes import reconstruct, verify
 
     release = RELEASES[version][0]
     target = TARGETS["x86_64"]
