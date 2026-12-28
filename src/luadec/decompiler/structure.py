@@ -141,6 +141,10 @@ def _test_pair(test: Expr, yes: list[Statement], no: list[Statement], pc: int) -
                 # would lose a literal from one of the two paths.
                 if not _materialized_not(predicate):
                     value = truth(predicate)
+                elif x.text == "true" and test.kind == "un" and test.text == "not ":
+                    # Some compilers materialize both constants after a
+                    # negated predicate. Retain them in their original order.
+                    value = Expr("bin", "or", (Expr("bin", "and", (test, x)), y))
             elif (
                 test.kind == "reg" and x.reg == test.reg and (y.reg != test.reg or x.pc == test.pc)
             ):

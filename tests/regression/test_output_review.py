@@ -941,3 +941,41 @@ print(joined[1])
     vm = runtime(compiler)
     assert execute(vm, src.encode()) == execute(vm, r.source.encode())
     assert compare_chunks(c, compiler.compile(r.source)).passed
+
+
+def test_negated_boolean_return_keeps_both_literal_branches(compiler: Compiler) -> None:
+    raw = compiler.compile("return function(x) return (not x) and true or false end")
+    result = reconstruct(raw)
+    assert "local " not in result.source
+    assert result.source.count("return") == 2
+    assert compare_chunks(raw, compiler.compile(result.source)).status == "exact"
+
+
+@pytest.mark.parametrize("op", ["and", "or"])
+def test_break_long_conditions_only_between_operands(compiler: Compiler, op: str) -> None:
+    words = ["one", "two", "three", "four", "five", "six", "seven", "eight"]
+    test = (" " + op + " ").join(f'probe("{w} and or {w}")' for w in words)
+    program = f"""
+local value = false
+local function probe(key) print(key) return value end
+local function use() if {test} then print('yes') end end
+use()
+value=true
+use()
+"""
+    raw = compiler.compile(program)
+    result = reconstruct(raw)
+    assert result.source == reconstruct(raw, source_map=False).source
+    assert result.source_map
+    rows = [
+        (line, m)
+        for line, m in zip(result.source.splitlines(), result.source_map["lines"], strict=True)
+        if line.lstrip().startswith(op + " ")
+    ]
+    assert len(rows) == len(words) - 1
+    for (line, row), word in zip(rows, words[1:], strict=True):
+        assert f'"{word} and or {word}"' in line
+        assert row["kind"] == "operand" and row["start_pc"] <= row["pc"] <= row["end_pc"]
+    vm = runtime(compiler)
+    assert execute(vm, program.encode()) == execute(vm, result.source.encode())
+    assert compare_chunks(raw, compiler.compile(result.source)).passed

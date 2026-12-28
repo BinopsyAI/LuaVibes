@@ -300,6 +300,52 @@ def _fields(stmt: Statement, text: str) -> tuple[str, tuple[Expr, ...], str, str
     return None
 
 
+def _part_origin(group: list[Expr], fallback: int, role: str) -> Statement:
+    parts = [node for arg in group for node in arg.walk()]
+    pcs = [part.pc for part in parts if part.pc >= 0]
+    pcs.extend(pc for part in parts if part.span for pc in part.span)
+    first = min(pcs, default=fallback)
+    last_pc = max(pcs, default=first)
+    if len(group) == 1 and group[0].kind in ("call", "method") and group[0].pc >= 0:
+        pc = group[0].pc
+    else:
+        pc = next((node.pc for node in parts if node.kind in ("function", "wrapped")), first)
+    return Statement(role, pc, rhs=tuple(group), start=first, last=last_pc)
+
+
+def _logical_lines(stmt: Statement, text: str, role: str) -> Iterator[tuple[str, Statement, str]]:
+    """Wrap like operators in order, without splitting strings or nested groups."""
+    if len(text) <= 144 or "\n" in text or len(stmt.rhs) != 1:
+        return
+    expr = stmt.rhs[0]
+    if expr.kind == "pair":
+        expr = expr.args[-1]
+    while expr.kind == "un" and expr.text == "not ":
+        expr = expr.args[0]
+    if expr.kind != "bin" or expr.text not in ("and", "or"):
+        return
+    terms = []
+    pending = [expr]
+    while pending:
+        term = pending.pop()
+        if term.kind == "bin" and term.text == expr.text:
+            pending.extend(reversed(term.args))
+        else:
+            terms.append(term)
+    values = [term.lua() for term in terms]
+    body = (" " + expr.text + " ").join(values)
+    first, visible, last = text.partition(body)
+    if not visible or body in last or len(body) < 112:
+        return
+    # Retain the full statement span on the first line. Continuations
+    # identify the instructions that produced each operand.
+    yield first + values[0], stmt, role
+    parent = stmt.latch if role == "until" and stmt.latch else stmt
+    for i in range(1, len(terms)):
+        line = expr.text + " " + values[i] + (last if i + 1 == len(terms) else "")
+        yield line, _part_origin([terms[i]], parent.pc, "operand"), "operand"
+
+
 def _field_lines(
     args: tuple[Expr, ...], fallback: int, role: str
 ) -> Iterator[tuple[str, Statement]]:
@@ -325,16 +371,7 @@ def _field_lines(
             and len(line) + len(args[index + 1].text) < 95
         ):
             continue
-        parts = [node for arg in group for node in arg.walk()]
-        pcs = [part.pc for part in parts if part.pc >= 0]
-        pcs.extend(pc for part in parts if part.span for pc in part.span)
-        first = min(pcs, default=fallback)
-        last_pc = max(pcs, default=first)
-        if len(group) == 1 and group[0].kind in ("call", "method") and group[0].pc >= 0:
-            pc = group[0].pc
-        else:
-            pc = next((node.pc for node in parts if node.kind in ("function", "wrapped")), first)
-        yield line, Statement(role, pc, rhs=tuple(group), start=first, last=last_pc)
+        yield line, _part_origin(group, fallback, role)
         group, line = [], ""
 
 
@@ -352,7 +389,14 @@ def render(stmts: list[Statement], indent: int = 0, record: Record | None = None
     def emit(text: str, stmt: Statement, role: str, padding: str = pad) -> None:
         layout = _fields(stmt, text) if len(padding) < 300 else None
         if layout is None:
-            write(text, stmt, role, padding)
+            lines = _logical_lines(stmt, text, role)
+            first = next(lines, None)
+            if first is None:
+                write(text, stmt, role, padding)
+            else:
+                write(*first, padding)
+                for rest in lines:
+                    write(*rest, padding + "  ")
             return
         opener, args, closer, kind, expression = layout
         # Fields of a nested TDUP belong to the inner allocation.
