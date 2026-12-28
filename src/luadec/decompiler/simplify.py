@@ -6,7 +6,7 @@ from collections import Counter
 from dataclasses import replace
 
 from .ast import Expr, Statement, invert, truth
-from .fold import Folder
+from .fold import Folder, _single_value
 from .structure import _test_pair
 
 
@@ -105,7 +105,7 @@ def _diamonds(
             at += 1
             continue
         dst = fallback.lhs[0]
-        value = fallback.rhs[0].single()
+        value = _single_value(fallback)
         if folder.observed(dst, fallback.pc) or _reads(value, dst):
             at += 1
             continue
@@ -438,7 +438,7 @@ def _group(
                 and _same(write.lhs[0], test)
                 and not _reads(write.rhs[0], test)
             ):
-                value = write.rhs[0].single()
+                value = _single_value(write)
                 left = test
                 start = s.start
                 if (

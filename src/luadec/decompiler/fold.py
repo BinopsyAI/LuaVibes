@@ -909,8 +909,8 @@ class Folder:
             or yes.rhs[0].text in ("nil", "false")
         ):
             return None
-        first = Expr("bin", "and", (arm.rhs[0], yes.rhs[0]))
-        value = Expr("bin", "or", (first, no.rhs[0]))
+        first = Expr("bin", "and", (arm.rhs[0], _single_value(yes)))
+        value = Expr("bin", "or", (first, _single_value(no)))
         return replace(no, rhs=(value,), start=arm.start, last=max(yes.last, no.last))
 
     def guarded_calls(self, items: list[Statement]) -> None:

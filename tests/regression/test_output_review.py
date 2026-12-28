@@ -979,3 +979,27 @@ use()
     vm = runtime(compiler)
     assert execute(vm, program.encode()) == execute(vm, result.source.encode())
     assert compare_chunks(raw, compiler.compile(result.source)).passed
+
+
+@pytest.mark.parametrize(
+    "program",
+    [
+        "return " + " or ".join(f"read_key_{n}()" for n in range(11)) + ' or "fallback"',
+        'send(11, check and "' + "v" * 121 + '" or "fallback", 33)',
+    ],
+)
+def test_wrapped_fallback_points_to_its_literal_load(compiler: Compiler, program: str) -> None:
+    raw = compiler.compile(program)
+    r = reconstruct(raw)
+    assert r.source_map
+    row = next(
+        info
+        for info, text in zip(r.source_map["lines"], r.source.splitlines(), strict=True)
+        if '"fallback"' in text
+    )
+    code = listing(raw)["functions"][0]["instructions"]
+    op = code[row["pc"] - 1]
+    assert row["kind"] == "operand"
+    assert op["name"] in ("KSTR", "LOADK") and '"fallback"' in op["comment"]
+    assert row["start_pc"] == row["pc"] == row["end_pc"]
+    assert compare_chunks(raw, compiler.compile(r.source)).passed
