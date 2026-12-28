@@ -145,16 +145,19 @@ class LineMap:
             pc += 1
         return native(self.lift.p, pc)
 
-    def _field_end(self, s: Statement, end: int) -> int:
+    def _separate_field(self, s: Statement, end: int) -> tuple[int, tuple[int, ...]] | None:
         """Separate a precomputed field value from its later table store."""
         if len(s.rhs) != 1:
-            return end
+            return None
         value = s.rhs[0]
         store = s.last
+        key = None
         if value.kind == "pair":
             # The computation of a dynamic key can itself span multiple PCs.
-            if not value.text and value.args[0].kind != "literal":
-                return end
+            if not value.text:
+                key = value.args[0]
+                if key.kind != "literal":
+                    return None
             store, value = value.pc, value.args[-1]
         if (
             value.pc != s.pc
@@ -162,7 +165,7 @@ class LineMap:
             or self.lift.code[store].name not in ("SETTABLE", "SETFIELD", "SETI")
             or native(self.lift.p, store) != end
         ):
-            return end
+            return None
         if value.kind in ("function", "wrapped"):
             close = self._closure_end(s.pc)
         elif value.kind == "table" and not value.args and self.lift.code[s.pc].name == "NEWTABLE":
@@ -171,8 +174,20 @@ class LineMap:
                 last += 1
             close = native(self.lift.p, last)
         else:
-            return end
-        return close if close + 1 < end else end
+            return None
+        if close + 1 >= end:
+            return None
+        # A literal key need not fit the store operand. A separate KSTR
+        # or LOADK can occupy the apparent gap just before the write.
+        if key is not None:
+            first, last = key.span or (key.pc, key.pc)
+            if 0 <= first <= last < store:
+                begin = native(self.lift.p, first)
+                stop = min(native(self.lift.p, last), end - 1)
+                if begin > close + 1:
+                    return close, (*range(begin, stop + 1), end)
+                close = max(close, stop)
+        return (close, (end,)) if close + 1 < end else None
 
     def record(self, s: Statement, text: str, role: str) -> None:
         p = self.lift.p
@@ -216,9 +231,9 @@ class LineMap:
             if at in p.terminal_closes and role in ("call", "return"):
                 first = min(first, at - 1)
             extra: tuple[int, ...] = (p.native_copies[at],) if at in p.native_copies else ()
-            if role == "field" and (close := self._field_end(s, end)) < end:
-                extra += (end,)
-                end = close
+            if role == "field" and (field := self._separate_field(s, end)):
+                end, stores = field
+                extra += stores
             if marker is not None and not first <= marker <= end:
                 extra += (marker,)
             if delayed := self.lift.folder.delayed_tables:

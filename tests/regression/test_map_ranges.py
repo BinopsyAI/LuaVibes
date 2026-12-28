@@ -216,3 +216,46 @@ def test_table_index_suffix_begins_at_lookup(version: str) -> None:
     code = listing(chunk)["functions"][1]["instructions"]
     assert code[suffix["start_pc"] - 1]["name"] in ("GETTABLE", "TGETV")
     assert code[suffix["end_pc"] - 1]["name"] in ("RETURN", "RETURN1", "RET1")
+
+
+@pytest.mark.parametrize("version", [*RELEASES, *NATIVE_JIT])
+@pytest.mark.parametrize("precomputed", [False, True])
+def test_field_includes_explicit_key_load(version: str, precomputed: bool) -> None:
+    # Fill the constant pool so the compiler must use a key register.
+    prefix = "".join(f"mark('key{i}')\n" for i in range(265))
+    if precomputed:
+        body = """
+        local a={}
+        local function b(n) return n end
+        return {one=1, two=2, ["late-empty"]=a, ["late-callback"]=b}
+        """
+    else:
+        body = """
+        return {name="value", ["late-empty"]={}, ["late-callback"]=function(n) return n end}
+        """
+    chunk = _compile(version, prefix + body, stripped=True)
+    result = reconstruct(chunk)
+    assert result.source_map
+    code = listing(chunk)["functions"][0]["instructions"]
+    fields = [
+        row
+        for row, text in zip(result.source_map["lines"], result.source.splitlines(), strict=True)
+        if '["late-' in text
+    ]
+    assert len(fields) == 2
+    for row in fields:
+        assert row["kind"] == "field"
+        ids = [*range(row["start_pc"], row["end_pc"] + 1), *row["related_pcs"]]
+        ops = [code[pc - 1]["name"] for pc in ids]
+        assert len(ids) == len(set(ids))
+        assert ops[-1] in ("SETTABLE", "TSETV")
+        assert ops.count("KSTR") + ops.count("LOADK") == 1
+        assert (
+            ops.count("NEWTABLE") + ops.count("TNEW") + ops.count("FNEW") + ops.count("CLOSURE")
+            == 1
+        )
+        if precomputed:
+            assert row["related_pcs"] == ids[-2:]
+            assert ids[-2] > row["end_pc"] + 1
+        else:
+            assert not row["related_pcs"]
