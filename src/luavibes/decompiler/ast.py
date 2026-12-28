@@ -409,6 +409,12 @@ def render(stmts: list[Statement], indent: int = 0, record: Record | None = None
         if continues_expression(closer):
             origin = stmt.latch if role == "until" and stmt.latch else stmt
             start = expression.pc if origin.start <= expression.pc <= origin.last else origin.start
+            if expression.kind == "table":
+                # The fields above already account for the constructor.
+                # A LuaJIT template can occupy just the TDUP instruction.
+                stop = expression.span[1] if expression.span else expression.pc
+                if origin.start <= expression.pc <= stop < origin.last:
+                    start = stop + 1
             # An argument opener can point at an embedded callback. A
             # later lookup or call belongs to the suffix on this line.
             pc = origin.pc if origin.pc >= start else origin.last

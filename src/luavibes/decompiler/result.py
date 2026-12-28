@@ -145,8 +145,8 @@ class LineMap:
             pc += 1
         return native(self.lift.p, pc)
 
-    def _callback_end(self, s: Statement, end: int) -> int:
-        """Separate a precomputed callback from its later table store."""
+    def _field_end(self, s: Statement, end: int) -> int:
+        """Separate a precomputed field value from its later table store."""
         if len(s.rhs) != 1:
             return end
         value = s.rhs[0]
@@ -157,14 +157,21 @@ class LineMap:
                 return end
             store, value = value.pc, value.args[-1]
         if (
-            value.kind not in ("function", "wrapped")
-            or value.pc != s.pc
+            value.pc != s.pc
             or not 0 <= store < len(self.lift.code)
-            or self.lift.code[store].name != "SETTABLE"
+            or self.lift.code[store].name not in ("SETTABLE", "SETFIELD", "SETI")
             or native(self.lift.p, store) != end
         ):
             return end
-        close = self._closure_end(s.pc)
+        if value.kind in ("function", "wrapped"):
+            close = self._closure_end(s.pc)
+        elif value.kind == "table" and not value.args and self.lift.code[s.pc].name == "NEWTABLE":
+            last = s.pc
+            if last + 1 < store and self.lift.code[last + 1].name == "EXTRAARG":
+                last += 1
+            close = native(self.lift.p, last)
+        else:
+            return end
         return close if close + 1 < end else end
 
     def record(self, s: Statement, text: str, role: str) -> None:
@@ -195,6 +202,10 @@ class LineMap:
             role == "repeat" or (s.rhs[0].kind == "literal" and s.rhs[0].text == "true")
         ):
             self.rows.append(Origin(self.path, role, marker, marker, marker))
+        elif role == "while" and s.rhs[0].kind == "literal" and s.rhs[0].text == "true":
+            # With no native loop marker, this is a synthetic header.
+            # The first expression in the body owns its instructions.
+            self.rows.append(Origin(self.path, role))
         elif s.kind == "function-value" and s.rhs[0].kind == "inactive":
             at = p.unreachable_children[s.rhs[0].pc]
             self.rows.append(Origin(self.path, "unreachable-closure", at, at, at))
@@ -205,7 +216,7 @@ class LineMap:
             if at in p.terminal_closes and role in ("call", "return"):
                 first = min(first, at - 1)
             extra: tuple[int, ...] = (p.native_copies[at],) if at in p.native_copies else ()
-            if role == "field" and (close := self._callback_end(s, end)) < end:
+            if role == "field" and (close := self._field_end(s, end)) < end:
                 extra += (end,)
                 end = close
             if marker is not None and not first <= marker <= end:

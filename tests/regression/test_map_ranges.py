@@ -154,3 +154,65 @@ def test_jit_listing_ownership_and_relocated_return(version: str) -> None:
         assert jump["name"] == "UCLO" and row["offset"] == jump["offset"]
         assert row["related_pcs"] == [jump["target"]]
         assert native[jump["target"] - 1]["name"] in ("CALLMT", "RETM")
+
+
+@pytest.mark.parametrize("version", [*RELEASES, *NATIVE_JIT])
+def test_unconditional_loop_header_does_not_claim_first_call(version: str) -> None:
+    chunk = _compile(
+        version,
+        """
+        local f=acquire()
+        while true do
+          local k=f:read("next")
+          if not k then break end
+          save(k)
+        end
+    """,
+        stripped=True,
+    )
+    result = reconstruct(chunk)
+    assert result.source_map
+    code = listing(chunk)["functions"][0]["instructions"]
+    rows = result.source_map["lines"]
+    head = next(i for i, row in enumerate(rows) if row["kind"] == "while")
+    header, read = rows[head : head + 2]
+    assert read["kind"] == "assign" and code[read["pc"] - 1]["name"] == "CALL"
+    if version in NATIVE_JIT:
+        assert code[header["pc"] - 1]["name"] == "LOOP"
+    else:
+        assert header["pc"] is None and header["offset"] is None
+        assert header["start_pc"] is None and header["end_pc"] is None
+
+
+@pytest.mark.parametrize("version", [*RELEASES, *NATIVE_JIT])
+def test_precomputed_empty_field_keeps_allocation_and_store(version: str) -> None:
+    fields = ", ".join(f"key_{i}_long=1" for i in range(17))
+    chunk = _compile(version, "local x={}; return {" + fields + ",empty=x}", stripped=True)
+    result = reconstruct(chunk)
+    assert result.source_map
+    code = listing(chunk)["functions"][0]["instructions"]
+    field = next(
+        r
+        for r, line in zip(result.source_map["lines"], result.source.splitlines(), strict=True)
+        if "empty = {}" in line
+    )
+    instructions = [x["name"] for x in code[field["start_pc"] - 1 : field["end_pc"]]]
+    assert instructions in (["TNEW"], ["NEWTABLE"], ["NEWTABLE", "EXTRAARG"])
+    assert len(field["related_pcs"]) == 1
+    store = field["related_pcs"][0]
+    assert code[store - 1]["name"] in ("SETTABLE", "SETFIELD", "TSETS")
+    assert field["end_pc"] + 1 < store
+
+
+@pytest.mark.parametrize("version", [*RELEASES, *NATIVE_JIT])
+def test_table_index_suffix_begins_at_lookup(version: str) -> None:
+    fields = ", ".join(f'[{i}]="entry{i}"' for i in range(500, 517))
+    chunk = _compile(
+        version, "return function(k) return ({" + fields + '})[k] or "" end', stripped=True
+    )
+    result = reconstruct(chunk)
+    assert result.source_map
+    suffix = next(r for r in result.source_map["lines"] if r["kind"] == "continuation")
+    code = listing(chunk)["functions"][1]["instructions"]
+    assert code[suffix["start_pc"] - 1]["name"] in ("GETTABLE", "TGETV")
+    assert code[suffix["end_pc"] - 1]["name"] in ("RETURN", "RETURN1", "RET1")
