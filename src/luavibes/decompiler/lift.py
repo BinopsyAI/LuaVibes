@@ -352,6 +352,7 @@ class Lifter:
                         first_capture[reg] = dest
         self.folder = Folder(
             ssa,
+            names,
             self.volatile,
             retained,
             self.targets,
@@ -1246,6 +1247,10 @@ class Lifter:
                     continue
                 if not self.helper:
                     self.helper = self.auxiliary("append_values")
+                # Preserve the decoded width for the later constructor pass.
+                # The fallback literal may spell zero as 0.0 or -0.0.
+                if stmt.dest is not None:
+                    self.folder.open_offsets[stmt.pc] = stmt.dest
                 call = Expr(
                     "call",
                     args=(

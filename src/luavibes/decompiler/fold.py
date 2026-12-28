@@ -11,6 +11,8 @@ from ..literals import global_identifier, identifier, literal
 from ..patterns.policy import Guidance
 from .ast import Expr, Statement, invert
 from .jit_tables import empty_arguments, open_constructor, place_constants, positional
+from .names import Names
+from .open_tables import stage_fields
 
 
 def _before(expr: Expr, target: Expr, volatile: set[str], delayed_method: bool) -> bool:
@@ -60,6 +62,7 @@ class Folder:
     def __init__(
         self,
         ssa: SSA,
+        names: Names,
         captured: set[str],
         local_names: set[str],
         targets: set[int],
@@ -96,6 +99,7 @@ class Folder:
             else {}
         )
         self.ssa = ssa
+        self.names = names
         self.captured = captured
         self.first_capture = first_capture or {}
         self.visible = visible or []
@@ -107,6 +111,7 @@ class Folder:
         self.consumed: set[tuple[int, int]] = set()
         self.table_keys: dict[int, set[str | None]] = {}
         self.delayed_tables: dict[int, tuple[int, ...]] = {}
+        self.open_offsets: dict[int, int] = {}
         self.list_sizes: dict[int, int] = {}
         self.falsy_tests: list[int] = []
         self._constant_first_use: dict[int, int] | None = None
@@ -1251,6 +1256,26 @@ class Folder:
 
     def _list_fields(self, pending: list[Statement], base: Expr, owner: Value) -> list[Expr] | None:
         """Read consecutive stores, optionally preceded by one private producer."""
+        if self.jit:
+            # Resolving an inner constructor can expose the complete call
+            # that produced a TSETB value. Only consume its private argument
+            # sequence on this copy, in case another store fails to join.
+            ordered: list[Statement] = []
+            for stmt in pending:
+                if (
+                    stmt.kind == "assign"
+                    and len(stmt.lhs) == len(stmt.rhs) == 1
+                    and stmt.lhs[0].kind == "index"
+                    and stmt.lhs[0].args[0].reg == base.reg
+                    and stmt.lhs[0].args[1].kind == "literal"
+                    and stmt.lhs[0].args[1].text.isdecimal()
+                    and stmt.rhs[0].kind == "call"
+                    and self.ssa.reads[stmt.pc].get(base.reg) == owner
+                ):
+                    stmt = replace(stmt)
+                    self._guarded_arguments(ordered, stmt, constructor=True)
+                ordered.append(stmt)
+            pending = ordered
         fields = []
         tmp = None
         for store in pending:
@@ -1304,9 +1329,10 @@ class Folder:
 
     def _open_table(self, output: list[Statement], stmt: Statement) -> bool:
         args = stmt.rhs[0].args
-        if len(args) < 4 or not args[-1].expand or not args[2].text.isdecimal():
+        offset = self.open_offsets.get(stmt.pc)
+        if offset is None or len(args) < 4 or not args[-1].expand:
             return False
-        base, offset, tail = args[1], int(args[2].text), args[-1]
+        base = args[1]
         if (self.jit and len(args) != 4) or (not self.jit and offset):
             return False
         reg = base.reg
@@ -1329,6 +1355,8 @@ class Folder:
             or init.kind != "assign"
             or len(init.lhs) != 1
             or len(init.rhs) != 1
+            or init.lhs[0].kind != "reg"
+            or init.lhs[0].reg != reg
             or init.lhs[0].text != base.text
             or init.rhs[0].kind != "table"
             or self.ssa.writes[start].get(reg) != owner
@@ -1336,8 +1364,19 @@ class Folder:
         ):
             return False
 
+        if self._direct_open_table(output, stmt, at, owner, offset):
+            return True
+        return stage_fields(self, output, at, stmt, owner, offset)
+
+    def _direct_open_table(
+        self, output: list[Statement], stmt: Statement, at: int, owner: Value, offset: int
+    ) -> bool:
+        args = stmt.rhs[0].args
+        base, fixed, tail = args[1], args[3:-1], args[-1]
+        reg = base.reg
+        init = output[at]
+        start = init.pc
         table = init.rhs[0]
-        fixed = args[3:-1]
         if (
             fixed
             and at + 1 < len(output)

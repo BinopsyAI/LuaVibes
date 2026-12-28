@@ -44,6 +44,7 @@ class Names:
         self.used = chunk.reserved | bound | RESERVED | {"global", "_ENV", "error", "select"}
         self.spill = self.allocate(f"slots_{depth}")
         self.scopes: dict[str, tuple[int, int]] = {}
+        self.field_slots: dict[str, int] = {}
         self.placeholders: set[str] = set()
         self.starts: dict[tuple[int, int], str] = {}
         self.ssa = ssa
@@ -208,6 +209,16 @@ class Names:
         if self.ssa.cfg.code[pc].a == reg:
             return self.at(pc, reg, True)
         return self.at(pc, reg)
+
+    def save_fields(self, count: int, start: int, stop: int) -> list[str] | None:
+        """Reuse scratch locals only after the previous constructor consumed them."""
+        slots = [name for name, end in self.field_slots.items() if end < start][:count]
+        needed = count - len(slots)
+        if needed and len(self.regs) + self.extra_slots + len(self.field_slots) + needed > 145:
+            return None
+        slots.extend(self.allocate("field_value") for _ in range(needed))
+        self.field_slots.update(dict.fromkeys(slots, stop))
+        return slots
 
     def allocate(self, preferred: str, *, avoid: set[str] | None = None) -> str:
         name = preferred

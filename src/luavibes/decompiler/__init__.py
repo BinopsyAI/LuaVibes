@@ -317,7 +317,7 @@ def _declarations(
     _declare_loops(items, jumps, lift.names.declaration_order, separate)
     top = _declare(
         items,
-        set(lift.names.regs) | set(lift.names.scopes),
+        set(lift.names.regs) | set(lift.names.scopes) | set(lift.names.field_slots),
         declared,
         jumps,
         lift.names.declaration_order,

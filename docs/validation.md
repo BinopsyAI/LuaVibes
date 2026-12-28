@@ -113,6 +113,8 @@ The [version guide](versions.md) describes the separate reference toolchains and
 
 ## Reconstruction review
 
+`tests/regression/test_nested_constructors.py` exercises Lua 5.1, both LNUM profiles and the supported LuaJIT call layouts with debug information present and stripped. The runtime checks remove the global `select` function and compare call order, captured values, sparse table lengths and list entries with the original synthetic program. Other tests cover repeated constructors, wrapped source maps and ambiguous keys that must retain a diagnostic.
+
 `tests/regression/test_output_review.py` compares generated programs with the pinned compilers and checks behavior on local examples. Cases cover predicate order, loop latches, reusing a captured variable, mixed table fields, open calls, large constant pools, empty parameter scopes, and individual source-map anchors. The suite also tests direct field assignments whose closures capture the destination table. `tests/regression/test_structural_evidence.py` includes negative controls for shifted or closed open lists, argument counts, swapped multiple-result widths and modifications to a packed result.
 
 These checks cannot recover original names from stripped programs or prove semantic equivalence. A pair of dumps can agree on counts while differing in operand order, branch polarity or target identity. Inspect the listing alongside the source, particularly around conditional writes, helper calls and closure boundaries.
