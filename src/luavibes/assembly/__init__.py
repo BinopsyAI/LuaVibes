@@ -23,7 +23,16 @@ __all__ = ["assemble", "assembly"]
 # Keep version-one listings written before the rename readable.
 _DIRECTIVE = ".luavibes"
 _DIRECTIVES = (_DIRECTIVE, ".luadec")
-ASSEMBLY_PREFIXES = tuple(f"{cmd} 1 ".encode("ascii") for cmd in _DIRECTIVES)
+_HEADER = re.compile(
+    rb"(?:\xef\xbb\xbf)?\s*(?:;[^\r\n]*[\r\n]\s*)*(?:"
+    + b"|".join(re.escape(cmd.encode("ascii")) for cmd in _DIRECTIVES)
+    + rb")[ \t]+1[ \t]+"
+)
+
+
+def has_assembly_header(data: Buffer) -> bool:
+    """Recognize a version-one declaration without copying the mapped file."""
+    return _HEADER.match(data) is not None
 
 
 def _codec(header: list[str], mapping: list[str]) -> Codec:

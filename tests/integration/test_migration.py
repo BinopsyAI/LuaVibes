@@ -46,3 +46,23 @@ def test_symbol_map_read_compatibility(fixtures: Path) -> None:
         apply_symbols(stripped, dict(current, schema="other.symbols.v1"))
     with pytest.raises(LuaError, match="SHA-256"):
         apply_symbols(stripped, dict(legacy, stripped_sha256="0" * 64))
+
+
+@pytest.mark.parametrize("directive", [".luavibes", ".luadec"])
+@pytest.mark.parametrize("prefix", ["", "\t ", "\ufeff; provenance\r\n\n; format\n  "])
+def test_recursive_detection_uses_assembly_syntax(
+    directive: str, prefix: str, tmp_path: Path, fixtures: Path
+) -> None:
+    data = (fixtures / "chunks/x86_64-5.1-strip.luac").read_bytes()
+    source, out = tmp_path / "texts", tmp_path / "results"
+    source.mkdir()
+    text = assembly(data).replace(".luavibes 1 ", f"{prefix}{directive}\t 1\t", 1)
+    raw = text.encode()
+    assert assemble(raw) == data
+    (source / "input").write_bytes(raw)
+    (source / "embedded").write_bytes(b"regular text\n" + raw)
+    (source / "wrong-version").write_bytes(raw.replace(b" 1\t", b" 11\t", 1))
+    (source / "comment").write_bytes(b";.luavibes 1 ignored")
+    assert main(["--recursive", "--assemble", str(source), "-o", str(out)]) == 0
+    assert [p.name for p in out.iterdir()] == ["input.luac"]
+    assert (out / "input.luac").read_bytes() == data

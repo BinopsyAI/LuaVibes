@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__, apply_symbols, disassemble, reconstruct, scan, verify
-from .assembly import ASSEMBLY_PREFIXES, assemble
+from .assembly import assemble, has_assembly_header
 from .assembly import render as render_assembly
 from .binary.extractor import Embedded, identify
 from .binary.reader import Buffer, mapped
@@ -620,9 +620,7 @@ def _process(
         if args.mode == "assemble":
             dest = output
             if batch and output:
-                if path.suffix.lower() != ".lasm" and not any(
-                    data[: len(prefix)] == prefix for prefix in ASSEMBLY_PREFIXES
-                ):
+                if path.suffix.lower() != ".lasm" and not has_assembly_header(data):
                     return 0
                 dest = batch.destination(output, ".luac")
             elif output is not None and output.is_dir():
