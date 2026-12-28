@@ -56,6 +56,8 @@ class Prototype:
     call_gap: int = 0
     list_offsets: dict[int, int] = field(default_factory=dict)
     jit_tables: dict[int, TableHint] = field(default_factory=dict)
+    # Native LuaJIT PC to original GC slot, preserving compiler allocation order.
+    jit_gc_slots: dict[int, int] = field(default_factory=dict)
     templates: dict[int, list[tuple[Constant, Constant]]] = field(default_factory=dict)
     extended_literals: dict[int, str] = field(default_factory=dict)
 

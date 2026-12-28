@@ -22,6 +22,8 @@ The emitter checks the packaged [compiler patterns](patterns.md) by default. `--
 
 A source map can include `compiler_profile`, `pattern_evidence` and `pattern_conflicts`. A decision records the original function and native PC range, a normalized operand signature, an action, and the identifiers of two compiler examples. A conflict records incompatible observations for the same layout. It cannot activate a rewrite. The verifier uses the matching rendering when restoring helper information from raw source text.
 
+Lua 5.1 and LuaJIT can emit the same sequence of operations for a direct field write and a write through a temporary. For example, in `r.kind = value or "fallback"`, the compiler can add the field name to the constant pool before the fallback. A separate temporary can reverse those slots. LuaVibes checks the order of newly referenced constants before inlining the expression. LuaJIT uses its own object pool for this check. Reused constants can make the two forms indistinguishable.
+
 A zero-distance jump after a register test can leave both paths evaluating the same table field. For example, the tested PUC-Lua compilers emit identical code for `{first = flag and nil or value, follow = 2}` and the form with `false` in place of `nil`. In this case LuaVibes uses `nil` and reports `falsy-alternative` in the diagnostics. The test and evaluation of `value` survive recompilation. The original choice of falsy operand cannot be recovered.
 
 ## Importing symbols

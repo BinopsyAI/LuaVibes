@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from typing import Literal
 
 from ..analysis import SSA, Value
 from ..chunk.prototype import Prototype
@@ -108,6 +109,7 @@ class Folder:
         self.delayed_tables: dict[int, tuple[int, ...]] = {}
         self.list_sizes: dict[int, int] = {}
         self.falsy_tests: list[int] = []
+        self._constant_first_use: dict[int, int] | None = None
 
     def observed(self, ref: Expr, pc: int) -> bool:
         """Could a closure already see writes to this named slot?"""
@@ -984,6 +986,51 @@ class Folder:
             output.append(stmt)
         items[:] = output
 
+    def _field_order(self, tmp: Statement, store: Statement) -> Literal["key", "value"] | None:
+        """Which part of the field introduced the earlier constant?"""
+        if tmp.start < 0 or store.pc < 0:
+            return None
+        if self.jit:
+            # Normalized constants reflect instruction order. LuaJIT interns
+            # strings, templates and closures in a separate native GC pool.
+            slots = self.jit.jit_gc_slots
+            start = self.jit.native_pcs[tmp.start]
+            stop = self.jit.native_pcs[tmp.last]
+            target = self.jit.native_pcs[store.pc]
+            key = slots.get(target)
+            if key is None:
+                return None
+            if self._constant_first_use is None:
+                self._constant_first_use = {slot: pc for pc, slot in reversed(slots.items())}
+            refs = (slots[pc] for pc in range(start, stop + 1) if pc in slots)
+        else:
+            cfg = self.ssa.cfg
+            op = cfg.code[store.pc]
+            if op.name != "SETTABLE" or op.b < op.rk_base:
+                return None
+            key = op.b - op.rk_base
+            start, stop = tmp.start, tmp.last
+            if self._constant_first_use is None:
+                self._constant_first_use = {}
+                for pc, effects in enumerate(cfg.effects):
+                    for slot in effects.constants:
+                        self._constant_first_use.setdefault(slot, pc)
+            refs = (slot for pc in range(start, stop + 1) for slot in cfg.effects[pc].constants)
+        first = self._constant_first_use
+        if first[key] < start:
+            return None
+        # A producer can run before SETTABLE even if the parser interned
+        # the key first. Only compare the indices of newly referenced slots.
+        minimum = min((i for i in refs if i != key and first[i] >= start), default=None)
+        if minimum is None:
+            return None
+        if minimum < key:
+            return "value"
+        # The RHS can introduce the key itself, for example a.kind
+        # inside {kind = a.kind or fallback}. Its early position then
+        # provides no reason to break up an existing constructor.
+        return "key" if first[key] > stop else None
+
     def _conditional_store(self, tmp: Statement, store: Statement) -> bool:
         """Inline a private conditional result into a stable, named field write."""
         if (
@@ -1008,7 +1055,7 @@ class Folder:
         ):
             return False
         value = self.inline_temporary(tmp, store, store.rhs[0])
-        if value is None:
+        if value is None or self._field_order(tmp, store) == "value":
             return False
         store.start, store.rhs = tmp.start, (value,)
         return True
@@ -1059,6 +1106,14 @@ class Folder:
         if tmp:
             inlined = self.inline_temporary(tmp, store, value)
             if inlined is None:
+                return False
+            # A direct assignment interns its name before the RHS. LuaJIT
+            # fills a constructor reservation after parsing the value.
+            if (
+                left.kind == "field"
+                and inlined.kind == "bin"
+                and self._field_order(tmp, store) == "key"
+            ):
                 return False
             value = inlined
         if any(e.reg == reg for e in value.walk()):

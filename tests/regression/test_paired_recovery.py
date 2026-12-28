@@ -280,3 +280,77 @@ def test_nested_open_constructor_rejoins_outer_call(compiler: Compiler) -> None:
     result.require_strict()
     assert not result.generated_functions
     assert compare_chunks(chunk, compiler.compile(result.source)).status == "exact"
+
+
+@pytest.mark.parametrize("compiler", [*PUC, *JIT], ids=lambda c: c.name)
+@pytest.mark.parametrize(
+    "value",
+    [
+        "a or 'fallback'",
+        "a or limits.upper",
+        "read(a) or 'fallback'",
+        "a < 41",
+        "a or {tag=1}",
+        "a or function() return 1 end",
+    ],
+    ids=["string", "lookup", "call", "comparison", "template", "closure"],
+)
+def test_conditional_field_keeps_native_pool_order(compiler: Compiler, value: str) -> None:
+    _available(compiler)
+    # Both forms can first reference the fallback in the value-producing
+    # instruction. Only the constant indices reveal when the key was parsed.
+    for write in (f"local temp={value}; r.kind=temp", f"r.kind={value}"):
+        chunk = compiler.compile(
+            f"return function(a) local r={{prefix=193}}; {write}; return r end"
+        )
+        result = reconstruct(chunk)
+        result.require_strict()
+        assert compare_chunks(chunk, compiler.compile(result.source)).status == "exact"
+
+
+@pytest.mark.parametrize("compiler", [*PUC, *JIT], ids=lambda c: c.name)
+def test_reused_key_or_fallback_permits_a_direct_store(compiler: Compiler) -> None:
+    _available(compiler)
+    for prefix in ("mark(r.kind)", "mark('fallback')"):
+        chunk = compiler.compile(f"""
+            return function(a)
+              local r={{}}
+              {prefix}
+              r.kind = a or 'fallback'
+              return r
+            end
+        """)
+        result = reconstruct(chunk)
+        assert '.kind = arg1 or "fallback"' in result.source
+        assert compare_chunks(chunk, compiler.compile(result.source)).status == "exact"
+
+
+@pytest.mark.parametrize("compiler", PUC, ids=lambda c: c.name)
+def test_field_key_first_used_inside_conditional_value(compiler: Compiler) -> None:
+    _available(compiler)
+    chunk = compiler.compile("""
+        return function(a)
+          local r={}
+          local v = a and 'first' or r.kind
+          r.kind = v
+          return r
+        end
+    """)
+    result = reconstruct(chunk)
+    assert compare_chunks(chunk, compiler.compile(result.source)).status == "exact"
+
+
+@pytest.mark.parametrize("compiler", JIT, ids=lambda c: c.name)
+def test_reserved_field_and_key_read_by_its_own_value(compiler: Compiler) -> None:
+    _available(compiler)
+    for source in (
+        "return function(a) local r={kind=nil};r.kind=a or 'fallback';return r end",
+        "return function(a) local r={kind=193};local t=a or 'fallback';r.kind=t;return r end",
+        "return {kind=a.kind or 'fallback'}",
+        "return {kind=a.kind or 'fallback', f()}",
+    ):
+        chunk = compiler.compile(source)
+        result = reconstruct(chunk)
+        result.require_strict()
+        assert not result.generated_functions
+        assert compare_chunks(chunk, compiler.compile(result.source)).status == "exact"

@@ -220,11 +220,10 @@ class Lowerer(RegisterBuilder[JitPrototype]):
                 raise ReconstructionError("invalid child prototype")
             p.children.append(Lowerer(self.chunk, child).run())
         self.code = list(decode(self.original, self.chunk.version))
-        self.first_object = {
-            op.arg: op.pc
-            for op in reversed(self.code)
-            if op.modes[2] in ("str", "tab", "func", "cdata")
+        p.jit_gc_slots = {
+            op.pc: op.arg for op in self.code if op.modes[2] in ("str", "tab", "func", "cdata")
         }
+        self.first_object = {slot: pc for pc, slot in reversed(p.jit_gc_slots.items())}
         # LuaJIT can discover captures after compiling an early return.
         # Its writer replaces that return with UCLO and appends a copy at
         # the end. Reconnect this copy to its producer, including open calls.
