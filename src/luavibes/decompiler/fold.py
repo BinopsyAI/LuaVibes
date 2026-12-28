@@ -8,6 +8,7 @@ from typing import Literal
 from ..analysis import SSA, Value
 from ..chunk.prototype import Prototype
 from ..literals import global_identifier, identifier, literal
+from ..opcodes.tables import BINARY, COMPARE, UNARY
 from ..patterns.policy import Guidance
 from .ast import Expr, Statement, invert
 from .jit_tables import empty_arguments, open_constructor, place_constants, positional
@@ -112,6 +113,7 @@ class Folder:
         self.table_keys: dict[int, set[str | None]] = {}
         self.delayed_tables: dict[int, tuple[int, ...]] = {}
         self.open_offsets: dict[int, int] = {}
+        self.retained_slots: set[tuple[int, int]] = set()
         self.list_sizes: dict[int, int] = {}
         self.falsy_tests: list[int] = []
         self._constant_first_use: dict[int, int] | None = None
@@ -142,6 +144,16 @@ class Folder:
         # A predecessor's final instruction and a phi input on the outgoing
         # edge can share a PC. They are two uses even at the same address.
         remaining = [pc for pc in self.ssa.uses.get(value, []) if (pc, reg) not in self.consumed]
+        if self.paired_tests and len(remaining) > 1 and reg in self.first_capture:
+            # A recursive closure captures the value it has just written
+            # to its destination, not the expression that occupied it before.
+            remaining = [
+                pc
+                for pc in remaining
+                if pc == target.pc
+                or self.ssa.cfg.code[pc].name != "CLOSURE"
+                or self.ssa.cfg.code[pc].a != reg
+            ]
         if remaining == [target.pc]:
             return True
         # Control registers also feed the internal loop latch. Lua's native
@@ -153,6 +165,105 @@ class Folder:
                 for pc in remaining
             )
         return False
+
+    def _direct_name_write(self, prev: Statement, store: Statement, target: Expr) -> bool:
+        """Recognize the scratch slot used to evaluate a bare global or upvalue RHS."""
+        if (
+            not self.paired_tests
+            or store.rhs != (target,)
+            or self.observed(target, store.pc)
+            or prev.last + 1 != store.pc
+        ):
+            return False
+        code = self.ssa.cfg.code
+        op = code[store.pc]
+        if op.name not in ("SETGLOBAL", "SETUPVAL") or op.a != target.reg:
+            return False
+        if op.name == "SETUPVAL" and prev.rhs[0].kind == "table" and self.jit:
+            # A local holding the replacement table can be reused for
+            # subsequent reads of this upvalue. There is no key-order cue.
+            return False
+        if not self.jit and op.name == "SETGLOBAL":
+            # Lua 5.1 interns the name on the left before parsing the RHS.
+            order = self._field_order(prev, store)
+            if order is not None:
+                return order == "key"
+        # LuaJIT resolves the global name at the store. A following
+        # expression starting in the same slot rules out a live local.
+        after = store.pc + 1
+        if after >= len(code) or after in self.targets:
+            return False
+        return target.reg in self.ssa.writes[after] and target.reg not in self.ssa.reads[after]
+
+    def _reserved_slot(self, prev: Statement, target: Expr, consumer: Statement) -> bool:
+        """Check whether a single-use operand occupied a local below the expression."""
+        cfg = self.ssa.cfg
+        op = cfg.code[target.pc]
+        reg = target.reg
+        if op.name == "MOVE":
+            # A copy into a higher slot can establish a new binding.
+            # Don't conflate a recycled slot with an earlier lifetime.
+            first_value = self.ssa.lifetimes.get((reg, 1))
+            return op.a > reg and (
+                prev.rhs[0].kind != "function"
+                or (first_value is not None and first_value[0] >= prev.start)
+            )
+        if op.name in ("GETTABLE", "SELF") or op.semantic in BINARY or op.name in UNARY:
+            return op.a > reg
+        if op.name == "SETTABLE" and reg < op.a:
+            # A field below the table was bound before its allocation.
+            # Keep callbacks and empty values with their immediate
+            # field in a returned literal. The map links the store.
+            # A nested field crosses another allocation, so the earlier
+            # binding also controls register and closure numbering.
+            value = prev.rhs[0]
+            if (
+                consumer.kind in ("assign", "return")
+                and len(consumer.rhs) == 1
+                and consumer.rhs[0].kind == "table"
+                and consumer.rhs[0].pc >= 0
+                and cfg.code[consumer.rhs[0].pc].a == op.a
+                and (value.kind == "function" or (value.kind == "table" and not value.args))
+            ):
+                allocation = self.ssa.writes[consumer.rhs[0].pc].get(op.a)
+                uses = self.ssa.uses.get(allocation, []) if allocation else []
+                if uses and cfg.code[uses[-1]].name == "RETURN" and op.a not in self.first_capture:
+                    return False
+            return True
+        if op.name == "TEST" or op.semantic in COMPARE:
+            after = target.pc + 2
+        elif op.name == "SETTABLE" and op.a == reg:
+            after = target.pc + 1
+        else:
+            return False
+        if after >= len(cfg.code) or after in self.targets:
+            return False
+        first = cfg.code[after]
+        if self.jit:
+            if op.semantic in COMPARE:
+                jump = self.jit.native_pcs[target.pc + 1]
+                if self.jit.jit_jump_bases.get(jump, 0) <= reg:
+                    return False
+            if after + 1 < len(cfg.code):
+                # Normalization can split a single constant store into
+                # a synthetic load and a write. Neither reserves a slot.
+                if self.jit.native_pcs[after] == self.jit.native_pcs[after + 1]:
+                    return False
+                # A method saves the receiver *above* the function slot
+                # before loading the callee back into that lower slot.
+                lookup = cfg.code[after + 1]
+                if first.name == "MOVE" and lookup.name == "GETTABLE" and lookup.a <= reg:
+                    return False
+        return first.a == reg + 1 and first.name in (
+            "GETGLOBAL",
+            "GETUPVAL",
+            "GETTABLE",
+            "LOADK",
+            "LOADBOOL",
+            "NEWTABLE",
+            "MOVE",
+            "SELF",
+        )
 
     def _fold(self, prev: Statement, s: Statement) -> bool:
         if prev.kind == "self" and s.rhs:
@@ -234,6 +345,9 @@ class Folder:
             return True
         if edge in self.guidance.retain:
             self.guidance.record(self.guidance.retain[edge], "retain-binding")
+            return False
+        if self.paired_tests and self._reserved_slot(prev, target, s):
+            self.retained_slots.add((prev.pc, s.pc))
             return False
         if self.stack_version:
             # Before 5.0 parentheses around a final call do not force a
@@ -344,6 +458,19 @@ class Folder:
                         and part.args[1].kind not in ("literal", "reg")
                     ):
                         if (
+                            self.paired_tests
+                            and part.kind == "index"
+                            and value.kind == "name"
+                            and self.ssa.cfg.code[prev.pc].name == "GETUPVAL"
+                            and self.ssa.cfg.code[target.pc].name == "GETTABLE"
+                            and self.ssa.cfg.code[target.pc].a == reg
+                            and self.ssa.cfg.code[target.pc].b == reg
+                        ):
+                            # Both 5.1 and LuaJIT load an upvalue base into
+                            # the result register before evaluating its key.
+                            # A captured local can instead be read in place.
+                            continue
+                        if (
                             part.kind in ("bin", "index")
                             and value.kind == "name"
                             and part.args[1].kind in ("name", "call")
@@ -394,10 +521,28 @@ class Folder:
                 # scratch local for this single store shifts the register of
                 # the next declaration. A global store has no evaluated key.
                 exprs = s.rhs
-            elif self.stack_version and s.kind == "store" and s.lhs[0].kind == "name":
+            elif (
+                s.kind == "store"
+                and s.lhs[0].kind == "name"
+                and (self.stack_version or self._direct_name_write(prev, s, target))
+            ):
                 exprs = s.rhs
-            if not _before(Expr("list", args=exprs), target, self.captured, self.delayed_method):
-                return False
+            sequence = Expr("list", args=exprs)
+            if not _before(sequence, target, self.captured, self.delayed_method):
+                # An eventual capture does not make the current callee or
+                # the address of a private table write observable yet.
+                if (
+                    not self.paired_tests
+                    or not self.first_capture
+                    or not (
+                        any(expr.kind == "call" for expr in s.rhs)
+                        or (s.kind == "store" and s.lhs[0].kind in ("field", "index"))
+                    )
+                ):
+                    return False
+                early = {self.names.regs[r] for r, pc in self.first_capture.items() if s.last < pc}
+                if not early or not _before(sequence, target, self.captured - early, False):
+                    return False
         if len(prev.lhs) == 1 and value.expand:
             value = value.single()
         # The same producer can become a constructor key, value or
@@ -625,6 +770,10 @@ class Folder:
             return False
         base = s.lhs[0]
         table = prev.rhs[0]
+        if self.paired_tests and table.pc >= 0 and table.pc != prev.pc:
+            # A MOVE has already published the table to its destination.
+            # Preserve separate mutations made through that binding.
+            return False
         # Constructors may flush pending list entries after keyed fields, and
         # LuaJIT hoists constants into a template before dynamic stores. Preserve
         # ordered writes whenever they could alias an existing template field.
@@ -657,6 +806,12 @@ class Folder:
             if base.kind not in ("field", "index") or base.args[0].reg != reg:
                 return False
             key = _key(base)
+            if self.paired_tests and not self.jit:
+                # The C operand records the hash part of the original
+                # constructor. Further writes belong after the allocation.
+                alloc = self.ssa.cfg.code[prev.pc]
+                if alloc.name == "NEWTABLE" and alloc.c < 16 and len(keys) >= alloc.c:
+                    return False
             if self.jit:
                 # Do not absorb writes after a local enters scope. Even
                 # stripped dumps distinguish reserved hash keys from later
@@ -948,6 +1103,26 @@ class Folder:
         value = Expr("bin", "or", (first, _single_value(no)))
         return replace(no, rhs=(value,), start=arm.start, last=max(yes.last, no.last))
 
+    def _choice_slot(self, arm: Statement) -> bool:
+        """Did the two jumps allocate a new result for a literal choice?"""
+        if not self.jit:
+            return False
+        yes, no = arm.body[0], arm.other[0]
+        dest = yes.lhs[0]
+        incoming, outgoing = yes.start - 1, yes.last + 1
+        if incoming < arm.start or outgoing + 1 != no.start or self.observed(dest, no.last):
+            return False
+        bases = self.jit.jit_jump_bases
+        before = bases.get(self.jit.native_pcs[incoming])
+        after = bases.get(self.jit.native_pcs[outgoing])
+        reg = dest.reg
+        if after != reg + 1:
+            return False
+        # An evaluated condition can already occupy the result slot.
+        return before == reg or (
+            before == reg + 1 and any(reg in row for row in self.ssa.writes[arm.start : incoming])
+        )
+
     def guarded_calls(self, items: list[Statement]) -> None:
         """Retry calls after their short-circuit arguments have been structured."""
         if self.stack_version or self.delayed_method:
@@ -980,9 +1155,9 @@ class Folder:
                 and len(stmt.rhs[0].args) > 1
             ):
                 self._guarded_arguments(output, stmt)
-            # Keep the original arms unless the call proved that the phi
-            # feeds just this argument with no intervening source use.
-            if arm and choice and output and output[-1] is choice:
+            # A private result can also feed another operation or become
+            # a local initializer. Keep explicit arms for an older binding.
+            if arm and choice and output and output[-1] is choice and not self._choice_slot(arm):
                 output[-1] = arm
             if self.jit and self.reserved_keys and self._reserved_field(output, stmt):
                 continue
@@ -1011,9 +1186,12 @@ class Folder:
         else:
             cfg = self.ssa.cfg
             op = cfg.code[store.pc]
-            if op.name != "SETTABLE" or op.b < op.rk_base:
+            if op.name == "SETGLOBAL":
+                key = op.bx
+            elif op.name == "SETTABLE" and op.b >= op.rk_base:
+                key = op.b - op.rk_base
+            else:
                 return None
-            key = op.b - op.rk_base
             start, stop = tmp.start, tmp.last
             if self._constant_first_use is None:
                 self._constant_first_use = {}
@@ -1217,42 +1395,6 @@ class Folder:
         elif store.start in self.targets or not self._single_use(tmp, ref.reg, ref):
             return None
         return value.substitute(ref, _single_value(tmp))
-
-    def join_open_tables(self, items: list[Statement], helper: str) -> bool:
-        """Retry open list tails after short-circuit expressions take shape.
-
-        Return whether any open store still needs the generic helper.
-        """
-        keep = False
-        output: list[Statement] = []
-        joined: Expr | None = None
-        for stmt in items:
-            if stmt.body:
-                keep |= self.join_open_tables(stmt.body, helper)
-            if stmt.other:
-                keep |= self.join_open_tables(stmt.other, helper)
-            if (
-                stmt.kind == "call"
-                and stmt.rhs[0].kind == "call"
-                and stmt.rhs[0].args[0] == Expr("name", helper)
-            ):
-                joined = stmt.lhs[0] if self._open_table(output, stmt) else None
-                keep |= joined is None
-            else:
-                # An inner constructor may now be the final argument of a
-                # call whose result initializes the next outer field.
-                if (
-                    joined is not None
-                    and stmt.kind == "assign"
-                    and len(stmt.rhs) == 1
-                    and stmt.rhs[0].kind == "call"
-                    and any(arg.reg == joined.reg for arg in stmt.rhs[0].args[1:])
-                ):
-                    self._guarded_arguments(output, stmt, constructor=True)
-                joined = None
-            output.append(stmt)
-        items[:] = output
-        return keep
 
     def _list_fields(self, pending: list[Statement], base: Expr, owner: Value) -> list[Expr] | None:
         """Read consecutive stores, optionally preceded by one private producer."""

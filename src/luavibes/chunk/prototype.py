@@ -58,6 +58,9 @@ class Prototype:
     jit_tables: dict[int, TableHint] = field(default_factory=dict)
     # Native LuaJIT PC to original GC slot, preserving compiler allocation order.
     jit_gc_slots: dict[int, int] = field(default_factory=dict)
+    # A branch records the first free stack slot even when its lowered
+    # 5.1 jump only needs the destination.
+    jit_jump_bases: dict[int, int] = field(default_factory=dict)
     templates: dict[int, list[tuple[Constant, Constant]]] = field(default_factory=dict)
     extended_literals: dict[int, str] = field(default_factory=dict)
 

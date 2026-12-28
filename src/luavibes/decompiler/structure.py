@@ -786,5 +786,14 @@ class Structurer:
         if pending:
             raise ReconstructionError(f"cannot place jump labels {sorted(pending)}")
         if result and result[-1].kind == "return" and not result[-1].rhs:
-            result.pop()
+            # PUC compilers append a final empty return even after an
+            # explicit one. The unreachable copy was removed by _label.
+            pc = result[-1].pc
+            if not (
+                not self.native_pcs
+                and 0 <= pc == len(self.code) - 2
+                and pc + 1 in self.unreachable
+                and self.code[pc].word == self.code[-1].word
+            ):
+                result.pop()
         return result

@@ -477,6 +477,77 @@ def _logical_value(expr: Expr, outer: str = "") -> Expr:
     return expr
 
 
+def _logical_result(arm: Statement, folder: Folder) -> Statement:
+    """Recognize a skipped Boolean materializer at the end of a value expression."""
+    if arm.kind != "if" or not arm.body or not arm.other:
+        return arm
+    value, other = arm.body[0], arm.other[0]
+    if (
+        not _assignment(value)
+        or not _assignment(other)
+        or not _same(value.lhs[0], other.lhs[0])
+        or value.lhs[0].reg != other.lhs[0].reg
+        or other.rhs[0].kind != "literal"
+        or other.rhs[0].text not in ("true", "false")
+        or value.start != arm.last + 1
+        or other.start != other.last
+        or folder.observed(other.lhs[0], other.pc)
+    ):
+        return arm
+    reg = other.lhs[0].reg
+    cfg = folder.ssa.cfg
+    skip = value.last + 1
+    first, second = skip + 1, skip + (3 if folder.jit else 2)
+    yes = other.rhs[0].text == "true"
+    unused = first if yes else second
+    if (
+        reg < 0
+        or second >= len(cfg.code)
+        or other.pc != (second if yes else first)
+        or cfg.code[skip].name != "JMP"
+        or cfg.code[skip].target != second + 1
+        or cfg.owner[unused] in cfg.idom
+        or cfg.code[first].a != reg
+        or cfg.code[second].a != reg
+    ):
+        return arm
+    a, b = cfg.code[first], cfg.code[second]
+    if folder.jit:
+        # LuaJIT emits KPRI false, a jump over KPRI true, and keeps
+        # both constants even when only one is reachable.
+        disabled = arm.body if yes else arm.other
+        if (
+            len(arm.body) + len(arm.other) != 3
+            or len(disabled) != 2
+            or a.name != "LOADK"
+            or b.name != "LOADK"
+            or folder.jit.constants[a.bx] is not False
+            or folder.jit.constants[b.bx] is not True
+            or cfg.code[first + 1].name != "JMP"
+            or cfg.code[first + 1].target != second + 1
+        ):
+            return arm
+        marker = disabled[1]
+        if (
+            marker.kind != "if"
+            or marker.rhs != (Expr("literal", "false"),)
+            or marker.other
+            or not marker.body
+            or any(s.pc != unused or s.kind not in ("assign", "raw") for s in marker.body)
+        ):
+            return arm
+    elif (
+        len(arm.body) != 1
+        or len(arm.other) != 1
+        or (a.name, a.b, a.c) != ("LOADBOOL", 0, 1)
+        or (b.name, b.b, b.c) != ("LOADBOOL", 1, 0)
+    ):
+        return arm
+    test = truth(_condition(invert(arm.rhs[0]) if yes else arm.rhs[0]))
+    result = Expr("bin", "or" if yes else "and", (test, _single_value(value)))
+    return replace(other, start=arm.start, last=second, rhs=(result,))
+
+
 def _group(
     items: list[Statement],
     volatile: set[str],
@@ -616,6 +687,8 @@ def simplify(
             if follow and follow.dest is not None and body[-1] is not follow:
                 counts[follow.dest] = 0
         _diamonds(body, counts, folder, follow)
+        if folder.paired_tests:
+            body[:] = [_logical_result(stmt, folder) for stmt in body]
         # A fallback can itself end in a short circuit (e.g. a and b
         # or read() or default). Folding that inner assignment exposes
         # the enclosing diamond at the next label.

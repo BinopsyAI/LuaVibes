@@ -169,7 +169,7 @@ def test_loop_marker_keeps_its_native_origin(jit: Compiler, source: str) -> None
 
 
 def test_unreachable_comment_uses_native_pc(jit: Compiler) -> None:
-    c = jit.compile("local i=0 while i<5 do i=i+1 local v=i>1 and not F(i) if v then G(i) end end")
+    c = jit.compile("local x; goto done; x=true; ::done:: return x")
     result = reconstruct(c)
     assert result.source_map
     lines = result.source.splitlines()
@@ -178,6 +178,22 @@ def test_unreachable_comment_uses_native_pc(jit: Compiler) -> None:
     assert f"(instruction {row['pc']})" in lines[note]
     op = listing(c)["functions"][0]["instructions"][row["pc"] - 1]
     assert op["name"] == "KPRI" and op["offset"] == row["offset"]
+
+
+def test_short_circuit_materializer_is_not_a_dead_source_branch(jit: Compiler) -> None:
+    c = jit.compile("local i=0 while i<5 do i=i+1 local v=i>1 and not F(i) if v then G(i) end end")
+    result = reconstruct(c)
+    assert "Unreachable code" not in result.source
+    assert " and " in result.source and "not F(" in result.source
+    assert compare_chunks(c, jit.compile(result.source)).status == "exact"
+    assert result.source_map
+    values = [r for r in listing(c)["functions"][0]["instructions"] if r["name"] == "KPRI"]
+    assert len(values) == 2
+    mapped = result.source_map["lines"]
+    assert any(
+        r["pc"] and r["start_pc"] <= values[0]["pc"] < values[1]["pc"] <= r["end_pc"]
+        for r in mapped
+    )
 
 
 def test_trailing_argument_and_callback_chain_have_parent_origins(jit: Compiler) -> None:

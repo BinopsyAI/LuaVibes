@@ -187,6 +187,8 @@ class Lowerer(RegisterBuilder[JitPrototype]):
                 self.p.loop_hints.setdefault(len(self.p.code), []).append((i.pc, i.target))
             return
         elif n in ("JMP", "ISNEXT", "ITERL", "IITERL"):
+            if n == "JMP":
+                self.p.jit_jump_bases[i.pc] = a
             self.jump("JMP", i.target)
         elif n in ("ITERC", "ITERN"):
             self.emit("TFORLOOP", a - 3, 0, b - 1)

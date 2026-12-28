@@ -363,6 +363,21 @@ class Lifter:
             visible=visible,
             guidance=self.guidance,
         )
+        self.nil_slots: set[str] = set()
+        self.entry_slots: set[str] = set()
+        if self.folder.paired_tests and not self.folder.jit:
+            # PUC 5.1 omits some initial nil loads. Registers skipped
+            # beneath a new allocation must not move into a nested arm.
+            high = p.params + int(bool(p.flags & 1))
+            for pc, effect in enumerate(ssa.cfg.effects):
+                if effect.writes:
+                    low = min(effect.writes)
+                    for slot in range(high, low):
+                        name = names.starts.get((0, slot), names.regs[slot])
+                        self.nil_slots.add(name)
+                        if pc == 0:
+                            self.entry_slots.add(name)
+                    high = max(high, max(effect.writes) + 1)
 
     def auxiliary(self, preferred: str) -> str:
         label = self.names.allocate(preferred)

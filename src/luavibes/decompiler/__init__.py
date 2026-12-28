@@ -15,6 +15,7 @@ from ..opcodes import OpcodeTable, instructions
 from ..patterns.policy import Evidence
 from ..patterns.signatures import profile
 from .ast import Expr, Statement, render
+from .expressions import recover_values
 from .hints import NameHint, suggestions, surviving_slots
 from .iterators import restore_initializers
 from .lift import Lifter
@@ -172,6 +173,77 @@ def _nested_names(items: list[Statement]) -> set[str]:
     return refs
 
 
+def _block_locals(items: list[Statement], lift: Lifter, top: list[str]) -> list[str]:
+    """Keep a scratch binding where it is initialized instead of reserving a frame slot."""
+    if not top or not lift.folder.paired_tests or lift.compact:
+        return top
+    names = lift.names
+    eligible = set(top) - lift.volatile - lift.reference_bindings
+    eligible.difference_update(names.regs[reg] for reg in lift.captured)
+    # A later unconditional initialization starts a fresh lifetime before
+    # a closure can see this slot. Earlier, private uses may stay in an arm.
+    if lift.captured:
+        for stmt in items:
+            if stmt.kind == "assign":
+                for v in stmt.lhs:
+                    if (
+                        v.kind == "reg"
+                        and v.text in top
+                        and v.reg in lift.captured
+                        and stmt.last < lift.folder.first_capture.get(v.reg, 0)
+                        and v.text == names.regs[v.reg]
+                        and v.text not in lift.reference_bindings
+                    ):
+                        eligible.add(v.text)
+    eligible.difference_update(lift.nil_slots)
+    if not eligible:
+        return top
+    groups: list[tuple[Statement, set[str]]] = []
+
+    def visit(block: list[Statement], bound: set[str]) -> set[str]:
+        free: set[str] = set()
+        for stmt in block:
+            reads = _references(stmt.rhs)
+            left = _references(stmt.lhs)
+            if (
+                stmt.kind == "assign"
+                and not stmt.local
+                and len(left) == len(stmt.lhs)
+                and left
+                and left <= eligible
+                and not left & (bound | free | reads)
+                and all(
+                    v.kind == "reg" and (v.reg >= 0 or v.text in names.field_slots)
+                    for v in stmt.lhs
+                )
+                and all(n not in names.scopes or names.scopes[n][0] == stmt.last + 1 for n in left)
+            ):
+                groups.append((stmt, left))
+                bound.update(left)
+            free.update((reads | left) - bound)
+            for arm in (stmt.body, stmt.other):
+                if arm:
+                    free.update(visit(arm, bound | stmt.locals))
+        return free
+
+    # A register can be reused by both arms. Every read of its chosen
+    # name must have a dominating declaration in the same lexical scope.
+    free = visit(items, set())
+    while True:
+        size = len(free)
+        for _, group in groups:
+            if group & free:
+                free.update(group)
+        if size == len(free):
+            break
+    moved: set[str] = set()
+    for stmt, group in groups:
+        if not group & free:
+            stmt.local = True
+            moved.update(group)
+    return [n for n in top if n not in moved]
+
+
 def _local_lines(names: list[str]) -> list[str]:
     """Group hoisted declarations without moving or reordering initializers."""
     lines: list[str] = []
@@ -183,9 +255,7 @@ def _local_lines(names: list[str]) -> list[str]:
     return lines
 
 
-def _declare_loops(
-    items: list[Statement], jumps: bool, order: dict[str, str], separate: set[str]
-) -> None:
+def _declare_loops(items: list[Statement], lift: Lifter, jumps: bool, separate: set[str]) -> None:
     for s in items:
         if s.locals:
             declared = {x.text for x in s.lhs}
@@ -194,13 +264,17 @@ def _declare_loops(
             if s.body and s.body[0].local and s.body[0].pc == s.pc:
                 declared.update(x.text for x in s.body[0].lhs)
                 pos = 1
-            local = _declare(s.body, s.locals, declared, jumps, order, separate)
+            local = _declare(
+                s.body, s.locals, declared, jumps, lift.names.declaration_order, separate
+            )
+            if local and not jumps:
+                local = _block_locals(s.body, lift, local)
             if local:
                 s.body[pos:pos] = [
                     Statement("raw", s.pc, rhs=(Expr("raw", line),)) for line in _local_lines(local)
                 ]
-        _declare_loops(s.body, jumps, order, separate)
-        _declare_loops(s.other, jumps, order, separate)
+        _declare_loops(s.body, lift, jumps, separate)
+        _declare_loops(s.other, lift, jumps, separate)
 
 
 def _restore_placeholders(items: list[Statement], lift: Lifter) -> None:
@@ -314,7 +388,8 @@ def _declarations(
             t.text for outer in items for s in outer.walk() for t in s.lhs if t.kind == "reg"
         )
         separate = {name for name in lift.reference_bindings if writes[name] == 1}
-    _declare_loops(items, jumps, lift.names.declaration_order, separate)
+    separate.update(lift.entry_slots)
+    _declare_loops(items, lift, jumps, separate)
     top = _declare(
         items,
         set(lift.names.regs) | set(lift.names.scopes) | set(lift.names.field_slots),
@@ -323,6 +398,8 @@ def _declarations(
         lift.names.declaration_order,
         separate,
     )
+    if top and not jumps:
+        top = _block_locals(items, lift, top)
     if top:
         if lift.folder.jit and not lift.p.locals:
             # Preserve the numeric order of hoisted stripped registers
@@ -741,13 +818,13 @@ def _reconstruct(
             items,
             lift.folder,
             set(names.scopes),
-            retained=set(lift.guidance.retain),
+            retained=set(lift.guidance.retain) | lift.folder.retained_slots,
             historical=bool(p.stack_version),
             jit_dead=dead if original.is_jit else frozenset(),
         )
         lift.folder.guarded_calls(items)
-        if lift.helper and lift.folder.paired_tests and not lift.compact:
-            if not lift.folder.join_open_tables(items, lift.helper):
+        if lift.folder.paired_tests and not lift.compact:
+            if not recover_values(lift.folder, items, lift.helper):
                 lift.helper = None
         if lift.helper:
             helpers.add(path)
