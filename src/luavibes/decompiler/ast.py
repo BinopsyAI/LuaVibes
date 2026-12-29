@@ -244,6 +244,8 @@ def _line(s: Statement) -> str:
         return f"local {lhs} <close> = {s.rhs[0].lua()}"
     if s.kind == "raw":
         return s.rhs[0].text
+    if s.kind == "empty":
+        return "-- Empty branch"
     raise ReconstructionError(f"pc {s.pc + 1}: unresolved {s.kind}")
 
 

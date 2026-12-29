@@ -174,9 +174,13 @@ class Structurer:
         rotated_while: bool = False,
         native_pcs: Sequence[int] = (),
         loop_hints: dict[int, list[tuple[int, int]]] | None = None,
+        preserve_branches: bool = False,
+        jump_bases: dict[int, int] | None = None,
     ):
         self.native_pcs = native_pcs
         self.loop_hints = loop_hints or {}
+        self.preserve_branches = preserve_branches
+        self.jump_bases = jump_bases
         self.single_pass: set[int] = set()
         self.rotated_while = rotated_while
         self.allocate = allocate
@@ -241,7 +245,25 @@ class Structurer:
                 and self.edges.get(last - 1) == last + 1
                 and any(self.flat[at].pc not in self.unreachable for at in edges[:-1])
             ):
-                redundant.add(last)
+                if (
+                    self.preserve_branches
+                    and edges == [last - 2, last]
+                    and head < last - 2
+                    and self.flat[last - 2].kind == "branch"
+                    and not self.flat[last - 2].body
+                    and self._plain_jump(last - 1)
+                    and self.flat[last - 2].last + 1 == self.flat[last - 1].pc
+                    and (
+                        self.flat[last - 1].pc + 1 == latch.pc
+                        or self._break_padding(self.flat[last - 1].pc, latch.pc)
+                    )
+                ):
+                    # A final "if test then break end" can branch
+                    # directly back to the header. The redundant jump
+                    # after the break still marks a while loop.
+                    redirects[last - 2] = last
+                else:
+                    redundant.add(last)
                 continue
             for at in edges[:-1]:
                 early = self.flat[at]
@@ -339,14 +361,17 @@ class Structurer:
                 todo.append(pos + 1)
         return end
 
-    def _guard50(self, lo: int, post: int, body: int) -> Expr | None:
+    def _test_chain(
+        self, lo: int, post: int, taken: int, fallthrough: int | None = None
+    ) -> Expr | None:
         """Reduce a branch-only short-circuit expression without duplicating calls."""
         groups = []
         for j in range(lo, post):
             test = self.flat[j]
             if test.kind != "branch" or test.body:
                 return None
-            groups.append((j, test.rhs[0], self.edges[j]))
+            edge = self.edges[j]
+            groups.append((j, test.rhs[0], post if edge == fallthrough else edge))
         while len(groups) > 1:
             incoming = {target for _, _, target in groups}
             for j in range(len(groups) - 1):
@@ -368,7 +393,64 @@ class Structurer:
                 break
             else:
                 return None
-        return groups[0][1] if groups and groups[0][2] == body else None
+        return groups[0][1] if groups and groups[0][2] == taken else None
+
+    def _joined_tests(self, start: int, hi: int) -> tuple[int, Expr, int] | None:
+        """Join a short-circuit graph with jumps to inner tests or over an empty arm."""
+        if not self.preserve_branches:
+            return None
+        stop = start
+        while stop < hi:
+            s = self.flat[stop]
+            if s.kind != "branch" or s.body or stop in self.back:
+                break
+            if self.edges[stop] <= stop or stop - start >= 64:
+                return None
+            stop += 1
+        if stop - start < 3 or stop >= hi or not self._closed(start + 1, stop, start):
+            return None
+        taken = self.edges[stop - 1]
+        if taken <= stop or taken > hi:
+            return None
+        # A short-circuit edge may skip the empty arm's jump altogether.
+        # Route it through that jump only for the expression reduction.
+        skip = None
+        if taken == stop + 1 and self._plain_jump(stop) and stop < self.edges[stop] <= hi:
+            skip = self.edges[stop]
+        if skip is None and not any(self.incoming.get(j) for j in range(start + 1, stop)):
+            return None
+        if (
+            (skip is None or self.edges[start] == skip)
+            and self.jump_bases is not None
+            and any(self.code[self.flat[j].pc].name == "TEST" for j in range(start, stop))
+        ):
+            # Grouping across a LuaJIT truth test can move a temporary
+            # release to a different jump. Keep its original test group.
+            return None
+        expr = self._test_chain(start, stop, taken, skip)
+        return (stop - 1, expr, taken) if expr else None
+
+    def _repeat_tests(self, head: int, tail: int) -> tuple[int, Expr] | None:
+        """A post-test may exit early or return directly to the loop header."""
+        if not self.preserve_branches or len(self.loop_hints.get(self.starts[head], ())) > 1:
+            return None
+        start = tail
+        while start > head and tail - start < 63:
+            test = self.flat[start - 1]
+            if (
+                test.kind != "branch"
+                or test.body
+                or self.starts[start] in self.loop_hints
+                or (
+                    self.edges[start - 1] != head and not start <= self.edges[start - 1] <= tail + 1
+                )
+            ):
+                break
+            start -= 1
+        if start == tail or not self._closed(start + 1, tail + 1, start):
+            return None
+        cond = self._test_chain(start, tail + 1, head)
+        return (start, invert(cond)) if cond is not None else None
 
     def _while50(self, entry: int, guard: int, hi: int) -> tuple[Statement, int] | None:
         """5.0 places the condition after the body and jumps to it on entry."""
@@ -413,7 +495,7 @@ class Structurer:
         # instruction locations stay intact, including calls in a condition.
         condition = Expr("literal", "true")
         prefix: list[Statement] = []
-        reduced = self._guard50(guard, post, first)
+        reduced = self._test_chain(guard, post, first)
         if reduced is not None:
             condition = reduced
         elif tail != guard or latch.body:
@@ -537,6 +619,98 @@ class Structurer:
         self.single_pass.add(at)
         return stop
 
+    def _break_padding(self, jump: int, after: int) -> bool:
+        """Lua 5.5 leaves a marked, dead CLOSE after a non-closing break."""
+        if jump + 2 != after or jump + 1 not in self.unreachable:
+            return False
+        pad = self.code[jump + 1]
+        return (
+            pad.version == "5.5"
+            and pad.name == "CLOSE"
+            and (pad.a, pad.b, pad.c, pad.k) == (0, 1, 0, 0)
+        )
+
+    def _native_jump(self, pc: int) -> bool:
+        """Exclude a close or an iterator lowered to an ordinary JMP."""
+        op = self.code[pc]
+        return (
+            op.name == "JMP"
+            and not (op.version in ("5.2", "5.3") and op.a)
+            and (self.jump_bases is None or self.native_pcs[pc] in self.jump_bases)
+        )
+
+    def _plain_jump(self, at: int) -> bool:
+        """An unconditional jump with no close, edge assignment or outside entry."""
+        if not self.preserve_branches or at < 0 or self.incoming.get(at):
+            return False
+        item = self.flat[at]
+        if item.kind != "jump" or item.body or item.pc < 0:
+            return False
+        return self._native_jump(item.pc)
+
+    def _explicit_boolean(
+        self, yes: list[Statement], no: list[Statement], jump: int, test_end: int
+    ) -> bool:
+        """A source if can store opposite literals into an existing local."""
+        if len(yes) != 1 or len(no) != 1 or not self._plain_jump(jump):
+            return False
+        a, b = yes[0], no[0]
+        pc = self.flat[jump].pc
+        if (
+            a.kind != "assign"
+            or b.kind != "assign"
+            or len(a.lhs) != 1
+            or len(b.lhs) != 1
+            or a.lhs[0].kind != "reg"
+            or a.lhs[0].reg != b.lhs[0].reg
+            or len(a.rhs) != 1
+            or len(b.rhs) != 1
+            or a.rhs[0].kind != "literal"
+            or b.rhs[0].kind != "literal"
+            or {a.rhs[0].text, b.rhs[0].text} != {"true", "false"}
+            or not (test_end + 1 == a.start == a.pc == pc - 1)
+            or not (pc + 1 == b.pc == b.start)
+        ):
+            return False
+        if self.jump_bases is not None:
+            # LuaJIT materializes Boolean expressions with a separate
+            # jump too. Only a destination below both frames is bound.
+            # A fall-through join before a second jump, or an incoming
+            # TESTSET copy, belongs to the surrounding value expression.
+            if (
+                pc + 2 < len(self.code)
+                and self.code[pc].target == pc + 2
+                and self.code[pc + 2].name == "JMP"
+            ) or any(
+                self.code[self.flat[pos].pc].name == "TESTSET"
+                and self.code[self.flat[pos].pc].a == a.lhs[0].reg
+                for pos in self.incoming.get(self.edges[jump], ())
+            ):
+                return False
+            return all(
+                self.jump_bases.get(self.native_pcs[at], 0) > a.lhs[0].reg for at in (test_end, pc)
+            )
+        return all(
+            op.name in ("LOADFALSE", "LOADTRUE") or (op.name == "LOADBOOL" and not op.c)
+            for op in (self.code[a.pc], self.code[b.pc])
+        )
+
+    def _omitted_skip(self, last: Statement, condition_end: int) -> bool:
+        """Find a skipped empty arm before a return or a threaded continuation."""
+        pc = last.last + 1
+        if not self.preserve_branches or pc + 1 >= len(self.code):
+            return False
+        skip, after = self.code[pc : pc + 2]
+        if not self._native_jump(pc) or skip.target != self.code[condition_end].target:
+            return False
+        if last.kind == "return" and pc in self.unreachable and skip.target == pc + 1:
+            return True
+        # When both jumps go straight to the same join the second is
+        # unreachable. It belongs to the enclosing branch or loop.
+        return (
+            self._native_jump(pc + 1) and skip.target == after.target and pc + 1 in self.unreachable
+        )
+
     def _body(
         self, lo: int, hi: int, follow: set[int], exit_loop: int | None = None
     ) -> list[Statement]:
@@ -568,7 +742,10 @@ class Structurer:
                     # implement one short-circuit repeat condition.
                     first = tail
                     until_test = invert(latch.rhs[0])
-                    while first > i and not self.incoming.get(first):
+                    joined = self._repeat_tests(i, tail)
+                    if joined:
+                        first, until_test = joined
+                    while not joined and first > i and not self.incoming.get(first):
                         prior = self.flat[first - 1]
                         if prior.kind != "branch" or prior.body or self.edges[first - 1] != i:
                             break
@@ -657,10 +834,14 @@ class Structurer:
             if s.kind == "branch":
                 cond = s.rhs[0]
                 at = i
+                tests = self._joined_tests(i, hi)
+                if tests:
+                    i, cond, dest = tests
                 # Collapse adjacent short-circuit tests only if the second test
                 # is entered exclusively by falling through the first one.
                 while (
-                    not s.body
+                    not tests
+                    and not s.body
                     and i + 1 < hi
                     and not self.incoming.get(i + 1)
                     and self.flat[i + 1].kind == "branch"
@@ -684,7 +865,25 @@ class Structurer:
                 # Save the final test before advancing i through the arms.
                 condition_end = self.flat[i].last
                 end = hi if dest in follow and not i < dest < hi else dest
-                if self._leaves_loop(dest, exit_loop):
+                if (
+                    exit_loop is not None
+                    and dest == exit_loop
+                    and i + 2 < hi < exit_loop - 1
+                    and (
+                        self.code[pc].version == "5.1"
+                        or self._break_padding(self.flat[hi - 1].pc, self.starts[hi])
+                    )
+                    and not s.body
+                    and self._plain_jump(hi - 1)
+                    and self.edges.get(hi - 1) == dest
+                    and self._closed(i + 1, hi - 1, at, i)
+                ):
+                    # The compiler threaded the false edge through a
+                    # shared break. Emit one break after the conditional.
+                    body = self._body(i + 1, hi - 1, {hi - 1}, exit_loop)
+                    node = Statement("if", pc, rhs=(invert(cond),), body=body)
+                    i = hi - 2
+                elif self._leaves_loop(dest, exit_loop):
                     body = [*s.body, Statement("break", pc, last=condition_end)]
                     node = Statement("if", pc, rhs=(cond,), body=body)
                 elif (
@@ -716,6 +915,7 @@ class Structurer:
                     last = self.flat[end - 1]
                     out = self.edges.get(end - 1, -1)
                     join = hi if out in follow and out >= hi else out
+                    explicit = False
                     if (
                         end > i + 1
                         and end < join <= hi
@@ -738,11 +938,32 @@ class Structurer:
                             yes.append(Statement("nop", last.pc, start=last.start))
                         yes.extend(last.body)
                         no = [*s.body, *self._body(end, join, {out}, exit_loop)]
+                        if not yes and end == i + 2 and self._plain_jump(end - 1):
+                            # Inverting this test loses the skip over the
+                            # else arm and obscures an empty elseif.
+                            yes = [Statement("empty", last.pc)]
+                        explicit = self._explicit_boolean(yes, no, end - 1, condition_end)
                         end = join
+                    elif (
+                        not s.body
+                        and out == end
+                        and self._plain_jump(end - 1)
+                        and last.dest == last.pc + 1
+                    ):
+                        # A separate zero-distance jump before the join
+                        # is the compiler's trace of an empty else.
+                        yes = self._body(i + 1, end - 1, {end - 1, dest}, exit_loop)
+                        no = [Statement("empty", last.pc)]
+                        explicit = True
                     else:
                         yes = self._body(i + 1, end, {dest}, exit_loop)
                         no = s.body
-                    node = _test_pair(invert(cond), yes, no, pc)
+                        if not no and self._omitted_skip(last, condition_end):
+                            no = [Statement("empty", last.last + 1)]
+                    if explicit:
+                        node = Statement("if", pc, rhs=(invert(cond),), body=yes, other=no)
+                    else:
+                        node = _test_pair(invert(cond), yes, no, pc)
                     i = end - 1
                 else:
                     transfer = self._transfer(s, dest, exit_loop)
@@ -806,7 +1027,10 @@ class Structurer:
                 and result
                 and result[-1].kind == "if"
                 and result[-1].pc not in self.unreachable
-                and stmt.kind not in ("goto", "return", "break")
+                and (
+                    stmt.kind not in ("goto", "return", "break")
+                    or (stmt.kind == "return" and stmt.rhs)
+                )
             ):
                 # Both arms can terminate even when the following bytecode
                 # is present. Keep the dead instructions visible.

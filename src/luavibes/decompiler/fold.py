@@ -167,6 +167,22 @@ class Folder:
 
     def _single_use(self, prev: Statement, reg: int, target: Expr) -> bool:
         value = self.ssa.writes[prev.pc].get(reg)
+        if value is None and self.paired_tests and prev.pc >= 0 and target.pc == prev.pc + 1:
+            # Dead tails are kept for inspection and have no SSA values.
+            # A private no-argument tail call has exactly one possible
+            # source for its callee in this two-instruction block.
+            cfg = self.ssa.cfg
+            read, call = cfg.code[prev.pc], cfg.code[target.pc]
+            return (
+                target.kind == "reg"
+                and read.name in ("GETUPVAL", "GETGLOBAL")
+                and call.name == "TAILCALL"
+                and call.b == 1
+                and read.a == call.a == reg
+                and target.pc not in self.targets
+                and cfg.owner[prev.pc] == cfg.owner[target.pc]
+                and cfg.owner[prev.pc] not in cfg.idom
+            )
         # A capture is a binding, not a replaceable expression in the child.
         # Its displayed name can differ from the slot name after spilling.
         if target.kind != "reg" or value is None or target.pc < 0:

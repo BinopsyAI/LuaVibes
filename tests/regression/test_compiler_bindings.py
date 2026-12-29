@@ -189,6 +189,61 @@ def test_returned_boolean_keeps_the_entire_native_range(compiler: Compiler) -> N
 
 
 @pytest.mark.parametrize(
+    "body",
+    [
+        "if a==1 then elseif a==2 then end; b()",
+        "if a and b then else end; return a",
+        "if a then return b else end; return c",
+        "if a then if b then return false else end else mark() end return c",
+        "if (a or b) and (c or test()) then else mark() end",
+        "if (a or b) and (c or test()) then yes() else mark() end",
+        'if f(a) and b~=nil then if c~=nil and c~="" and c=="ok" then else mark() end end done()',
+        "local x; if a==b then x=true else x=false end; return x",
+        "local x=false; if a==b then x=false else x=true end; return x",
+        'for k,v in pairs(a) do if v==1 and k=="x" then else observe(v) end end',
+        "while true do mark(a); if a>3 then break end end return false",
+        "while a do x(); if b then break end end",
+        "while a do if b then if a==c then mark() end break end step() end",
+        "local i=0; repeat i=i+1; mark(i) until i>=3 or (a and (b or c)); return i",
+    ],
+)
+def test_control_flow_evidence(compiler: Compiler, body: str) -> None:
+    _exact(compiler, f"return function(a,b,c,...) {body} end")
+
+
+def test_empty_branches_belong_to_native_jumps(compiler: Compiler) -> None:
+    text = "return function(a,b,c,...) if a then else b() end; if a then c() else end return b end"
+    raw = compiler.compile(text)
+    result = reconstruct(raw)
+    assert _exact(compiler, text).count("-- Empty branch") == 2
+    assert result.source_map
+    rows = [row for row in result.source_map["lines"] if row["kind"] == "empty"]
+    assert len(rows) == 2
+    code = listing(raw)["functions"][1]["instructions"]
+    for row in rows:
+        assert row["pc"] == row["start_pc"] == row["end_pc"]
+        assert code[row["pc"] - 1]["name"] == "JMP"
+
+
+@pytest.mark.parametrize(
+    "compiler", [c for c in COMPILERS if c.family == "luajit"], indirect=True, ids=lambda c: c.name
+)
+def test_close_transfer_is_not_a_plain_skip(compiler: Compiler) -> None:
+    raw = compiler.compile(
+        "return function(a,b,c) if a then if b then local x=10; "
+        "keep(function() return x end) else end else mark() end; return c end"
+    )
+    result = reconstruct(raw)
+    result.require_strict()
+    assert result.source_map
+    code = listing(raw)["functions"][1]["instructions"]
+    assert any(op["name"] == "UCLO" for op in code)
+    for row in result.source_map["lines"]:
+        if row["kind"] == "empty":
+            assert code[row["pc"] - 1]["name"] == "JMP"
+
+
+@pytest.mark.parametrize(
     "compiler", [c for c in COMPILERS if c.family == "luajit"], indirect=True, ids=lambda c: c.name
 )
 @pytest.mark.parametrize(
@@ -495,6 +550,20 @@ def test_conditional_fields_between_list_batches(compiler: Compiler) -> None:
         t[key],key=results()
         print(t.early,t.late,key)
         """,
+        """
+        local function seen(i,x) print(i,x); return x end
+        local function test(a,b,c)
+          if (seen(1,a) or seen(2,b)) and (seen(3,c) or seen(4,a)) then
+          else print("miss") end
+          local result
+          if seen(5,a) then result=false else result=true end
+          local n=0
+          repeat n=n+1 until n==2 or (seen(6,a) and (seen(7,b) or seen(8,c)))
+          while true do n=n+1; if seen(9,n>3) then break end end
+          print(result,n)
+        end
+        test(false,nil,0); test(true,false,""); test(nil,true,false)
+        """,
     ],
     ids=[
         "upvalue-base",
@@ -520,6 +589,7 @@ def test_conditional_fields_between_list_batches(compiler: Compiler) -> None:
         "interleaved-stores",
         "saved-scalar-reads",
         "address-before-results",
+        "branch-effects",
     ],
 )
 def test_binding_behavior(compiler: Compiler, source: str) -> None:

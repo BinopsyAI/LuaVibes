@@ -946,6 +946,8 @@ def _reconstruct(
             allocate=names.allocate,
             native_pcs=p.native_pcs,
             loop_hints=p.loop_hints,
+            preserve_branches=lift.folder.register_windows or version in ("5.4", "5.5"),
+            jump_bases=p.jit_jump_bases if lift.folder.jit else None,
             rotated_while=version == "5.0" or p.stack_version in ("3.1", "3.2"),
         )
         items = struct.run()
