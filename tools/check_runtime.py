@@ -1,0 +1,407 @@
+#!/usr/bin/env python3
+"""Compare Lua bytecode with recovered source in a disposable KVM guest.
+
+This opt-in development tool is separate from LuaVibes' static CLI and verifier.
+The only input to the host compiler is the repository's trusted guest init code.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+from collections import Counter
+from contextlib import redirect_stdout
+from pathlib import Path
+from typing import Any
+
+from targets import ROOT, digest
+
+sys.path.insert(0, str(ROOT / "src"))
+from runtime_compare import (
+    SUBSTITUTES,
+    Input,
+    Pair,
+    compare,
+    execute_pairs,
+    failure_steps,
+    fingerprint,
+    outcome,
+    packet,
+    prepare,
+    recompile,
+)
+from runtime_coverage import line_report
+from runtime_engines import HISTORICAL, PROFILES, engine_path, prepare_engines
+from runtime_vm import DRIVER, INIT, KERNEL, MAX_BATCH, MAX_INPUT, Reply, prepare_vm
+
+from luavibes import __version__, load
+from luavibes.errors import LuaError
+
+RUNTIME_ERRORS = (
+    OSError,
+    ValueError,
+    OverflowError,
+    RecursionError,
+    LuaError,
+    subprocess.SubprocessError,
+)
+MAX_VECTORS = 4096
+MAX_CASE_BYTES = 64 * 1024 * 1024
+
+
+def read_regular(path: Path, limit: int) -> bytes:
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NOCTTY)
+    with os.fdopen(fd, "rb") as f:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= limit:
+            raise ValueError("expected a nonempty regular file within the size limit")
+        data = f.read(limit + 1)
+        if len(data) != info.st_size:
+            raise ValueError("input size changed while reading")
+        return data
+
+
+def _object(fields: list[tuple[str, Any]]) -> Any:
+    obj = dict(fields)
+    if len(obj) != len(fields):
+        raise ValueError("duplicate JSON key")
+    if set(obj) == {"$input"}:
+        kind = obj["$input"]
+        choices = {t.name.lower().replace("_", "-"): t for t in Input}
+        if not isinstance(kind, str) or kind not in choices:
+            raise ValueError("unknown synthetic input")
+        return choices[kind]
+    if set(obj) == {"$bytes"}:
+        if not isinstance(obj["$bytes"], str):
+            raise ValueError("expected a hexadecimal byte string")
+        return bytes.fromhex(obj["$bytes"])
+    return obj
+
+
+def read_vectors(data: bytes) -> list[dict[str, Any]]:
+    inputs = json.loads(data, object_pairs_hook=_object)
+    if not isinstance(inputs, list) or not 1 <= len(inputs) <= MAX_VECTORS:
+        raise ValueError("expected 1 to 4096 input vectors")
+    vectors = []
+    for item in inputs:
+        if isinstance(item, list):
+            item = {"args": item}
+        if not isinstance(item, dict) or set(item) - {"args", "captures", "calls"}:
+            raise ValueError("expected an argument list or an object with args, captures and calls")
+        args = item.get("args")
+        captures = item.get("captures", [])
+        calls = item.get("calls", 1)
+        if not isinstance(args, list) or not isinstance(captures, list):
+            raise ValueError("args and captures must be arrays")
+        if type(calls) is not int or not 1 <= calls <= 4:
+            raise ValueError("calls must be an integer from 1 through 4")
+        vectors.append(dict(args=args, captures=captures, calls=calls))
+    return vectors
+
+
+def assessment(samples: list[tuple[Reply, Reply]]) -> dict[str, Any]:
+    """Keep the individual observations. Never turn a failed comparison into a pass."""
+    if not samples:
+        raise ValueError("no observations")
+    left, right = zip(*samples, strict=True)
+    verdicts = [compare(a, b) for a, b in samples]
+    a, b = samples[0]
+    grade = verdicts[0]
+    reason = None
+    if len(set(left)) != 1 or len(set(right)) != 1:
+        grade = "inconclusive"
+        reason = "unstable-observations"
+    elif grade == "inconclusive":
+        if outcome(a) == outcome(b) == "error":
+            reason = "both-raised"
+        elif "opaque" in (outcome(a), outcome(b)):
+            reason = "unobserved-callback"
+        else:
+            reason = "incomplete-observation"
+    elif grade == "behavior-mismatch":
+        if outcome(a) == outcome(b) == "error":
+            reason = "effects-before-error"
+        elif "error" in (outcome(a), outcome(b)):
+            reason = "one-sided-error"
+        elif "opaque" in (outcome(a), outcome(b)):
+            reason = "different-visible-fields"
+        else:
+            reason = "return-or-state"
+    elif grade == "timeout":
+        reason = "execution-limit"
+    elif grade == "unsupported":
+        if "output-limit" in (outcome(a), outcome(b)):
+            reason = "observation-limit"
+        else:
+            reason = (
+                "blocked-dependency"
+                if "blocked" in (outcome(a), outcome(b))
+                else "unsupported-value"
+            )
+
+    def observations(side: tuple[Reply, ...]) -> list[dict[str, Any]]:
+        values = []
+        for r in side:
+            item: dict[str, Any] = dict(
+                status=outcome(r), exit_status=r.status, sha256=fingerprint(r)
+            )
+            if outcome(r) in ("ok", "opaque"):
+                steps = r.output.partition(b"|")[2].split(b";")
+            elif (failed := failure_steps(r)) is not None:
+                steps = failed[0]
+                item["failed_call"] = len(steps) + 1
+            else:
+                steps = []
+            if steps:
+                item["return_counts"] = [
+                    int(m[1]) for step in steps if (m := re.match(rb"([0-9]{1,3}):", step))
+                ]
+            if outcome(r) == "error":
+                item["error_kind"] = r.output[6:].partition(b"|")[0].decode("ascii", "replace")[:20]
+            values.append(item)
+        return values
+
+    return dict(
+        grade=grade, reason=reason, original=observations(left), reconstructed=observations(right)
+    )
+
+
+def check_transport(profile: str) -> None:
+    """Use a negative control for return arity, a side-effect trap and a loop budget."""
+
+    def code(text: bytes) -> bytes:
+        return packet("S", b"return function() " + text + b" end", [])
+
+    nil = code(b"return nil")
+    deny = code(b"return os.time()")
+    spin = code(b"while true do end")
+    rows = execute_pairs(profile, [(nil, nil), (nil, code(b"return")), (deny, deny), (spin, spin)])
+    if [compare(*row) for row in rows] != [
+        "behavior-match",
+        "behavior-mismatch",
+        "unsupported",
+        "timeout",
+    ] or any(outcome(s) != "blocked" for s in rows[2]):
+        raise ValueError("guest self-test did not match expected observations")
+
+
+def evaluate(
+    pair: Pair,
+    vectors: list[dict[str, Any]],
+    *,
+    samples: int = 3,
+    libraries: bool = False,
+    substitutes: str | None = None,
+) -> dict[str, Any]:
+    if not 2 <= samples <= 8:
+        raise ValueError("samples must be between 2 and 8")
+    if not 1 <= len(vectors) <= MAX_VECTORS:
+        raise ValueError("invalid number of input vectors")
+    batch = []
+    size = 0
+    for row in vectors:
+        item = pair.packets(
+            row["args"],
+            captures=row["captures"],
+            repeats=row["calls"],
+            libraries=libraries,
+            substitutes=substitutes,
+        )
+        size += sum(map(len, item))
+        if size > MAX_CASE_BYTES:
+            raise ValueError("test plan too large, divide it into smaller plans")
+        batch.append(item)
+    check_transport(pair.profile)
+    # Run rounds in separate VMs. Alternate the sides to detect state and order dependence.
+    # Discard the raw replies of each block before reading the next. A short
+    # program can generate much more output than its input plan occupies.
+    results = []
+    width = MAX_BATCH // 2
+    for start in range(0, len(batch), width):
+        block = batch[start : start + width]
+        rounds = []
+        for i in range(samples):
+            if i % 2:
+                result = execute_pairs(pair.profile, [(b, a) for a, b in block])
+                rounds.append([(a, b) for b, a in result])
+            else:
+                rounds.append(execute_pairs(pair.profile, block))
+        for index, pairs in enumerate(zip(*rounds, strict=True), start):
+            results.append(dict(index=index, **assessment(list(pairs))))
+    totals = Counter(r["grade"] for r in results)
+    grade = (
+        "behavior-mismatch"
+        if totals["behavior-mismatch"]
+        else "behavior-match"
+        if totals["behavior-match"] == len(results)
+        else results[0]["grade"]
+        if len(totals) == 1
+        else "inconclusive"
+    )
+    return dict(
+        grade=grade,
+        counts=dict(totals),
+        vectors=results,
+        rounds=samples,
+        libraries=libraries,
+        substitutes=substitutes,
+        module=pair.module,
+        profile=pair.profile,
+        synthetic_captures=pair.capture_count,
+    )
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    sub = ap.add_subparsers(dest="command", required=True)
+    setup = sub.add_parser("prepare", help="build the guest from pinned inputs")
+    setup.add_argument("profiles", nargs="+", choices=PROFILES)
+    setup.add_argument(
+        "--fetch",
+        action="store_true",
+        help="allow downloading the pinned kernel, toolchain and interpreter sources",
+    )
+    test = sub.add_parser("self-test", help="check guest behavior with synthetic controls")
+    test.add_argument("profiles", nargs="+", choices=PROFILES)
+    run = sub.add_parser("run", help="run one explicitly selected function or module")
+    run.add_argument("chunk", type=Path)
+    target = run.add_mutually_exclusive_group(required=True)
+    target.add_argument("-f", "--function", help="nested path, for example main.0")
+    target.add_argument("--module", action="store_true", help="run the top level in isolation")
+    run.add_argument("--inputs", required=True, type=Path, help="JSON list of argument vectors")
+    run.add_argument(
+        "--libraries", action="store_true", help="offer the guest's limited computational libraries"
+    )
+    run.add_argument(
+        "--substitutes",
+        choices=SUBSTITUTES,
+        help="replace unresolved dependencies with inert recorders and choose their synthetic result",
+    )
+    run.add_argument("--samples", type=int, default=3, metavar="N")
+    run.add_argument(
+        "--line-events",
+        action="store_true",
+        help="annotate disassembly with position events from a separately validated replay",
+    )
+    run.add_argument(
+        "--dump-replay",
+        action="store_true",
+        help="also compare the recovered program after a guest dump and reload",
+    )
+    run.add_argument(
+        "--dump-writer",
+        choices=sorted(HISTORICAL),
+        help="select a compatible historical writer and enable --dump-replay",
+    )
+    run.add_argument("--infer-names", action="store_true")
+    run.add_argument("--no-patterns", action="store_true")
+    args = ap.parse_args()
+    try:
+        if args.command == "prepare":
+            with redirect_stdout(sys.stderr):
+                prepare_vm(offline=not args.fetch)
+                prepare_engines(args.profiles, offline=not args.fetch)
+            print(
+                json.dumps(
+                    {"kernel": digest(KERNEL), "init": digest(INIT), "profiles": args.profiles}
+                )
+            )
+            return 0
+        if args.command == "self-test":
+            for profile in args.profiles:
+                check_transport(profile)
+            print(json.dumps({"passed": args.profiles}))
+            return 0
+        inputs = read_regular(args.inputs, MAX_INPUT)
+        vectors = read_vectors(inputs)
+        raw = read_regular(args.chunk, MAX_INPUT)
+        path = "main" if args.module else args.function
+        pair = prepare(
+            raw,
+            path,
+            module=args.module,
+            allow_captures=any(v["captures"] for v in vectors),
+            infer_names=args.infer_names,
+            use_patterns=not args.no_patterns,
+        )
+        result = evaluate(
+            pair,
+            vectors,
+            samples=args.samples,
+            libraries=args.libraries,
+            substitutes=args.substitutes,
+        )
+
+        chunk = load(raw)
+        result.update(
+            schema="luavibes.runtime.v1",
+            version=__version__,
+            function=path,
+            chunk_sha256=chunk.sha256,
+            source_sha256=hashlib.sha256(pair.source).hexdigest(),
+            original_sha256=hashlib.sha256(pair.original).hexdigest(),
+            inputs_sha256=hashlib.sha256(inputs).hexdigest(),
+            guest=dict(
+                transport="qemu-kvm",
+                kernel=digest(KERNEL),
+                init=digest(INIT),
+                engine=digest(engine_path(pair.profile)),
+                driver=digest(DRIVER),
+            ),
+        )
+        failed: dict[str, str] = {}
+        if args.dump_replay or args.dump_writer:
+            try:
+                compiled = recompile(pair, args.dump_writer)
+                replay = evaluate(
+                    compiled,
+                    vectors,
+                    samples=args.samples,
+                    libraries=args.libraries,
+                    substitutes=args.substitutes,
+                )
+                replay.update(
+                    writer=args.dump_writer or pair.profile,
+                    writer_sha256=digest(engine_path(args.dump_writer or pair.profile)),
+                    dump_sha256=hashlib.sha256(compiled.source).hexdigest(),
+                )
+                result["dump_replay"] = replay
+            except RUNTIME_ERRORS as exc:
+                failed["dump_replay"] = type(exc).__name__
+                print(f"check_runtime: dump_replay: {exc}", file=sys.stderr)
+        if args.line_events:
+            try:
+                result["line_events"] = line_report(
+                    chunk,
+                    path,
+                    pair,
+                    vectors,
+                    result,
+                    infer_names=args.infer_names,
+                    use_patterns=not args.no_patterns,
+                )
+            except RUNTIME_ERRORS as exc:
+                failed["line_events"] = type(exc).__name__
+                print(f"check_runtime: line_events: {exc}", file=sys.stderr)
+        if failed:
+            result["incomplete_checks"] = failed
+        print(json.dumps(result, ensure_ascii=True, sort_keys=True, indent=2))
+        grades = {result["grade"]}
+        if "dump_replay" in result:
+            grades.add(result["dump_replay"]["grade"])
+        if "behavior-mismatch" in grades:
+            return 1
+        return 0 if not failed and grades == {"behavior-match"} else 2
+    except RUNTIME_ERRORS as exc:
+        print(f"check_runtime: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

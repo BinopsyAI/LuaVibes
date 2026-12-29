@@ -1,0 +1,355 @@
+"""Pair an original function with its reconstruction without starting its parent."""
+
+from __future__ import annotations
+
+import hashlib
+import math
+import struct
+from dataclasses import dataclass, replace
+from enum import Enum
+from typing import Any
+
+from runtime_engines import HISTORICAL
+from runtime_extract import Extractor
+from runtime_vm import MAX_BATCH, MAX_INPUT, MAX_PACKET, Reply, run_guest
+
+from luavibes import load, reconstruct
+from luavibes.chunk import Chunk
+from luavibes.errors import LuaError
+from luavibes.inspection.selection import resolve
+from luavibes.jit.reader import BITOPS, FFI, FR2
+
+
+def engine(chunk: Chunk) -> str:
+    h = chunk.header
+    if h.endian != "little" or h.integral or h.instruction_size != 4:
+        raise LuaError("unsupported test ABI")
+    if chunk.is_jit and not h.dump_flags & (BITOPS | FFI):
+        if chunk.version == "LuaJIT 2.0":
+            return "luajit-v2.0"
+        if chunk.version == "LuaJIT 2.1":
+            return "luajit-v2.1" if h.dump_flags & FR2 else "luajit-fr1"
+    if chunk.version in ("5.4", "5.5") and (h.integer_size, h.number_size) == (8, 8):
+        return "lua" + chunk.version.replace(".", "")
+    if h.size_t == 8 and h.int_size == 4 and h.number_size == 8:
+        if chunk.version == "5.2":
+            return "lua52"
+        if chunk.version == "5.3" and h.integer_size == 8:
+            return "lua53"
+    if chunk.version == "5.1" and h.int_size == 4:
+        if h.variant == "standard" and h.number_size == 8 and h.size_t in (4, 8):
+            return "lua51-st32" if h.size_t == 4 else "lua51"
+        if h.size_t == 4 and h.variant in ("lnum32", "lnum64") and h.number_size == 8:
+            return h.variant
+        if h.size_t == 4 and h.variant == "lnum32" and h.number_size == 4:
+            return "lnum32-float"
+    raise LuaError("no matching isolated interpreter")
+
+
+SUBSTITUTES = ("nil", "false", "true", "one", "object")
+
+
+class Input(Enum):
+    """Synthetic inputs with no host backing. Each callback records its calls."""
+
+    ENVIRONMENT = "e"
+    RETURN_NIL = "h0"
+    RETURN_TRUE = "h1"
+    RETURN_FALSE = "h2"
+    RETURN_FIRST = "h3"
+    RETURN_MULTIPLE = "h4"
+    RETURN_ONE = "h5"
+
+
+def value(v: Any, depth: int = 0, seen: dict[int, int] | None = None) -> bytes:
+    if depth >= 9:
+        raise ValueError("test input too deep")
+    if isinstance(v, Input):
+        return v.value.encode("ascii") + b"\n"
+    if v is None:
+        return b"n\n"
+    if isinstance(v, bool):
+        return b"t\n" if v else b"f\n"
+    if type(v) in (int, float):
+        if not math.isfinite(v) or abs(v) > 2**53:
+            raise ValueError("unsupported input number")
+        return b"d" + str(v).encode("ascii") + b"\n"
+    if isinstance(v, str):
+        v = v.encode("utf8")
+    if isinstance(v, bytes) and len(v) <= 8192:
+        return b"s" + v.hex().encode("ascii") + b"\n"
+    if isinstance(v, (list, dict)) and len(v) <= 256:
+        if seen is None:
+            seen = {}
+        if id(v) in seen:
+            return f"r{seen[id(v)]}\n".encode("ascii")
+        seen[id(v)] = len(seen) + 1
+        buf = bytearray(f"m{len(v)}\n".encode("ascii"))
+        keys = set()
+        for k, item in v.items() if isinstance(v, dict) else enumerate(v, 1):
+            if not isinstance(k, (bytes, str, int, bool)):
+                raise ValueError("unsupported input key")
+            key = value(k, depth + 1, seen)
+            if key in keys:
+                raise ValueError("duplicate encoded table key")
+            keys.add(key)
+            buf.extend(key)
+            buf.extend(value(item, depth + 1, seen))
+            if len(buf) > MAX_PACKET:
+                raise ValueError("oversize test table")
+        return bytes(buf)
+    raise ValueError("unsupported input type")
+
+
+def packet(
+    mode: str,
+    body: bytes,
+    params: list[Any],
+    *,
+    captures: list[Any] | None = None,
+    wide: bool = False,
+    repeats: int = 1,
+    libraries: bool = False,
+    substitutes: str | None = None,
+) -> bytes:
+    if (
+        mode not in ("B", "S", "M", "T", "C", "R")
+        or not 0 < len(body) <= MAX_PACKET
+        or len(params) > 64
+    ):
+        raise ValueError("invalid differential test input")
+    if (mode in ("B", "M", "R")) != body.startswith(b"\x1b"):
+        raise ValueError("wrong test encoding")
+    header = f"{mode}\n{len(body)}\n".encode("ascii")
+    buf = bytearray(header + body + f"{len(params)}\n".encode("ascii"))
+    if len(buf) > MAX_PACKET:
+        raise ValueError("oversize test input")
+    seen: dict[int, int] = {}
+    for arg in params:
+        buf.extend(value(arg, seen=seen))
+        if len(buf) > MAX_PACKET:
+            raise ValueError("oversize test input")
+    bindings = captures or []
+    if (
+        len(bindings) > 255
+        or not 1 <= repeats <= 4
+        or (mode in ("M", "T") and (bindings or repeats != 1))
+    ):
+        raise ValueError("invalid capture or repeat count")
+    if bindings or repeats != 1 or libraries or wide or substitutes is not None:
+        buf.extend(f"O {len(bindings)} {repeats} {int(libraries)} {int(wide)}\n".encode("ascii"))
+        for binding in bindings:
+            buf.extend(value(binding, seen=seen))
+            if len(buf) > MAX_PACKET:
+                raise ValueError("oversize captures")
+    if substitutes is not None:
+        if substitutes not in SUBSTITUTES:
+            raise ValueError("unknown substitute behavior")
+        buf.extend(f"D{SUBSTITUTES.index(substitutes)}\n".encode("ascii"))
+    if len(buf) > MAX_PACKET:
+        raise ValueError("oversize test input")
+    return bytes(buf)
+
+
+@dataclass(frozen=True, slots=True)
+class Pair:
+    profile: str
+    original: bytes
+    source: bytes
+
+    capture_count: int = 0
+    capture_table: bool = False
+    module: bool = False
+    serialized: bool = False
+
+    def packets(
+        self,
+        args: list[Any],
+        *,
+        captures: list[Any] | None = None,
+        repeats: int = 1,
+        libraries: bool = False,
+        substitutes: str | None = None,
+    ) -> tuple[bytes, bytes]:
+        if len(captures or []) != self.capture_count:
+            raise ValueError("supply one synthetic value per upvalue")
+
+        def make(mode: str, body: bytes) -> bytes:
+            return packet(
+                mode,
+                body,
+                args,
+                captures=captures,
+                wide=self.capture_table,
+                repeats=repeats,
+                libraries=libraries,
+                substitutes=substitutes,
+            )
+
+        if self.module:
+            return make("M", self.original), make("M" if self.serialized else "T", self.source)
+        return make("B", self.original), make("R" if self.serialized else "S", self.source)
+
+
+def recompile(pair: Pair, writer: str | None = None) -> Pair:
+    """Compile the recovered text in a guest, keeping the execution engine fixed."""
+    if pair.serialized:
+        raise ValueError("expected a source pair")
+    selected = writer or pair.profile
+    if selected != pair.profile:
+        variant = HISTORICAL.get(selected)
+        if not variant:
+            raise ValueError("unknown historical writer")
+        history, fr2 = variant
+        if history.dump_revision == 1:
+            expected = "luajit-v2.0"
+        else:
+            expected = "luajit-v2.1" if fr2 else "luajit-fr1"
+        if expected != pair.profile:
+            raise ValueError("writer does not match the dump version and frame layout")
+    reply = run_guest(selected, [packet("C", pair.source, [])])[0]
+    if reply.status or not reply.output.startswith(b"\x1b"):
+        raise ValueError("the guest could not produce a bounded dump of this source")
+    stored = load(reply.output)
+    if stored.length != len(reply.output) or engine(stored) != pair.profile:
+        raise ValueError("guest returned an incompatible dump")
+    return replace(pair, source=reply.output, serialized=True)
+
+
+def prepare(
+    data: bytes | Extractor,
+    function: str,
+    *,
+    infer_names: bool = False,
+    use_patterns: bool = True,
+    allow_captures: bool = False,
+    module: bool = False,
+) -> Pair:
+    """Select one leaf/subtree, or explicitly opt in to module initialization."""
+    extractor = data if isinstance(data, Extractor) else Extractor(data)
+    c = extractor.chunk
+    path, p = resolve(c, function)
+    if (path == "main") != module:
+        raise LuaError("module execution must be explicitly requested for the root only")
+    if module:
+        # For 5.2+ the VM supplies the main chunk's environment. Never
+        # silently bind arbitrary user upvalues to the host environment.
+        if len(p.upvalues) > int(not c.is_jit and c.version >= "5.2") or p.params:
+            raise LuaError("root is not a self-contained module")
+    elif p.upvalues and not allow_captures:
+        raise LuaError("the selected function has external captures")
+    profile = engine(c)
+    original = extractor.extract(path, allow_captures=allow_captures or module)
+    if c.header.variant == "compact54-le":
+        # Restore the two ABI check numbers expected by stock Lua 5.4.
+        # The executable function and the upvalue count stay untouched.
+        original = original[:15] + struct.pack("<qd", 0x5678, 370.5) + original[16:]
+        unpacked = load(original)
+        if (
+            unpacked.length != len(original)
+            or unpacked.header.variant != "standard"
+            or unpacked.main.code != p.code
+        ):
+            raise LuaError("could not normalize compact 5.4 header")
+    r = reconstruct(
+        c,
+        function=None if module else path,
+        strict=True,
+        source_map=False,
+        infer_names=infer_names,
+        use_patterns=use_patterns,
+    )
+    count = 0 if module else len(p.upvalues)
+    if (not r.capture_table and len(r.captures) != count) or (r.capture_table and not count):
+        raise LuaError("capture layout differs from the selected prototype")
+    return Pair(profile, original, (r.source + "\n").encode(), count, r.capture_table, module)
+
+
+def outcome(r: Reply) -> str:
+    if r.status in (152, 301):
+        return "timeout"
+    if r.status == 302:
+        return "output-limit"
+    if r.status:
+        return "worker-error"
+    status, sep, _ = r.output.partition(b"|")
+    if status == b"ok" and sep:
+        return "ok"
+    if status == b"error" and sep:
+        return "error"
+    if status == b"opaque" and sep:
+        return "opaque"
+    if r.output == b"blocked":
+        return "blocked"
+    if r.output == b"limit":
+        return "timeout"
+    if r.output == b"unsupported":
+        return "unsupported"
+    return "invalid"
+
+
+def failure_steps(reply: Reply) -> tuple[list[bytes], bytes] | None:
+    """Return completed calls and effects of the failing call, if recorded."""
+    fields = reply.output.split(b"|", 2)
+    if len(fields) != 3 or fields[0] != b"error" or not fields[2]:
+        return None
+    # User strings are hex encoded. Only the driver emits delimiters.
+    *completed, effects = fields[2].split(b";")
+    return completed, effects
+
+
+def compare(left: Reply, right: Reply) -> str:
+    a, b = outcome(left), outcome(right)
+    if a == "ok" and b == "ok":
+        return "behavior-match" if left.output == right.output else "behavior-mismatch"
+    returned = ("ok", "opaque")
+    if (a in returned and b == "error") or (b in returned and a == "error"):
+        return "behavior-mismatch"
+    if a == b == "error":
+        # Exceptions alone are inconclusive. A caller can still observe
+        # distinct argument mutations or callback traces before the error.
+        prior, after = failure_steps(left), failure_steps(right)
+        if prior is not None and after is not None:
+            if prior[0] != after[0]:
+                return "behavior-mismatch"
+            if b"?" not in (prior[1], after[1]) and prior[1] != after[1]:
+                return "behavior-mismatch"
+    if (
+        a in returned
+        and b in returned
+        and left.output.partition(b"|")[2] != right.output.partition(b"|")[2]
+    ):
+        # An omitted callback body precludes an equality claim. Other
+        # fields in the deterministic projection can still disagree.
+        return "behavior-mismatch"
+    if "timeout" in (a, b):
+        return "timeout"
+    if "unsupported" in (a, b) or "blocked" in (a, b) or "output-limit" in (a, b):
+        return "unsupported"
+    return "inconclusive"
+
+
+def fingerprint(r: Reply) -> str:
+    return hashlib.sha256(str(r.status).encode() + b"\0" + r.output).hexdigest()
+
+
+def execute_pairs(profile: str, packets: list[tuple[bytes, bytes]]) -> list[tuple[Reply, Reply]]:
+    result: list[tuple[Reply, Reply]] = []
+    batch: list[bytes] = []
+
+    def flush() -> None:
+        if not batch:
+            return
+        replies = run_guest(profile, batch)
+        result.extend(zip(replies[::2], replies[1::2], strict=True))
+        batch.clear()
+
+    size = 0
+    for a, b in packets:
+        if len(batch) + 2 > MAX_BATCH or size + len(a) + len(b) > MAX_INPUT:
+            flush()
+            size = 0
+        batch.extend([a, b])
+        size += len(a) + len(b)
+    flush()
+    return result

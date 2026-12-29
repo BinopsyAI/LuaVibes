@@ -36,7 +36,7 @@ from luavibes import assemble, assembly, scan
 data = Path("tests/fixtures/containers/sample.so").read_bytes()
 for item in scan(data):
     text = assembly(data, offset=item.offset)
-    assert assemble(text) == data[item.offset:item.offset + item.length]
+    assert assemble(text) == data[item.offset : item.offset + item.length]
 ```
 
 ## Reading a listing

@@ -1,0 +1,446 @@
+-- Trusted comparison driver. Only the disposable guest invokes this file.
+-- Each process handles one side of one input. No Lua value crosses directly.
+local read, write = io.read, io.write
+local hook, unpack = debug.sethook, table.unpack or unpack
+local format, byte, char = string.format, string.byte, string.char
+local mode = read("*l")
+local dump = string.dump
+local trace = mode=="I" or mode=="N"
+if trace then mode=mode=="I" and "B" or "M" end
+local size = tonumber(read("*l"))
+assert(size and size >= 1 and size <= 1048576)
+local body = assert(read(size))
+assert(#body == size)
+if jit then assert(not jit.status()) end
+
+local denied, exhausted, unsupported = {}, {}, {}
+local blocked = false
+local dependency, opaque, anonymous = nil, false, 0
+local env, mocks = {}, {}
+local events = {n=0}
+local function deny()
+  blocked = true
+  error(denied, 0)
+end
+local function limit()
+  hook()
+  error(exhausted, 0)
+end
+local function pack(...)
+  return {n=select("#", ...), ...}
+end
+local function hex(s)
+  if #s > 8192 then error(unsupported, 0) end
+  return (s:gsub(".", function(c) return format("%02x", byte(c)) end))
+end
+local function scalar(v)
+  local k = type(v)
+  if k == "nil" then return "n" end
+  if k == "boolean" then return v and "t" or "f" end
+  if k == "string" then return "s" .. hex(v) end
+  if k == "number" then
+    if v ~= v then return "d" .. format("%.17g",v) end
+    if v == math.huge then return "dinf" end
+    if v == -math.huge then return "d-inf" end
+    -- LNUM lacks math.type. Subtracting a finite value from itself
+    -- gives zero of its own kind. Negating it gives integer zero or
+    -- floating negative zero, with opposite signs for the reciprocal.
+    -- Avoid converting a wide LNUM integer through a float formatter.
+    if (math.type and math.type(v) == "integer") or
+       (not math.type and not jit and 1 / -(v-v) == math.huge) then
+      return "i" .. tostring(v)
+    end
+    return "d" .. format("%.17g", v)
+  end
+  error(unsupported, 0)
+end
+
+-- Deterministic ordering, including shared and cyclic tables. A key of an
+-- unsupported type cannot silently disappear from a successful comparison.
+-- Local references delimit each snapshot. Persistent identities let
+-- a later callback distinguish the same argument from a fresh copy.
+local identity, next_id = setmetatable({}, {__mode="k"}), 0
+local function encode(nodes)
+  local known, count = {}, 0
+  local function value(v, depth)
+    count = count + 1
+    if depth > 12 or count > 2048 then error(unsupported, 0) end
+    if v == env then return "environment" end
+    local category = type(v)
+    if (category=="function" or category=="table") and mocks[v] then return mocks[v] end
+    -- A dependency may retain a callback, or a module may export it.
+    -- Shapes alone are insufficient to label the run a behavioral match.
+    if category=="function" and dependency then
+      opaque=true
+      anonymous=anonymous+1
+      mocks[v]="opaque"..anonymous
+      return mocks[v]
+    end
+    if type(v) ~= "table" then return scalar(v) end
+    if known[v] then return "@" .. known[v] end
+    if getmetatable(v) ~= nil then error(unsupported, 0) end
+    if not identity[v] then
+      next_id = next_id + 1
+      identity[v] = next_id
+    end
+    known[v] = identity[v]
+    local keys, order = {}, {}
+    for k in next,v do
+      if #keys >= 512 then error(unsupported,0) end
+      local s = scalar(k)
+      if order[s] ~= nil then error(unsupported,0) end
+      keys[#keys+1] = s
+      order[s] = k
+    end
+    table.sort(keys)
+    local fields = {}
+    for _,s in ipairs(keys) do
+      fields[#fields+1] = s .. "=" .. value(rawget(v, order[s]), depth + 1)
+    end
+    -- Sparse tables with identical contents may have different borders.
+    return "{" .. known[v] .. "#" .. #v .. ":" .. table.concat(fields,",") .. "}"
+  end
+  local out = {}
+  for j,items in ipairs(nodes) do
+    local a = {}
+    if items.n>256 then error(unsupported,0) end
+    for i=1,items.n do a[i] = value(items[i],0) end
+    out[j] = items.n .. ":" .. table.concat(a,",")
+  end
+  local text = table.concat(out, "|")
+  if #text > 245760 then error(unsupported,0) end
+  return text
+end
+
+-- Inputs are typed data, never interpolated into the source.
+-- A callback has a unique identity and a predetermined result. Snapshot
+-- its argument values immediately, before the caller can mutate a table.
+local callback_id = 0
+local function callback(kind)
+  callback_id = callback_id+1
+  local name = "c" .. callback_id
+  local function invoke(...)
+    if events.n>=64 then error(unsupported,0) end
+    local args=pack(...)
+    events.n=events.n+1
+    events[events.n]=name .. ":" .. encode({args})
+    if kind==0 then return nil end
+    if kind==1 then return true end
+    if kind==2 then return false end
+    if kind==3 then return args[1] end
+    if kind==4 then return args[1],nil,args.n end
+    if kind==5 then return 1 end
+    error(unsupported,0)
+  end
+  mocks[invoke]=name
+  return invoke
+end
+local retained = {n=0}
+local function take(depth)
+  assert(depth < 10)
+  local token = assert(read("*l"))
+  local tag, data = token:sub(1,1),token:sub(2)
+  if token == "e" then return env end
+  if token:match("^h[0-5]$") then return callback(tonumber(data)) end
+  if token == "n" then return nil end
+  if token == "t" then return true end
+  if token == "f" then return false end
+  if tag == "s" then
+    assert(#data%2 == 0 and not data:find("[^%da-f]"))
+    return (data:gsub("..",function(code) return char(tonumber(code,16)) end))
+  end
+  if tag == "d" then
+    local value = assert(tonumber(data))
+    return value
+  end
+  if tag == "r" then return assert(retained[tonumber(data)]) end
+  if tag == "m" then
+    local n = assert(tonumber(data))
+    assert(n>=0 and n<=256)
+    local t = {}
+    retained.n = retained.n+1
+    retained[retained.n] = t
+    for i=1,n do
+      local key = take(depth+1)
+      t[key] = take(depth+1)
+    end
+    return t
+  end
+  error("unknown test input")
+end
+local n = assert(tonumber(read("*l")))
+assert(n>=0 and n<=64)
+local args = {n=n}
+for i=1,n do args[i]=take(0) end
+local bindings, repeats, libraries, wide = {n=0}, 1, false, false
+local options=read("*l")
+if options then
+  local count, times, libs, table_mode=options:match("^O (%d+) ([1-4]) ([01]) ([01])$")
+  bindings.n = assert(tonumber(count))
+  assert(bindings.n<=255)
+  repeats, libraries, wide=tonumber(times),libs=="1",table_mode=="1"
+  for i=1,bindings.n do bindings[i]=take(0) end
+  local substitute=read("*l")
+  if substitute then
+    dependency=tonumber(assert(substitute:match("^D([0-4])$")))
+    assert(not read(1))
+  end
+end
+
+-- This is an in-guest whitelist, not the isolation boundary. The host
+-- never runs this script. No module loading or external services.
+local allowed, watched = {}, {}
+local function watch(name, t)
+  local original={}
+  for k,v in next,t do original[k]=v end
+  watched[#watched+1]={name=name,live=t,original=original}
+end
+local function subset(lib, names)
+  local result={}
+  for key in names:gmatch("%S+") do result[key]=lib[key] end
+  return result
+end
+if libraries then
+  allowed.type=type
+  allowed.select=select
+  allowed.next=next
+  allowed.pairs=pairs
+  allowed.ipairs=ipairs
+  allowed.unpack=unpack
+  allowed.assert=assert
+  allowed.error=error
+  allowed.tonumber=tonumber
+  allowed.tostring=function(x)
+    if type(x)=="table" or type(x)=="function" then error(unsupported,0) end
+    return tostring(x)
+  end
+  allowed.rawequal=rawequal
+  allowed.rawget=rawget
+  allowed.rawset=function(t,k,v)
+    if t==env or mocks[t] then return deny() end
+    return rawset(t,k,v)
+  end
+  allowed.math=subset(math, "abs acos asin atan atan2 ceil cos cosh deg exp floor fmod frexp huge ldexp log log10 max maxinteger min mininteger modf pi pow rad sin sinh sqrt tan tanh tointeger type ult")
+  allowed.string=subset(string, "byte char find format gmatch gsub len lower match rep reverse sub upper")
+  allowed.table=subset(table,"concat insert maxn move pack remove sort unpack")
+  allowed.bit=bit and subset(bit,"band bnot bor bxor lshift rshift arshift tobit rol ror bswap")
+  for _,name in ipairs({"math","string","table","bit"}) do
+    if allowed[name] then watch(name,allowed[name]) end
+  end
+end
+watch("environment",env)
+-- Do not expose the driver's own libraries through string method lookup.
+string.dump=nil
+-- Optional, deterministic substitutes. Never look up actual libraries
+-- or dispatch an operation based on a name supplied by the input.
+local suppressed = {
+  debug=true, io=true, os=true, jit=true, ffi=true, package=true, coroutine=true,
+  load=true, loadstring=true, dofile=true, loadfile=true, collectgarbage=true,
+  getmetatable=true, setmetatable=true, getfenv=true, setfenv=true, _G=true,
+}
+local function note(event, ...)
+  if events.n>=256 then error(unsupported,0) end
+  events.n=events.n+1
+  events[events.n]=event .. ":" .. encode({pack(...)})
+end
+local next_proxy=0
+local function proxy()
+  if next_proxy>=256 then error(unsupported,0) end
+  next_proxy=next_proxy+1
+  local id="p"..next_proxy
+  local object, fields, written={},{},{}
+  watch(id,object)
+  watch(id..".fields",fields)
+  mocks[object]=id
+  return setmetatable(object,{
+    __index=function(_,key)
+      note(id..".read",key)
+      if not written[key] then
+        fields[key]=proxy()
+        written[key]=true
+      end
+      return fields[key]
+    end,
+    __newindex=function(_,key,v)
+      note(id..".write",key,v)
+      fields[key]=v
+      written[key]=true
+    end,
+    __call=function(_,...)
+      note(id..".call",...)
+      if dependency==0 then return nil end
+      if dependency==1 then return false end
+      if dependency==2 then return true end
+      if dependency==3 then return 1 end
+      return proxy()
+    end,
+  })
+end
+local published, assigned={},{}
+if dependency then
+  watch("published",published)
+  local imports={}
+  allowed.require=function(key)
+    if type(key)~="string" or suppressed[key] then return deny() end
+    note("import",key)
+    if not imports[key] then imports[key]=proxy() end
+    return imports[key]
+  end
+  allowed.module=function(...) note("module",...) end
+  allowed.print=function(...) note("print",...) end
+end
+-- A changed field may itself be an aliased table. Include current values
+-- in the same graph as the results and inputs. Sort before assigning IDs.
+-- Unchanged library functions have no serializable Lua representation.
+local function snapshot(outcome)
+  local rows={}
+  if outcome then rows[1]=outcome end
+  rows[#rows+1]=args
+  if retained.n>0 then rows[#rows+1]=retained end
+  if events.n>0 then rows[#rows+1]=events end
+  local edits={n=1,"writes"}
+  for _,item in ipairs(watched) do
+    local keys,order={},{}
+    local function changed(k)
+      local key=scalar(k)
+      if #keys>=256 or order[key]~=nil then error(unsupported,0) end
+      keys[#keys+1]=key
+      order[key]=k
+    end
+    for k,v in next,item.live do
+      local old=item.original[k]
+      if v~=old or (type(v)=="number" and scalar(v)~=scalar(old)) then changed(k) end
+    end
+    for k in next,item.original do
+      if rawget(item.live,k)==nil then changed(k) end
+    end
+    table.sort(keys)
+    for _,key in ipairs(keys) do
+      if edits.n+3>256 then error(unsupported,0) end
+      local k=order[key]
+      edits[edits.n+1]=item.name
+      edits[edits.n+2]=k
+      edits[edits.n+3]=rawget(item.live,k)
+      edits.n=edits.n+3
+    end
+  end
+  if edits.n>1 then rows[#rows+1]=edits end
+  return encode(rows)
+end
+setmetatable(env,{
+  __index=function(_,k)
+    if assigned[k] then return published[k] end
+    if allowed[k]~=nil then return allowed[k] end
+    if not dependency or suppressed[k] then return deny() end
+    note("lookup",k)
+    published[k]=proxy()
+    assigned[k]=true
+    return published[k]
+  end,
+  __newindex=function(_,k,v)
+    if not dependency or suppressed[k] then return deny() end
+    note("publish",k,v)
+    assigned[k]=true
+    published[k]=v
+  end
+})
+local function build()
+  local is_dump = mode=="B" or mode=="M" or mode=="R"
+  if is_dump ~= (byte(body,1)==27) then error(unsupported,0) end
+  if not (is_dump or mode=="S" or mode=="T" or mode=="C") then error(unsupported,0) end
+  local f
+  if setfenv then
+    f = loadstring(body,"=input")
+    if f then setfenv(f,env) end
+  else
+    f = load(body, "=input", is_dump and "b" or "t", env)
+  end
+  if type(f)~="function" then error(unsupported,0) end
+  if mode=="C" then return f end
+  if mode=="T" or mode=="M" then
+    if bindings.n~=0 or repeats~=1 then error(unsupported,0) end
+    return f
+  end
+  if mode=="B" then
+    -- Only the trusted driver can use the debug API. Install values in
+    -- the original slot order, with the same object identities as the input.
+    for i=1,bindings.n do
+      if not debug.setupvalue(f,i,bindings[i]) then error(unsupported,0) end
+    end
+    return f
+  end
+  -- A selected child is emitted as a factory with no parameters.
+  local result=pack(f())
+  if result.n~=1 or type(result[1])~="function" then error(unsupported,0) end
+  if bindings.n>0 then
+    if wide then result=pack(result[1](bindings))
+    else result=pack(result[1](unpack(bindings,1,bindings.n))) end
+    if result.n~=1 or type(result[1])~="function" then error(unsupported,0) end
+  end
+  return result[1]
+end
+-- In an instrumented copy only, the selected frame has one debug
+-- line per instruction. Do not attribute descendants or driver events to it.
+local seen, target = {}, nil
+local function line_event(event, line)
+  if event=="count" then limit() end
+  if event=="line" and line>0 and debug.getinfo(2,"f").func==target then
+    seen[line]=true
+  end
+end
+local phase,steps="load",{}
+local function run()
+  hook(limit,"",50000)
+  local f=build()
+  -- Serialize the whole text chunk before running any of its code.
+  -- Dumping a closure after binding it would lose upvalue state.
+  if mode=="C" then return dump(f, true) end
+  for step=1,repeats do
+    phase="call"
+    if trace then
+      target=f
+      hook(line_event,"l",50000)
+    else
+      hook(limit,"",50000)
+    end
+    local outcome=pack(f(unpack(args,1,args.n)))
+    hook()
+    phase="output"
+    steps[step]=snapshot(outcome)
+  end
+  return table.concat(steps,";")
+end
+local ok, result=pcall(run)
+hook()
+if trace then
+  local pcs={}
+  for pc in pairs(seen) do pcs[#pcs+1]=pc end
+  table.sort(pcs)
+  write("pc|",table.concat(pcs,","),"|")
+end
+if blocked or result==denied then write("blocked")
+elseif result==exhausted then write("limit")
+elseif result==unsupported then write("unsupported")
+elseif ok and mode=="C" then write(result)
+elseif ok then write(opaque and "opaque|" or "ok|",result)
+elseif phase=="call" then
+  local kind="other"
+  if type(result)=="string" then
+    -- Match the operation before Lua quotes a local or field name.
+    -- Searching the entire diagnostic can turn a length failure on an
+    -- upvalue named "index" into a misleading indexing failure.
+    local message=result:gsub("^.-:%-?%d+: ","",1)
+    local op=message:match("^attempt to ([%a]+)")
+    if op=="perform" then
+      if message:match("^attempt to perform arithmetic") then kind="arithmetic"
+      elseif message:match("^attempt to perform bitwise") then kind="bitwise" end
+    elseif op=="get" and message:match("^attempt to get length") then kind="length"
+    elseif op=="call" or op=="index" or op=="compare" or op=="concatenate" then kind=op
+    elseif message:match("^attempt to .* by zero$") then kind="zero"
+    elseif message:match("^bad argument #") then kind="argument" end
+  end
+  -- A failed call can still mutate the caller's arguments.
+  local recorded, effects=pcall(snapshot)
+  steps[#steps+1]=recorded and effects or "?"
+  write("error|",kind,"|",table.concat(steps,";"))
+else write("invalid|",phase) end

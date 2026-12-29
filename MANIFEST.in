@@ -10,3 +10,4 @@ include src/luavibes/py.typed
 include src/luavibes/patterns/browser.html src/luavibes/patterns/browser.css src/luavibes/patterns/browser.js
 include src/luavibes/patterns/catalog.json src/luavibes/patterns/programs.json src/luavibes/patterns/rules.json
 include src/luavibes/inspection/explorer.html src/luavibes/inspection/explorer.css src/luavibes/inspection/explorer.js
+include tools/runtime_init.c tools/runtime_guest.lua

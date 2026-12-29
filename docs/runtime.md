@@ -1,0 +1,128 @@
+# Comparing runtime behavior
+
+Use `tools/check_runtime.py` when you have permission to run a Lua dump and want to compare it with the source that LuaVibes recovered. Run this tool from a trusted source checkout. It starts a disposable Linux guest for each batch. The installed `luavibes` command and its `--verify` option remain static.
+
+A successful test means the recorded observations agreed on the supplied inputs. It cannot prove equivalence on inputs or in environments that were never tested. Keep the [compiler comparison](recovery.md#comparison-results) alongside the runtime result. Two functions can return the same values with different instruction sequences.
+
+## First run
+
+Use an unprivileged account on Linux x86-64 with access to KVM. Install `qemu-system-x86_64` with its system firmware and sandbox support, `prlimit`, GNU Make, `patch` and GNU binutils. Use the [Python setup](build.md#set-up-a-checkout) from the build guide. No cross-architecture Python build is necessary.
+
+The following commands prepare a guest and a Lua 5.4 interpreter. Only `prepare --fetch` may download missing inputs. Omit `--fetch` to require the pinned inputs to be cached. Setup verifies downloads before use.
+
+```sh
+python tools/check_runtime.py prepare --fetch lua54
+python tools/check_runtime.py self-test lua54
+```
+
+Try a small program you can check by hand. It returns one result on one branch and three on the other.
+
+```sh
+mkdir -p artifacts/demo
+cat > artifacts/demo/choose.lua <<'LUA'
+return function(flag, value)
+  if flag then return value, nil, false end
+  return nil
+end
+LUA
+artifacts/x86_64/5.4/luac -s -o artifacts/demo/choose.luac artifacts/demo/choose.lua
+printf '%s\n' '[[true, 7], [false, 7], [0, null]]' > artifacts/demo/inputs.json
+python tools/check_runtime.py run artifacts/demo/choose.luac \
+  --function main.0 --inputs artifacts/demo/inputs.json --line-events
+```
+
+In Lua, zero is truthy. Expect return counts of 3, 1 and 3. The JSON includes the number of returned values and a digest of the observed results on each side. Keep reports private when the inputs are private.
+
+## Choosing the code and interpreter
+
+`--function main.0` selects the first nested function. Use `luavibes --functions` to find additional paths. The extractor copies the selected prototype and children from the original dump, strips debug metadata, reparses the new dump and compares its executable fields. Lua 5.1 needs synthetic upvalue names for the guest to initialize a captured function. The guest calls the selected function directly. It does not initialize the parent module.
+
+Use `--module` instead of `--function` only if you intend to run top-level code. The tool compares the original root with the entire recovered program. Module initialization can return a table of callbacks. Comparing table shapes cannot establish what those callbacks do. Select individual children for further tests.
+
+Choose the matching names when running `prepare`. The runner selects the interpreter from the chunk header. It rejects unsupported layouts.
+
+| Dump | Interpreter |
+|---|---|
+| Little-endian stock Lua 5.1–5.5 with native 64-bit host layout | `lua51`, `lua52`, `lua53`, `lua54`, `lua55` |
+| Stock Lua 5.1 with four-byte string sizes | `lua51-st32` |
+| OpenWrt Lua 5.1 with LNUM integers and double precision | `lnum32`, `lnum64` |
+| OpenWrt Lua 5.1 with 32-bit integers and single precision | `lnum32-float` |
+| Compact Lua 5.4 with the known short ABI marker | `lua54` after restoring the header test numbers |
+| Stock LuaJIT 2.0 | `luajit-v2.0` |
+| Stock LuaJIT 2.1, one-slot or two-slot call frames | `luajit-fr1`, `luajit-v2.1` respectively |
+
+The guest uses x86-64 interpreters. Matching the bytecode layout does not recreate a device CPU, its firmware libraries or its hardware. Big-endian dumps, pre-5.1 Lua, Luau and LuaJIT vendor opcodes or FFI-marked dumps are outside this runner's scope.
+
+## Supplying inputs
+
+The input file is a JSON array of 1 to 4,096 test vectors. A vector can be an array of positional arguments or an object with `args`, optional `captures` and optional `calls`. Use explicit `null` for Lua `nil`, including trailing positions. Use finite input numbers with magnitude at most 2⁵³. The selected interpreter determines how it represents those numbers. Nested JSON arrays become one-based tables. Object keys are strings. Use `{"$bytes":"610062"}` for the byte string containing a zero between `a` and `b`.
+
+The chunk and JSON files each have a 16 MiB limit. A vector allows 64 arguments, 255 captures, 8,192 bytes per string and 256 entries per input table. The encoded program and arguments must fit in 1 MiB per side. The paired plan can use 64 MiB before replay. Split a larger plan across files. The runner sizes each batch so even full 256 KiB replies plus framing fit its output budget.
+
+For a function with one captured value, the following input calls it twice in the same Lua state. A separate process starts each new vector and each side of the comparison.
+
+```json
+[
+  {"args": [3], "captures": [10], "calls": 2},
+  {"args": [0], "captures": [false], "calls": 1}
+]
+```
+
+Supply exactly one synthetic value per external upvalue, in the dump's slot order. The runner installs these on the original function and passes the same inputs to the recovered factory. It handles the wide capture table automatically. `calls` is between 1 and 4. Repeated calls share argument objects and closure state. A module takes one call with no explicit captures.
+
+For inputs that represent callbacks, use `{"$input":"return-first"}`, `return-nil`, `return-false`, `return-true`, `return-one` or `return-multiple` in that object. The last form returns the first argument, a nil and the argument count. Each callback records its arguments and order. `{"$input":"environment"}` supplies the restricted test environment, for example to a captured `_ENV`.
+
+By default the test environment blocks external lookups. `--libraries` exposes selected computational primitives and string, table, math and bit operations. `--substitutes nil|false|true|one|object` explicitly models unknown dependencies with inert recorders. Imports return synthetic objects. Calls on them return the chosen value. The runner records lookups, writes and calls. It never resolves vendor packages. Treat these results as evidence about the simulated interaction only. Two matching closure shapes remain inconclusive. A different visible field, a different result type or a one-sided error can still disprove agreement. File access, OS commands and dynamic loading stay unavailable to the test program.
+
+## Reading the results
+
+| Grade | Meaning |
+|---|---|
+| `behavior-match` | The captured return tuples, mutations and recorded effects agreed on each replay. |
+| `behavior-mismatch` | Repeated results disagreed, or only one side raised a runtime error. |
+| `inconclusive` | A side varied between runs, or a partial observation such as two exceptions or opaque callbacks showed no definite difference. |
+| `unsupported` | A dependency was blocked, a value could not be represented or a worker exceeded its response limit (`observation-limit`). |
+| `timeout` | A test hit its instruction or time budget. |
+
+The default is three rounds, alternating which side runs first. Set `--samples` between 2 and 8. Repeated trials can expose unordered table traversal and values containing temporary addresses. LuaVibes preserves the individual digests for review. Results include the arity of every call, type-sensitive scalar values in hashed observations, shared table identity, plain-table length, and mutations to input tables even if a call detached them. A failure preserves prior completed calls and records the one-based `failed_call`. A difference in earlier returns, argument mutations or callback order still counts if both sides later raise errors. The driver also records the final state of mutable library fields and objects retained by the simulated dependencies. Stack locations and diagnostic names are outside the comparison.
+
+Exit status 0 requires all vectors to match. A stable mismatch yields 1. An incomplete result, setup failure or invalid plan yields 2. To test a different reconstruction, use `--infer-names` or `--no-patterns`.
+
+## Comparing source and reloaded bytecode
+
+Add `--dump-replay` to compare the original with a second version of the recovered program. A separate guest compiles the recovered text and serializes it **before** any factory runs or receives captures. The test guest reloads that dump using the same interpreter as the original. This exposes differences between a source compiler's in-memory tables and the tables that survive serialization.
+
+To try an older compatible writer, prepare it alongside the regular engine. For a LuaJIT 2.0 input, for example, run the following commands.
+
+```sh
+python tools/check_runtime.py prepare --fetch luajit-v2.0 luajit-2.0-2024-01-fr1
+python tools/check_runtime.py run example.luac --function main.0 \
+  --inputs cases.json --dump-writer luajit-2.0-2024-01-fr1 --line-events
+```
+
+For LuaJIT 2.1 choose `luajit-2024-01-fr1`, `luajit-2024-01-fr2`, `luajit-beta3-fr1` or `luajit-beta3-fr2` to match the dump's frame mode. `--dump-writer` enables the replay. The top-level `grade` always describes execution directly from source. The separate `dump_replay` section records the writer, hashes and replay grade. A mismatch in either comparison yields exit status 1. Both must match for status 0. If an optional replay or line check fails, the report retains the completed source result and lists the failures in `incomplete_checks`. The exit status is 2 unless a completed comparison found a mismatch.
+
+## Connecting line events to disassembly
+
+`--line-events` makes a separate copy with one-based native program counters as debug lines. LuaVibes verifies the executable fields again, records line events only for the selected frame, and counts events only when every uninstrumented original run finished successfully and the observation digests agree. Errors and opaque exports never contribute to this count. The JSON includes the original instruction offsets, opcode names, available LuaJIT table layout details and [source-map anchors](recovery.md#reading-a-source-map).
+
+Line hooks provide a lower bound on execution. A test and its following jump can produce a single event. Missing events do not prove that an instruction was unreachable. An executed line in one function says nothing about a child that was never called.
+
+## Checking the runner
+
+The [validation setup](validation.md) covers the pinned compiler builds used by the regression fixtures. In that checkout, prepare the additional guest profiles and opt in to the live tests.
+
+```sh
+python tools/check_runtime.py prepare --fetch lua51 lua54 lua55 lnum64 luajit-fr1
+LUAVIBES_TEST_KVM=1 python -m pytest -q tests/regression/test_runtime_*.py
+```
+
+The live fixtures include deliberate disagreements, blocked dependencies, time limits, shared argument graphs and comparisons before and after serialization. The ordinary test run leaves the VM tests disabled.
+
+## Isolation and reproducibility
+
+Treat binary chunks as untrusted. The [Lua manual](https://www.lua.org/manual/5.4/manual.html#pdf-load) and [LuaJIT FAQ](https://luajit.org/faq.html) describe the risks of loading and running untrusted bytecode. Keep the host virtualization software and guest kernel updated. The runner requires hardware acceleration on the [QEMU q35 machine with KVM](https://www.qemu.org/docs/master/system/security.html). It has no host-execution or software-emulation fallback.
+
+Each boot uses a pinned Debian installer kernel, an in-memory filesystem, one CPU and 256 MiB of RAM. There is no virtual network interface, guest disk or host file share. The guest launches each packet in a new unprivileged process with its own input, a read-only working tree, syscall restrictions, CPU and memory limits, and a bounded output pipe. The host accepts framed serial observations. LuaJIT runs with tracing disabled. These controls reduce exposure. They cannot eliminate risks from bugs in the hypervisor, kernel, parser or interpreter.
+
+The kernel hash in `tools/runtime_vm.py` comes from the [Debian 13 installer image checksums](https://deb.debian.org/debian/dists/trixie/main/installer-amd64/20250803+deb13u8/images/SHA256SUMS), verified against the signed archive metadata and [Debian archive keys](https://ftp-master.debian.org/keys.html). No kernel or third-party guest interpreter is bundled with the wheel. Prepare and test tools only in a checkout and cache you trust.

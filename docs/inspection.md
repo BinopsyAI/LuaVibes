@@ -115,8 +115,18 @@ luavibes --compare "$debug" - < "$target"
 ```python
 from pathlib import Path
 from luavibes import (
-    calls, constants, control_flow, difference, disassemble, explorer,
-    functions, graphviz, lifetimes, load, reconstruct, references,
+    calls,
+    constants,
+    control_flow,
+    difference,
+    disassemble,
+    explorer,
+    functions,
+    graphviz,
+    lifetimes,
+    load,
+    reconstruct,
+    references,
 )
 
 c = load("tests/fixtures/chunks/ppc64-5.5-debug.luac")
