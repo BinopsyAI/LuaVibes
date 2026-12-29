@@ -1184,6 +1184,9 @@ def _recognize(
     for annotate, hints in ((False, False), (False, True), (True, False), (True, True)):
         if annotate and "--" not in rendered:
             continue
+        # Some compiler-specific choices (such as operand order) use
+        # profile facts without matching a catalog region. A rendering
+        # with no evidence rows can still differ from --no-patterns.
         for use_patterns in (True, False):
             try:
                 candidate = reconstruct(
@@ -1200,8 +1203,6 @@ def _recognize(
                 continue
             if rendered == candidate.source.rstrip("\n"):
                 return candidate
-            if not candidate.pattern_evidence:
-                break
     return None
 
 

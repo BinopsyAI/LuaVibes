@@ -167,28 +167,44 @@ def test_finished_constructors_reuse_scratch_locals(compiler: Compiler) -> None:
 
 
 @pytest.mark.parametrize("compiler", COMPILERS, ids=lambda c: c.name)
-def test_delayed_field_maps_include_the_final_store(compiler: Compiler) -> None:
+@pytest.mark.parametrize("delayed", [False, True], ids=["direct", "delayed"])
+def test_delayed_field_maps_include_the_final_store(compiler: Compiler, delayed: bool) -> None:
     _available(compiler)
-    chunk = compiler.compile("""
+    text = """
         return function(mark, tail, take, ...)
           return {initial_value_evaluated_before_the_branch=mark('initial'),
             branch_that_changes_the_order_of_evaluation=take and mark('yes') or mark('no'),
             wrap({[index()]=true, more=mark('more')}), tail('last')}
         end
-    """)
+    """
+    if delayed:
+        # A later dynamic key can overwrite the named field. This
+        # leaves the three writes in separate statements.
+        text = text.replace("more=mark('more')", "more=mark('more'), [index()]=false")
+    chunk = compiler.compile(text)
     result = reconstruct(chunk)
     result.require_strict()
     assert result.source_map
+    report = compare_chunks(chunk, compiler.compile(result.source))
+    assert report.passed
     code = listing(chunk)["functions"][1]["instructions"]
     rows = result.source_map["lines"]
     fields = [r for r in rows if r["kind"] == "field"]
     assert len(fields) == 4
     for row in fields[:2]:
-        assert row["start_pc"] == row["pc"] == row["end_pc"]
-        assert code[row["pc"] - 1]["name"] in ("TSETS", "SETTABLE")
+        assert code[row["end_pc"] - 1]["name"] in ("TSETS", "SETTABLE")
+        if delayed:
+            assert row["start_pc"] == row["pc"] == row["end_pc"]
+        else:
+            assert row["start_pc"] == row["pc"] < row["end_pc"]
+            assert any(i["name"] == "CALL" for i in code[row["pc"] - 1 : row["end_pc"]])
     assert code[fields[-1]["pc"] - 1]["name"] == "CALL"
     assert code[fields[-1]["end_pc"] - 1]["name"] in ("TSETM", "SETLIST")
-    assert any(1 in row["related_pcs"] for row in rows if row["function"] == "main.0")
+    if delayed:
+        assert any(1 in row["related_pcs"] for row in rows if row["function"] == "main.0")
+    else:
+        assert report.status == "exact"
+        assert any(row["pc"] == 1 for row in rows if row["function"] == "main.0")
 
 
 @pytest.mark.parametrize("compiler", COMPILERS, ids=lambda c: c.name)

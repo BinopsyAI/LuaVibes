@@ -9,6 +9,7 @@ from ..opcodes.tables import BINARY, UNARY
 from .assignments import assignments
 from .ast import Expr, Statement
 from .fold import Folder, _before, _key, _record_minimum, _single_value, _table_sizes
+from .jit_tables import positional
 
 
 def _binding(stmt: Statement) -> bool:
@@ -701,6 +702,83 @@ def _list(folder: Folder, out: list[Statement], stmt: Statement) -> bool:
     return True
 
 
+def _jit_array(
+    folder: Folder, out: list[Statement], store: Statement, base: Expr, slot: int
+) -> bool:
+    """Rejoin a complete TNEW array after resolving conditional child records."""
+    jit, ssa = folder.jit, folder.ssa
+    owner = ssa.reads[store.pc].get(base.reg)
+    if (
+        not jit
+        or not owner
+        or not owner[1]
+        or folder.local_starts.get(owner, store.pc + 1) <= store.pc
+    ):
+        return False
+    start = ssa.lifetimes[owner][0]
+    hint = jit.jit_tables.get(start)
+    if (
+        not hint
+        or hint.hash_bits
+        or start in jit.templates
+        or hint.capacity != slot + 1
+        or slot < 2
+        or ssa.writes[start].get(base.reg) != owner
+    ):
+        return False
+    # A slot can hold a child record and then an unrelated captured
+    # local. Keeping the record as a separate local shifts every later
+    # capture. Require the original consecutive array writes, all with
+    # the same private receiver and no outside entries.
+    at = len(out) - 1
+    while at >= 0 and out[at].pc > start and len(out) - at <= 2 * slot:
+        at -= 1
+    if at < 0:
+        return False
+    init = out[at]
+    if (
+        not _binding(init)
+        or init.pc != start
+        or init.rhs[0].kind != "table"
+        or (init.lhs[0].reg, init.lhs[0].text) != (base.reg, base.text)
+        or not folder._private_fill(start, store.pc, base.reg)
+    ):
+        return False
+    pending = [*out[at + 1 :], store]
+    end = init.last
+    for item in pending:
+        if item.start != end + 1:
+            return False
+        end = item.last
+    additions = folder._list_fields(pending, base, owner)
+    if not additions:
+        return False
+    table = init.rhs[0]
+    fields = (*table.args, *additions)
+    if (
+        len(fields) != slot
+        or any(f.kind == "pair" and _key(f) != str(index) for index, f in enumerate(fields, 1))
+        or any(v.reg == base.reg for field in fields for v in field.walk())
+    ):
+        return False
+    stores = {f.pc for f in additions}
+    if any(
+        pc <= store.pc
+        and pc not in stores
+        and not (pc <= init.last and (pc, base.reg) in folder.consumed)
+        for pc in ssa.uses[owner]
+    ):
+        return False
+    result = positional(replace(table, args=fields), capacity=hint.capacity)
+    if result is None:
+        return False
+    folder.consumed.update((pc, base.reg) for pc in stores)
+    store.lhs, store.rhs = init.lhs, (result,)
+    store.pc, store.start = init.pc, init.start
+    del out[at:]
+    return True
+
+
 def _jit_argument(folder: Folder, out: list[Statement], store: Statement) -> None:
     """Finish a dense, fixed prefix in the argument window of a call."""
     pc = store.pc
@@ -722,11 +800,12 @@ def _jit_argument(folder: Folder, out: list[Statement], store: Statement) -> Non
     base = store.lhs[0].args[0]
     reg = base.reg
     call = code[pc + 1]
+    if base.kind != "reg" or reg < 0 or folder.observed(base, pc):
+        return
+    if _jit_array(folder, out, store, base, slot):
+        return
     if (
-        base.kind != "reg"
-        or reg < 0
-        or folder.observed(base, pc)
-        or call.name not in ("CALL", "TAILCALL")
+        call.name not in ("CALL", "TAILCALL")
         or call.b < 2
         or call.a + folder.jit.call_gap + call.b - 1 != reg
         or pc + 1 in folder.targets
@@ -879,6 +958,10 @@ def recover_values(folder: Folder, items: list[Statement], helper: str | None) -
                     continue
                 _record(folder, out, stmt)
                 if folder.jit:
+                    # Finishing an array can expose the reservation
+                    # for it in a still-private parent TDUP.
+                    if folder.reserved_keys and folder._reserved_field(out, stmt):
+                        continue
                     _jit_argument(folder, out, stmt)
                 else:
                     _delayed_list(folder, out, stmt)

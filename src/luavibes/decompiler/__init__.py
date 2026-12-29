@@ -22,6 +22,7 @@ from .jit_layout import ERASED_VALUE
 from .lift import Lifter
 from .names import ChunkNames, Names
 from .result import Diagnostic, LineMap, Origin, Reconstruction, make_map, native
+from .scopes import capture_attributes, local_captures, restore_scopes
 from .simplify import simplify
 from .structure import Structurer, forward_skips, unreachable_guards50
 
@@ -178,23 +179,43 @@ def _block_locals(items: list[Statement], lift: Lifter, top: list[str]) -> list[
     """Keep a scratch binding where it is initialized instead of reserving a frame slot."""
     if not top or lift.compact:
         return top
-    if not lift.folder.register_windows and not (
-        lift.v in ("5.4", "5.5")
-        and not lift.captured
-        and not lift.p.stack_version
-        and not lift.folder.delayed_method
-        and all(
-            op.name != "TBC"
-            and (op.name != "CLOSE" or (op.pc and lift.code[op.pc - 1].name == "TFORLOOP"))
-            for op in lift.code
+    isolated = local_captures(items, lift)
+    names = lift.names
+    debug_boundary = bool(lift.p.locals and lift.reset_slots) and any(
+        end in (lift.reset_slots or {}) or end - 1 in (lift.reset_slots or {})
+        for name, (_, end) in names.scopes.items()
+        if name in top
+    )
+    if (
+        not isolated
+        and not lift.folder.saved_tables
+        and not debug_boundary
+        and not lift.folder.register_windows
+        and not (
+            lift.v in ("5.4", "5.5")
+            and any(t.kind == "close" and t.rhs[0].text in top for s in items for t in s.walk())
+        )
+        and not (
+            lift.v in ("5.4", "5.5")
+            and not lift.captured
+            and not lift.p.stack_version
+            and not lift.folder.delayed_method
+            and all(
+                op.name != "TBC"
+                and (op.name != "CLOSE" or (op.pc and lift.code[op.pc - 1].name == "TFORLOOP"))
+                for op in lift.code
+            )
         )
     ):
         # A generic for closes its iterator after the body. A private
         # scratch binding in the body cannot affect that fourth result.
         return top
-    names = lift.names
     eligible = set(top) - lift.volatile - lift.reference_bindings
-    eligible.difference_update(names.regs[reg] for reg in lift.captured)
+    eligible.difference_update(
+        names.regs[reg]
+        for reg in lift.captured
+        if reg in lift.cells or names.regs[reg] in lift.volatile
+    )
     # A later unconditional initialization starts a fresh lifetime before
     # a closure can see this slot. Earlier, private uses may stay in an arm.
     if lift.captured:
@@ -211,13 +232,41 @@ def _block_locals(items: list[Statement], lift: Lifter, top: list[str]) -> list[
                     ):
                         eligible.add(v.text)
     eligible.difference_update(lift.nil_slots)
+    eligible.update(isolated.intersection(top))
     if not eligible:
         return top
     groups: list[tuple[Statement, set[str]]] = []
 
+    def initializer(block: list[Statement], i: int, name: str) -> bool:
+        """Debug locals in a declaration list all start after the last initializer."""
+        if name not in names.scopes:
+            return True
+        first = names.scopes[name][0]
+        stmt = block[i]
+        if first <= stmt.last + 1:
+            return stmt.start < first
+        if name not in isolated:
+            return False
+        # Splitting independent initializers is safe only if the rest of
+        # the list occupies adjacent slots and never reads the new name.
+        while stmt.last + 1 < first and i + 1 < len(block):
+            nxt = block[i + 1]
+            if (
+                nxt.kind != "assign"
+                or not nxt.lhs
+                or stmt.last + 1 != nxt.start
+                or stmt.lhs[-1].reg + 1 != nxt.lhs[0].reg
+                or name in _references(nxt.rhs)
+                or any(names.scopes.get(v.text, (-1, -1))[0] != first for v in nxt.lhs)
+            ):
+                return False
+            i += 1
+            stmt = nxt
+        return first == stmt.last + 1
+
     def visit(block: list[Statement], bound: set[str], latch: set[str] | None = None) -> set[str]:
         free: set[str] = set()
-        for stmt in block:
+        for i, stmt in enumerate(block):
             reads = _references(stmt.rhs)
             if stmt.kind == "repeat":
                 # The until condition shares the lexical scope of the
@@ -236,7 +285,7 @@ def _block_locals(items: list[Statement], lift: Lifter, top: list[str]) -> list[
                     v.kind == "reg" and (v.reg >= 0 or v.text in names.field_slots)
                     for v in stmt.lhs
                 )
-                and all(n not in names.scopes or names.scopes[n][0] == stmt.last + 1 for n in left)
+                and all(initializer(block, i, n) for n in left)
             ):
                 groups.append((stmt, left))
                 bound.update(left)
@@ -442,6 +491,8 @@ def _declarations(
             top.sort(key=lambda name: order.get(name, len(order)))
         prelude.extend(_local_lines(top))
     _restore_placeholders(items, lift)
+    if not jumps:
+        restore_scopes(items, lift)
     return prelude
 
 
@@ -473,7 +524,7 @@ def _close_reused_slots(items: list[Statement], lift: Lifter, top: list[str]) ->
             and stmt.rhs[0].pc >= 0
             and (op := lift.code[stmt.rhs[0].pc]).name in ("CALL", "TAILCALL")
             and op.a in active
-            and op.a in lift.ssa.writes[stmt.start]
+            and (op.a in lift.ssa.writes[stmt.start] or op.a == lift.folder.method_base(stmt.start))
             and op.a not in lift.ssa.reads[stmt.start]
         ):
             # This is the first reuse of the slot. Even if the proof
@@ -850,6 +901,7 @@ def _reconstruct(
             initial.append("local " + name)
 
     paths = {id(p): path for path, p in chunk.main.walk()}
+    upvalue_writes: dict[int, set[int]] = {}
 
     def emit(
         p: Prototype,
@@ -903,6 +955,8 @@ def _reconstruct(
         )
         lift.outer_names = occupied
         flat = lift.run()
+        if version in ("5.4", "5.5"):
+            capture_attributes(lift, upvalue_writes)
         origin_path = luau_paths.get(path, root + path[4:])
         decisions.extend(lift.guidance.evidence(p, origin_path))
         rejected.extend(m.evidence(p, origin_path) for m in lift.guidance.conflicts)

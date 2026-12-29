@@ -78,12 +78,22 @@ class Names:
         # to named functions. Without loops, closing scopes, or wide calls
         # they need no hidden loop locals and only a few helper slots. Count
         # the live names plus scratch aliases against Lua's 200-local limit.
+        # LuaJIT can initialize a large set of captured module bindings
+        # in a single block, even without debug info. In that case a
+        # spill table would move the registers of many later captures.
+        jit_module = (
+            bool(p.jit_gc_slots)
+            and 100 <= p.stack <= 197
+            and len(p.children) >= p.stack // 2
+            and all(i.name not in ("JMP", "SETLIST") for i in ssa.cfg.code)
+        )
         self.module_frame = (
             not p.params
-            and not p.native_pcs
             and not p.stack_version
-            and 100 <= p.stack <= 180
-            and len(p.locals) >= p.stack // 2
+            and (
+                jit_module
+                or (not p.native_pcs and 100 <= p.stack <= 180 and len(p.locals) >= p.stack // 2)
+            )
             and all(
                 i.name not in ("FORPREP", "FORLOOP", "TFORLOOP", "TFORPREP", "CLOSE", "TBC")
                 and not (

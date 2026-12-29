@@ -269,10 +269,10 @@ def test_string_verification_recognizes_generated_helpers(
     exe = OUT / kind / "luajit" if kind.startswith("lua") else ARTIFACTS / "x86_64" / kind / "luac"
     if not exe.is_file():
         pytest.skip("optional compiler")
-    # The write after capture forces a shared cell even if one static
-    # definition could otherwise be emitted as a private local.
+    # A new captured binding is created and updated on each iteration.
+    # This still needs a helper in stripped bytecode.
     s = (
-        b"local f;do local x=3; f=function()return x end x=x+1 end;"
+        b"local f;for k=1,n do local x=3; f=function()return x end x=x+1 end;"
         b'local y=require("example");print(f(),y,y)'
     )
     c = load(execute(compiler(exe, True), s)[0])
@@ -289,17 +289,22 @@ def test_string_verification_recognizes_generated_helpers(
 
 @pytest.mark.parametrize("kind", ["5.1", "5.4", "luajit-v2.1"])
 @pytest.mark.parametrize("enabled", [True, False])
-def test_text_verification_tracks_capture_helpers_and_comparison(kind: str, enabled: bool) -> None:
+@pytest.mark.parametrize("region", [True, False])
+def test_text_verification_tracks_capture_helpers_and_comparison(
+    kind: str, enabled: bool, region: bool
+) -> None:
     exe = OUT / kind / "luajit" if kind.startswith("lua") else ARTIFACTS / "x86_64" / kind / "luac"
     if not exe.is_file():
         pytest.skip("optional compiler")
     src = b"""local action
-do local term=Value action=function() return term end term=Replacement end
+for k=1,n do local term=Value action=function() return term end term=Replacement end
 local u=Modifier
 return action, u, First() > Second()"""
+    if region:
+        src = b"local ok=First()>Second()\n" + src
     c = load(execute(compiler(exe, True), src)[0])
     result = reconstruct(c, use_patterns=enabled)
-    assert result.generated_functions and bool(result.pattern_evidence) == enabled
+    assert result.generated_functions and bool(result.pattern_evidence) == (enabled and region)
     a = verify(c, result, compiler=exe)
     b = verify(c, result.source, compiler=exe)
     assert a.passed and a.status == b.status and a.details == b.details

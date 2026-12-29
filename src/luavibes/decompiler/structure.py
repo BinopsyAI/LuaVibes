@@ -851,7 +851,10 @@ class Structurer:
                 endpos = min(self.region_ends[i], hi)
                 after = {endpos} if endpos < hi else follow
                 inner = self._body(i + 1, endpos, after, exit_loop)
-                result.append(Statement("do", pc, body=[s, *inner], start=s.start))
+                closer = self.flat[endpos] if endpos < len(self.flat) else None
+                if closer and closer.kind != "boundary":
+                    closer = None
+                result.append(Statement("do", pc, body=[s, *inner], start=s.start, latch=closer))
                 i = endpos
                 continue
             if s.kind == "branch":

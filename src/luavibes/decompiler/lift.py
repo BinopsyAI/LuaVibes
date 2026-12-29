@@ -63,6 +63,8 @@ class Lifter:
         self.child = child
         self.code = ssa.cfg.code
         self.captured: set[int] = set()
+        self.constant_captures: set[str] = set()
+        self.mutable_captures: set[str] = set()
         self.reference_bindings: set[str] = set()
         self.cells: dict[int, str] = {}
         capture_names: dict[int, set[str]] = {}
@@ -192,9 +194,12 @@ class Lifter:
         # After a spill, distinct names for a reused slot would both emit
         # slots[reg]. Only split lifetimes when each binding gets a local.
         separate: set[int] = set()
+        # PUC terminal closes rarely need new names unless a loop
+        # carries mutations. LuaJIT can retain a UCLO after a return
+        # when another arm immediately reuses the captured slot.
         if (
-            closed_mask
-            and self.reset_slots is not None
+            self.reset_slots
+            and (closed_mask or jumps_back or variant == "normalized")
             and not p.locals
             and not self.compact
             and p.stack <= threshold
@@ -219,6 +224,25 @@ class Lifter:
                         min(145, threshold),
                     )
                 )
+            if version >= "5.1" and not p.stack_version and variant != "luau-ir":
+                separate.update(
+                    bindings.closed_intervals(
+                        ssa, names, visible, capture_names, separate, p.params
+                    )
+                )
+        self.repeat_resources: dict[int, str] = {}
+        if (
+            version in ("5.4", "5.5")
+            and self.reset_slots
+            and jumps_back
+            and not self.compact
+            and p.stack + names.extra_slots <= min(145, threshold)
+            and any(op.name == "TBC" for op in self.code)
+        ):
+            self.repeat_resources = bindings.repeat_resources(
+                ssa, names, self.reset_slots, visible, capture_names
+            )
+            separate.update(self.code[pc].a for pc in self.repeat_resources)
         for reg in sorted(self.captured - separate):
             explicit = reg < threshold and all(
                 n in names.scopes and not any(a <= names.scopes[n][0] <= b for a, b in jumps_back)
@@ -1064,7 +1088,11 @@ class Lifter:
             self.folder.output.extend(self.close(i))
             return None
         if n == "TBC":
-            close_name = self.names.allocate(self.reg(a).text.split("[")[0] + "_close")
+            # The local itself must be fresh inside a repeat, even if
+            # a residual goto requires its initializer to be hoisted.
+            close_name = self.repeat_resources.get(pc) or self.names.allocate(
+                self.reg(a).text.split("[")[0] + "_close"
+            )
             return Statement("close", pc, (Expr("name", close_name),), (self.reg(a),))
         if n == "ERRNNIL":
             label = self.p.constants[i.bx - 1] if i.bx else b"?"

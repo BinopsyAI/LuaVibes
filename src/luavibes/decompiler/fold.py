@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import replace
 from typing import Literal
 
@@ -124,6 +125,22 @@ class Folder:
         self.order_conflicts = {match.span.pc for match in guidance.conflicts}
         self.stack_version = stack_version
         self.jit = jit
+        self.immutable_slots = (
+            {
+                uv.index
+                for child in jit.children
+                for uv in child.upvalues
+                if uv.instack and uv.kind == 1 and uv.index is not None
+            }
+            - {
+                uv.index
+                for child in jit.children
+                for uv in child.upvalues
+                if uv.instack and not uv.kind and uv.index is not None
+            }
+            if jit
+            else set()
+        )
         # Lua 5.1 and normalized LuaJIT use a paired JMP for TESTSET,
         # without the implicit close action of a Lua 5.2/5.3 jump.
         self.paired_tests = bool(
@@ -191,6 +208,31 @@ class Folder:
         self.list_sizes: dict[int, int] = {}
         self.falsy_tests: list[int] = []
         self._constant_first_use: dict[int, int] | None = None
+        self._upvalue_first_use: dict[int, int] | None = None
+        self.saved_tables: set[int] = set()
+        self._recursive_inputs: Counter[tuple[Value, int]] | None = None
+
+    def _recursive_uses(self) -> Counter[tuple[Value, int]]:
+        """Identify phi edges feeding only a closure's self-reference."""
+        if self._recursive_inputs is None:
+            self._recursive_inputs = Counter()
+            for group in self.ssa.phis.values():
+                for reg, phi in group.items():
+                    users = self.ssa.uses.get(phi.value, ())
+                    if len(users) != 1 or phi.value in self.local_starts:
+                        continue
+                    use = self.ssa.cfg.code[users[0]]
+                    if (
+                        use.name == "CLOSURE"
+                        and use.a == reg
+                        and self.ssa.reads[use.pc].get(reg) == phi.value
+                    ):
+                        for pred, value in phi.incoming.items():
+                            if pred < 0:
+                                continue  # the synthetic function entry has no instruction
+                            at = self.ssa.cfg.blocks[pred].stop - 1
+                            self._recursive_inputs[value, at] += 1
+        return self._recursive_inputs
 
     def observed(self, ref: Expr, pc: int) -> bool:
         """Could a closure already see writes to this named slot?"""
@@ -234,7 +276,7 @@ class Folder:
         # A predecessor's final instruction and a phi input on the outgoing
         # edge can share a PC. They are two uses even at the same address.
         remaining = [pc for pc in self.ssa.uses.get(value, []) if (pc, reg) not in self.consumed]
-        if self.paired_tests and len(remaining) > 1 and reg in self.first_capture:
+        if self.register_windows and len(remaining) > 1 and reg in self.first_capture:
             # A recursive closure captures the value it has just written
             # to its destination, not the expression that occupied it before.
             remaining = [
@@ -244,6 +286,13 @@ class Folder:
                 or self.ssa.cfg.code[pc].name != "CLOSURE"
                 or self.ssa.cfg.code[pc].a != reg
             ]
+            if len(remaining) > 1 and target.pc in remaining:
+                # Even a recursive local declared after an if can make
+                # the old slot look live on both incoming paths. Count
+                # only edge uses, preserving any read at that same PC.
+                edges = self._recursive_uses()
+                if sum(edges[value, pc] for pc in set(remaining)) == len(remaining) - 1:
+                    return True
         if remaining == [target.pc]:
             return True
         # Control registers also feed the internal loop latch. Lua's native
@@ -272,6 +321,23 @@ class Folder:
                 return False
         elif op.name not in ("SETGLOBAL", "SETUPVAL") or op.a != target.reg:
             return False
+        if op.name == "SETUPVAL" and self.infer_order:
+            # The parser resolves a destination before its RHS. In
+            # x = y.read(), x can be the first capture even though the
+            # first executable access loads y. A saved result reverses
+            # this order. Only newly introduced upvalues are evidence.
+            if self._upvalue_first_use is None:
+                self._upvalue_first_use = {}
+                for pc, effect in enumerate(self.ssa.cfg.effects):
+                    for uv in effect.upvalues:
+                        self._upvalue_first_use.setdefault(uv, pc)
+            first = self._upvalue_first_use
+            if first.get(op.b) == op.pc:
+                keys = [
+                    uv for uv, at in first.items() if prev.start <= at <= prev.last and uv != op.b
+                ]
+                if keys:
+                    return op.b < min(keys)
         if op.name == "SETUPVAL" and prev.rhs[0].kind == "table" and self.jit:
             # A local can hold the replacement table. Require evidence
             # that the same register is already serving a new purpose.
@@ -370,6 +436,19 @@ class Folder:
                 return False
         return False
 
+    def method_base(self, pc: int) -> int | None:
+        """LuaJIT saves a receiver above its method before loading the callee."""
+        code = self.ssa.cfg.code
+        if self.jit and 0 <= pc < len(code) - 1 and code[pc].name == "MOVE":
+            op, lookup = code[pc : pc + 2]
+            if (
+                lookup.name == "GETTABLE"
+                and lookup.b == op.b
+                and op.a == lookup.a + self.jit.call_gap + 1
+            ):
+                return lookup.a
+        return None
+
     def starts_above(self, reg: int, pc: int) -> bool:
         """Does the next expression leave an earlier result window allocated?"""
         code = self.ssa.cfg.code
@@ -378,15 +457,8 @@ class Folder:
         op = code[pc]
         if op.modern and op.name in ("RETURN0", "RETURN"):
             return op.a > reg
-        if self.jit and op.name == "MOVE" and pc + 1 < len(code):
-            # LuaJIT writes the saved receiver above the callee first.
-            lookup = code[pc + 1]
-            if (
-                lookup.name == "GETTABLE"
-                and lookup.b == op.b
-                and op.a == lookup.a + self.jit.call_gap + 1
-            ):
-                return lookup.a > reg
+        if (base := self.method_base(pc)) is not None:
+            return base > reg
         return min(self.ssa.writes[pc], default=reg) > reg
 
     def _reserved_slot(self, prev: Statement, target: Expr, consumer: Statement) -> bool:
@@ -589,7 +661,7 @@ class Folder:
                 and "[" not in base.text
                 and self.ssa.cfg.code[producer.pc].name != "MOVE"
                 and self.reclaimed(target.reg, target.pc + 1)
-                and target.reg not in self.first_capture
+                and not self.observed(target, target.pc)
                 and (
                     (op.name == "SETTABLE" and not op.modern and op.b >= op.rk_base)
                     or (op.name == "SETFIELD" and not op.k)
@@ -598,6 +670,23 @@ class Folder:
         if self.jit and len(exprs) == 3 and exprs[-1] is target:
             base, key, _ = exprs
             op = self.ssa.cfg.code[target.pc]
+            if (
+                op.name == "SETTABLE"
+                and base.kind == key.kind == "reg"
+                and base.pc == key.pc == op.pc
+                and op.a == base.reg < op.b == key.reg < op.c == target.reg
+                and "[" not in base.text + key.text
+                and (temp := self.ssa.reads[op.pc].get(key.reg)) is not None
+                and temp[1]
+                and (at := self.ssa.lifetimes[temp][0]) == producer.start - 1
+                and self.ssa.cfg.code[at].name == "LOADK"
+                and self.ssa.uses[temp] == [op.pc]
+                and not self.observed(key, op.pc)
+                and self.reclaimed(key.reg, op.pc + 1)
+            ):
+                # A key beyond the byte operand is loaded above the
+                # receiver. TSETV still reads the receiver in place.
+                return True
             # A TSETV can read a key directly from its binding after
             # evaluating the RHS. Do not discard a saved copy of the key.
             return (
@@ -634,6 +723,70 @@ class Folder:
         if op.name in ("EQ", "LT", "LE"):
             return _comparison_inputs(op) == (left.reg, target.reg)
         return op.name in BINARY and (op.b, op.c) == (left.reg, target.reg)
+
+    def _saved_table(self, prev: Statement, store: Statement, ref: Expr) -> bool:
+        """Check that a constructor still occupies a slot after publishing its value."""
+        cfg = self.ssa.cfg
+        if (
+            not self.infer_order
+            or self.stack_version
+            or self.delayed_method
+            or prev.rhs[0].kind != "table"
+            or prev.pc != prev.rhs[0].pc
+            or store.kind != "store"
+            or len(store.lhs) != 1
+            or store.rhs != (ref,)
+            or prev.last + 1 != store.start
+            or store.pc != ref.pc
+        ):
+            return False
+        op, left = cfg.code[store.pc], store.lhs[0]
+        reg = ref.reg
+        if (
+            op.name not in ("SETTABLE", "SETFIELD", "SETI")
+            or op.version < "5.1"
+            or op.c != reg
+            or (op.modern and op.k)
+            or left.kind not in ("field", "index")
+            or (left.kind == "index" and left.args[1].kind != "literal")
+            or left.args[0].kind != "reg"
+            or not 0 <= left.args[0].reg == op.a < reg
+        ):
+            return False
+        # A temporary would be reused immediately. An independent
+        # expression starting one slot higher proves the local is still
+        # live even if it was stored only once (e.g. into a weak table).
+        # Skip simple assignments to lower locals and inline captures.
+        for pc in range(op.pc + 1, min(op.pc + 16, len(cfg.code))):
+            if cfg.owner[pc] != cfg.owner[op.pc]:
+                break
+            if pc in cfg.bindings:
+                continue
+            nxt = cfg.code[pc]
+            if nxt.semantic not in (
+                "GETGLOBAL",
+                "GETTABUP",
+                "GETTABLE",
+                "GETUPVAL",
+                "NEWTABLE",
+                "LOADK",
+                "LOADBOOL",
+                "MOVE",
+                "CLOSURE",
+                "SELF",
+            ):
+                break
+            if nxt.a < reg:
+                # SELF also writes A+1. A callee or address loaded
+                # below this slot can immediately reclaim it as part
+                # of the same expression's argument window.
+                if nxt.semantic not in ("LOADK", "LOADBOOL", "CLOSURE"):
+                    break
+                continue
+            if (base := self.method_base(pc)) is not None:
+                return base == reg + 1
+            return nxt.a == reg + 1 and self.starts_above(reg, pc)
+        return False
 
     def _saved_rhs(self, prev: Statement, store: Statement, ref: Expr) -> bool:
         """Look for a value bound before the compiler saw its assignment target."""
@@ -730,12 +883,12 @@ class Folder:
                     and (
                         a.text not in self.captured
                         or (
-                            self.paired_tests
+                            self.register_windows
                             and s.dest is not None
                             and s.dest + 2 < len(self.ssa.writes)
-                            and not self.observed(a, s.dest + 2)
-                            and a.reg in self.ssa.writes[s.dest + 2]
-                            and a.reg not in self.ssa.reads[s.dest + 2]
+                            and not self.observed(a, s.dest + 1)
+                            and s.dest + 2 in self.ssa.cfg.blocks
+                            and a.reg not in self.ssa.cfg.blocks[s.dest + 2].live_in
                         )
                     )
                     for a, b in zip(prev.lhs, s.rhs, strict=True)
@@ -761,6 +914,10 @@ class Folder:
             return False
         target = matches[0]
         edge = (prev.pc, target.pc)
+        if value.kind == "table" and self._saved_table(prev, s, target):
+            self.saved_tables.add(prev.pc)
+            self.retained_slots.add(edge)
+            return False
         if self.register_windows and self.infer_order and self._saved_rhs(prev, s, target):
             self.retained_slots.add(edge)
             return False
@@ -1031,11 +1188,19 @@ class Folder:
                 # An eventual capture does not make the current callee or
                 # the address of a private table write observable yet.
                 if (
-                    not self.register_windows
+                    (
+                        not self.register_windows
+                        and not (
+                            self.ssa.cfg.code[prev.pc].version >= "5.2"
+                            and not self.delayed_method
+                            and not self.stack_version
+                            and self.ssa.cfg.owner[prev.pc] == self.ssa.cfg.owner[target.pc]
+                        )
+                    )
                     or not self.first_capture
                     or not (
                         any(expr.kind in ("call", "concat") for expr in s.rhs)
-                        or s.kind in ("for", "forin", "setlist")
+                        or s.kind in ("for", "forin", "setlist", "branch")
                         or (s.kind == "store" and s.lhs[0].kind in ("field", "index"))
                         or (s.kind == "return" and len(s.rhs) > 1)
                     )
@@ -1079,7 +1244,14 @@ class Folder:
                     and self.ssa.cfg.code[prev.pc].name == "GETGLOBAL"
                     and self.ssa.cfg.code[prev.pc].version == "5.1"
                     and not self.delayed_method
-                    and s.lhs[0].kind == "field"
+                    and (
+                        s.lhs[0].kind == "field"
+                        or (
+                            s.lhs[0].kind == "index"
+                            and s.lhs[0].args[1].kind == "literal"
+                            and self.register_windows
+                        )
+                    )
                     and s.lhs[0].args[0] is target
                 )
                 # A computed key is discharged before parsing the value.
@@ -1497,7 +1669,7 @@ class Folder:
                     and not self._hash_record(prev, s)
                     and not (
                         keys == {None}
-                        and key is None
+                        and (key is None or (not self.jit and base.kind == "field"))
                         and not self.list_sizes[prev.pc]
                         and self._computed_record(prev, s)
                     )
@@ -1585,9 +1757,16 @@ class Folder:
             or alloc.a != init.lhs[0].reg
             or table.pc != alloc.pc
             or not table.args
-            or store.lhs[0].kind != "index"
-            or not runtime_key(store.lhs[0].args[1])
         ):
+            return False
+        left = store.lhs[0]
+        if left.kind == "field":
+            # A runtime key may equal this name. Keep both writes in
+            # order, and require space for the second record in every
+            # constructor matching the original allocation operand.
+            if self.jit or len(table.args) >= _record_minimum(alloc):
+                return False
+        elif left.kind != "index" or not runtime_key(left.args[1]):
             return False
         if self.jit:
             hint = self.jit.jit_tables.get(alloc.pc)
@@ -1947,7 +2126,18 @@ class Folder:
             or yes.rhs[0].text in ("nil", "false")
             or (
                 no.rhs[0].kind != "literal"
-                and (no.rhs[0].kind not in ("call", "method") or not self._choice_slot(arm))
+                and not (
+                    self._choice_slot(arm)
+                    and (
+                        no.rhs[0].kind in ("call", "method")
+                        or (
+                            no.rhs[0].kind == "reg"
+                            and no.start == no.pc == no.last
+                            and self.ssa.cfg.code[no.pc].name == "MOVE"
+                        )
+                        or (no.rhs[0].kind == "bin" and no.rhs[0].text == "or")
+                    )
+                )
             )
         ):
             return None
@@ -1985,6 +2175,19 @@ class Folder:
                 self.guarded_calls(stmt.body)
             if stmt.other:
                 self.guarded_calls(stmt.other)
+            if (
+                stmt.kind == "repeat"
+                and stmt.latch
+                and stmt.rhs[0].kind == "call"
+                and self.ssa.cfg.code[stmt.pc].modern
+            ):
+                # The repeat condition shares its body's locals. A
+                # comparison materialized immediately before the last
+                # call belongs in that condition, before any CLOSE.
+                latch = replace(stmt.latch, rhs=stmt.rhs)
+                self._guarded_arguments(stmt.body, latch)
+                stmt.rhs = latch.rhs
+                stmt.latch = latch
             arm = output[-1] if self.jit and output else None
             choice = self._literal_argument(arm) if arm else None
             if choice:
@@ -2023,6 +2226,16 @@ class Folder:
             if self.register_windows and output and self._conditional_store(output[-1], stmt):
                 output.pop()
             output.append(stmt)
+        # The last alternative of an elseif chain has no following
+        # consumer in its arm. Its own jumps still prove the same fresh
+        # result slot. Resolve that choice before visiting the parent.
+        if (
+            self.jit
+            and output
+            and (choice := self._literal_argument(output[-1]))
+            and self._choice_slot(output[-1])
+        ):
+            output[-1] = choice
         items[:] = output
 
     def _field_order(self, tmp: Statement, store: Statement) -> Literal["key", "value"] | None:
@@ -2136,20 +2349,47 @@ class Folder:
     def _reservation_after_indices(
         self, output: list[Statement], store: Statement, key: str, owner: Value, start: int
     ) -> bool:
-        """A LuaJIT 2.0 reservation can survive a resize via a runtime field."""
-        if (
-            not self.jit
-            or not self.jit.jit_tables[start].dump_nil_keys
-            or (
-                not self.jit.jit_tables[start].capacity
-                and all(isinstance(k, bytes) for k, _ in self.jit.templates[start])
-            )
-            or store.rhs[0].kind in ("literal", "reg")
-            or output[-1].pc == start
+        """Keep runtime index writes in order before a reserved named field."""
+        if not self.jit or output[-1].pc == start or store.rhs[0].kind == "literal":
+            return False
+        hint = self.jit.jit_tables[start]
+        template = self.jit.templates[start]
+        stop = len(output)
+        late = (
+            len(template) == 1
+            and not hint.capacity
+            and self.jit.native_pcs[start] < hint.previous_object_pc < self.jit.native_pcs[store.pc]
+        )
+        if late:
+            # The sole reservation entered the object pool *after*
+            # parsing part of its initializer. An earlier {p=nil}
+            # followed by t[k]=... and t.p=... would have allocated
+            # the template before those objects.
+            if store.rhs[0].kind == "reg":
+                child = output[-1]
+                if len(child.rhs) != 1 or child.rhs[0].kind != "table":
+                    return False
+                value = self.inline_temporary(child, store, store.rhs[0])
+                if value is None:
+                    return False
+                store = replace(store, rhs=(value,), start=child.start)
+                stop -= 1
+            if (
+                stop == 0
+                or output[stop - 1].pc == start
+                or hint.previous_object_pc < self.jit.native_pcs[store.start]
+            ):
+                return False
+        elif (
+            not hint.dump_nil_keys
+            or (not hint.capacity and all(isinstance(k, bytes) for k, _ in template))
+            or store.rhs[0].kind == "reg"
         ):
+            # A LuaJIT 2.0 reservation can also survive a resize via
+            # a runtime hash field.
             return False
         base = store.lhs[0].args[0]
-        first = len(output) - 1
+        first = stop - 1
         while first >= 0 and output[first].pc > start:
             item = output[first]
             if (
@@ -2171,6 +2411,7 @@ class Folder:
             or init.lhs[0].text != base.text
             or len(init.rhs) != 1
             or init.rhs[0].kind != "table"
+            or (late and len(init.rhs[0].args) != 1)
             or any(v.expand for v in init.rhs[0].args)
         ):
             return False
@@ -2185,7 +2426,7 @@ class Folder:
         del fields[matches[0]]
         used = set()
         cursor = init.last + 1
-        for item in [*output[first + 1 :], store]:
+        for item in [*output[first + 1 : stop], store]:
             if (
                 item.kind != "assign"
                 or item.start != cursor
@@ -2278,15 +2519,17 @@ class Folder:
             inlined = self.inline_temporary(tmp, store, value)
             if inlined is None:
                 return False
-            # A direct assignment interns its name before the RHS. LuaJIT
-            # fills a constructor reservation after parsing the value.
-            if (
-                left.kind == "field"
-                and inlined.kind == "bin"
-                and self._field_order(tmp, store) == "key"
-            ):
-                return False
             value = inlined
+        # A direct assignment interns its name before the RHS. LuaJIT
+        # fills a constructor reservation after parsing the value. Keep
+        # this check when a retry has already inlined the temporary.
+        if (
+            left.kind == "field"
+            and value.kind == "bin"
+            and (tmp or store.start < store.pc)
+            and self._field_order(tmp or replace(store, last=store.pc - 1), store) == "key"
+        ):
+            return False
         if any(e.reg == reg for e in value.walk()):
             return False
         # A TDUP can contain a nil reservation with no later initializer.
@@ -2327,7 +2570,10 @@ class Folder:
             span=(tmp.start if tmp else store.start, store.last),
         )
         self.reserved_keys[start].pop(key)
-        init.rhs = (replace(table, args=(*fields, pair, *placeholders)),)
+        result = replace(table, args=(*fields, pair, *placeholders))
+        if self.jit:
+            result = place_constants(self.jit, start, result)
+        init.rhs = (result,)
         init.last = store.last
         self.consumed.add((store.pc, reg))
         if tmp:
@@ -2428,6 +2674,7 @@ class Folder:
                 or left.args[0].reg != base.reg
                 or self.ssa.reads[store.pc].get(base.reg) != owner
                 or self.ssa.cfg.code[store.pc].name != "SETTABLE"
+                or self.ssa.cfg.code[store.pc].a != base.reg
             ):
                 return None
             value = store.rhs[0]
@@ -2593,6 +2840,9 @@ class Folder:
                 return False
             fields.extend(fixed)
             offset = len(fixed)
+        first = tail.span[0] if tail.span else tail.pc
+        if 0 <= first <= stmt.pc:
+            tail = replace(tail, span=(first, stmt.last))
         result = open_constructor(table, fields, tail, offset, computed=self.jit is not None)
         if result is None and self.jit and delayed is None:
             result = ordered_tail(table, fields, tail, offset, template=start in self.jit.templates)
@@ -2630,6 +2880,11 @@ class Folder:
         if width < 2 or width > len(output):
             return
         parts = output[-width:]
+        window = self.register_windows or (
+            cfg.code[pc].modern
+            and 0 <= parts[0].start < pc
+            and not any(op.name in ("TBC", "CLOSE") for op in cfg.code[parts[0].start : pc])
+        )
         merged = False
         values = []
         for i, part in enumerate(parts):
@@ -2650,7 +2905,7 @@ class Folder:
             if value.kind == "bin" and (
                 value.text in ("and", "or")
                 or (
-                    self.register_windows
+                    window
                     and value.text in ("==", "~=", "<", "<=", ">", ">=")
                     and arg.reg in self.ssa.phis.get(after, {})
                 )

@@ -282,6 +282,160 @@ def test_constant_pool_order(compiler: Compiler, body: str) -> None:
 
 
 @pytest.mark.parametrize(
+    "body",
+    [
+        "local f; do local x=3; f=function() return x end; x=x+1 end; return f",
+        "local f; do local x=3; f=function() return x end; if a then x=x+1 end end; return f",
+        "local f; do local x=3; f=function() return x end; while a() do x=x+1 end end; return f",
+        "local f; if a then local x=1; f=function() return x end; "
+        "while b() do x=x+1 end end; return f",
+        "local f,g; do local x=1; f=function(n) x=x+n; return x end; "
+        "for i=1,3 do x=x+i; if a then f(i) end end; g=function() return x end end; return f,g",
+        "local f,g; do local x=1; f=function(n) x=x+n; return x end; "
+        "for i,v in ipairs({2,3}) do x=x+i+v; if a then break end end; "
+        "g=function() return x end end; return f,g",
+        "local f,g; do local x,y=1,2; f=function() return y end end; local x=0; "
+        "do local y=3; g=function() return y end end; return f,g",
+        "if a() then local x,y=false,false; b(function() return x,y end); return x "
+        "else local x,y=false,false; c(function() return x,y end); return x end",
+        "local t=a; t.u,t.v=b.u,b.v; local x=t.c.k; return function() return x end",
+        "if not ok(a) then log('no') end; local t={}; "
+        "local function f(k) if k then return f(false) end; return t end; f(a); return t",
+        "local x=check(1) and 'a' or check(2) and 'b' or 'c'; return function() return x end",
+        "local s=''; use(function(a) s=a end); return s=='' and 'def' or s",
+        "local w=weak(); do local s={}; w[1]=s; w:probe() end; w:probe(); return 1",
+        "a.t.name={}; a.more.other:use('val')",
+        "g.k={}; h:go(3)",
+        "local t={{x=f(a)},{x=b and g() or h()},{y=foo(a)},{z=b}}; "
+        "local y=f(); return function() return y,t end",
+        "local t={arr={{x=f(a)},{x=b and g() or h()},{y=foo(a)},{z=b}},extra=f()}; "
+        "local y=f(); return function() return y,t end",
+        "return {[a]=f(), p={{x=b and 1 or f()}, f()}}",
+        "local t={p=nil}; t[a]=f(); t.p={{x=b and 1 or f()},f()}; return t",
+        "local w=weak(); do local s={}; w[1]=s; observe(w) end; observe(w); "
+        "do local t={}; w[2]=t; observe(w) end; observe(w); return 1",
+        "local w=weak(); local f; do local s={}; w[1]=s; local x=value(1); "
+        "f=function() return x end end; do local s={}; w[2]=s; seen(w) end; seen(w); return f",
+        "local w=weak(); local f,g; do local s={}; w[1]=s; local x=value(1); "
+        "f=function() return x end; do local t={}; w[2]=t; local y=value(2); "
+        "g=function() return y,x end end; seen(w) end; seen(w); return f,g",
+    ],
+)
+def test_closed_bindings(compiler: Compiler, body: str) -> None:
+    _exact(compiler, f"return function(a,b,c,...) {body} end")
+
+
+def test_capture_order_of_store_and_saved_value(compiler: Compiler) -> None:
+    _exact(compiler, "local x,y=...; return function() x=y.read() end")
+    _exact(compiler, "local x,y=...; return function() local t=y.read(); x=t end")
+
+
+@pytest.mark.parametrize(
+    "compiler",
+    [c for c in COMPILERS if c.family == "target" and c.version >= "5.4"],
+    indirect=True,
+    ids=lambda c: c.name,
+)
+def test_captured_attributes(compiler: Compiler) -> None:
+    for body in (
+        "local x <const>,y <const> = f(); return function() return x,y end",
+        "local x <const> = function() return a end; return function() return x end",
+        "local x <const> = f(); return function() return function() return x end end",
+        "local x <close> = f(); return function() return x.val end",
+        "local f; do local x <close> = r(1); local y <close> = r(2); "
+        "f=function() return x.val,y.val end end; return f",
+        "local f; do local x <close>, y <const> = pair(1,2); "
+        "f=function() return x.n,y end end; return f",
+        "local f; do local x <const>, y <close> = pair(1,2); "
+        "f=function() return x,y.n end end; return f",
+        "local x <close>, y <const> = (pair(1,2)); return function() return x.n,y end",
+        "local f; local n=0; repeat n=n+1; local x <close> = resource(n); "
+        "f=function() return x.n end until tick(f()); return f",
+        "local n=0; repeat n=n+1; local x <close> = resource(n); "
+        "if stop(n) then break end until tick(x); return n",
+    ):
+        source = _exact(compiler, f"return function(a) {body} end")
+        for attribute in ("<const>", "<close>"):
+            assert source.count(attribute) == body.count(attribute)
+    # A descriptor cannot justify a const annotation if an inner
+    # SETUPVAL (including one two levels down) assigns to the binding.
+    for body in ("x=2", "return function() x=2 end"):
+        raw = compiler.compile(f"local x=f(); return function() {body} end")
+        for _, p in raw.main.walk():
+            for uv in p.upvalues:
+                uv.kind = 1
+        result = reconstruct(raw)
+        assert "<const>" not in result.source
+        compiler.compile(result.source)
+
+
+@pytest.mark.parametrize(
+    "compiler",
+    [c for c in COMPILERS if c.family == "target" and c.version >= "5.4"],
+    indirect=True,
+    ids=lambda c: c.name,
+)
+def test_repeat_condition_precedes_resource_close(compiler: Compiler) -> None:
+    program = (
+        "return function(resource, test) local i=0; repeat i=i+1; "
+        "local x <close> = resource(i); do local y <close> = resource(i+10) end "
+        "until test(x); return i end"
+    )
+    rebuilt = _exact(compiler, program)
+    assert "repeat" in rebuilt and "until " in rebuilt
+    chunk = compiler.compile(program)
+    result = reconstruct(chunk)
+    assert result.source_map
+    row = next(x for x in result.source_map["lines"] if x["kind"] == "until")
+    code = listing(chunk)["functions"][1]["instructions"]
+    span = code[row["start_pc"] - 1 : row["end_pc"]]
+    assert sum(op["name"] == "CLOSE" for op in span) == 2
+    assert code[row["pc"] - 1]["name"] == "TEST"
+    driver = """
+        local function resource(n)
+          return setmetatable({n=n}, {__close=function(x) print("close",x.n) end})
+        end
+        local function test(x) print("test",x.n); return x.n==2 end
+        local run=(function() %s end)()
+        print(run(resource,test))
+    """
+    vm = runtime(compiler)
+    expected = execute(vm, (driver % program).encode())
+    assert execute(vm, (driver % rebuilt).encode()) == expected
+
+
+@pytest.mark.parametrize(
+    "compiler",
+    [c for c in COMPILERS if c.family == "target" and c.version >= "5.4"],
+    indirect=True,
+    ids=lambda c: c.name,
+)
+def test_closed_callbacks_keep_their_own_iteration(compiler: Compiler) -> None:
+    program = """
+        local function pair(n)
+          return setmetatable({n=n}, {__close=function(x)
+            print("close",x.n)
+            x.n=x.n+10
+          end}), "extra"
+        end
+        local function tick(n) print("test",n); return n>=3 end
+        local fs={}
+        local i=0
+        repeat
+          i=i+1
+          local a <close> = pair(i)
+          fs[i]=function() return a.n end
+        until tick(fs[i]())
+        local x <close>, y <const> = (pair(9))
+        local function read() return x.n,y end
+        print(fs[1](),fs[2](),fs[3](),read())
+    """
+    source = _exact(compiler, program)
+    vm = runtime(compiler)
+    assert execute(vm, source.encode()) == execute(vm, program.encode())
+
+
+@pytest.mark.parametrize(
     "compiler", [c for c in COMPILERS if c.family != "luajit"], indirect=True, ids=lambda c: c.name
 )
 def test_ordered_nested_records(compiler: Compiler) -> None:
@@ -743,6 +897,108 @@ def test_conditional_fields_between_list_batches(compiler: Compiler) -> None:
         saved.other=value
         print(t.other,saved.other)
         """,
+        """
+        local f,g
+        do
+          local a,b=1,2
+          f=function() return b end
+          b=b+3
+        end
+        local a=0
+        do
+          local b=7
+          g=function() return b end
+        end
+        print(f(),g(),a)
+        """,
+        """
+        local function counters(flag)
+          local f,g
+          do
+            local x=1
+            f=function(n) x=x+n; return x end
+            if flag then x=x+3 end
+            while x<8 do print(f(1)); x=x+1 end
+          end
+          do
+            local y=2
+            g=function() return y end
+            if not flag then y=f(4) end
+          end
+          print(f(5),g())
+        end
+        counters(true)
+        counters(false)
+        """,
+        """
+        local function weak() return setmetatable({}, {__mode="v"}) end
+        local function seen(w)
+          collectgarbage()
+          print(w[1]~=nil,w[2]~=nil)
+          return false
+        end
+        local function sample()
+          local w=weak()
+          local f
+          do
+            local s={}
+            w[1]=s
+            local x=1
+            f=function() return x end
+            seen(w)
+          end
+          do local s={}; w[2]=s; seen(w) end
+          seen(w)
+          return f
+        end
+        print(sample()())
+        """,
+        """
+        local function call(n) print(n); return n,nil,3 end
+        local function sample(a)
+          local t={rows={{x=call(1)}, {x=a and call(2) or call(3)}, {x=call(4)}}, tail=call(5)}
+          local y=call(6)
+          return function() return y,t.rows[1].x,t.rows[2].x,t.rows[3].x,t.tail end
+        end
+        print(sample(false)())
+        print(sample(0)())
+        """,
+        """
+        local function sample(k,q,f)
+          return {[k]=f(), p={{x=q and 1 or f()}, f()}}
+        end
+        local count=0
+        local function tick() count=count+1; print(count); return count,nil,7 end
+        for _,key in ipairs({"p","other"}) do
+          for _,q in ipairs({false,true}) do
+            local t=sample(key,q,tick)
+            print(t.other,t.p[1].x,t.p[2],t.p[3],t.p[4])
+          end
+        end
+        """,
+        """
+        local function seen(w)
+          collectgarbage()
+          print(w[1]~=nil)
+          return false
+        end
+        local function sample()
+          local w=setmetatable({}, {__mode="v"})
+          local f
+          local i=0
+          repeat
+            i=i+1
+            do
+              local a={}
+              w[1]=a
+              local x=i
+              f=function() return x end
+            end
+          until seen(w) or i>1
+          return f
+        end
+        print(sample()())
+        """,
     ],
     ids=[
         "upvalue-base",
@@ -775,6 +1031,12 @@ def test_conditional_fields_between_list_batches(compiler: Compiler) -> None:
         "repeated-name-order",
         "parallel-global-addresses",
         "captured-field-and-saved-base",
+        "close-lower-than-capture",
+        "shared-closure-loop",
+        "weak-reused-slot",
+        "conditional-list-and-capture",
+        "computed-key-before-reserved-name",
+        "close-before-repeat-test",
     ],
 )
 def test_binding_behavior(compiler: Compiler, source: str) -> None:

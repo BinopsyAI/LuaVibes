@@ -199,6 +199,8 @@ class Statement:
     last: int = -1
     # The closing line can contain its own folded expression (repeat ... until).
     latch: Statement | None = None
+    readonly: frozenset[int] = frozenset()
+    close_index: int = 0
 
     def __post_init__(self) -> None:
         if self.start < 0:
@@ -220,14 +222,27 @@ class Statement:
 
 
 def _line(s: Statement) -> str:
-    lhs = ", ".join(v.lua() for v in s.lhs)
+    if s.readonly or s.kind == "close":
+        names = [v.lua() for v in s.lhs]
+        for index in s.readonly:
+            names[index] += " <const>"
+        if s.kind == "close":
+            names[s.close_index] += " <close>"
+        lhs = ", ".join(names)
+    else:
+        lhs = ", ".join(v.lua() for v in s.lhs)
     if s.kind == "definition":
         return "function " + lhs + s.rhs[0].text[len("function") :]
     if s.kind == "function-value":
         return "local " + lhs + " = " + s.rhs[0].text
     if s.kind == "assign":
         prefix = "local " if s.local else ""
-        if s.local and len(s.lhs) == len(s.rhs) == 1 and s.rhs[0].kind == "function":
+        if (
+            not s.readonly
+            and s.local
+            and len(s.lhs) == len(s.rhs) == 1
+            and s.rhs[0].kind == "function"
+        ):
             return "local function " + lhs + s.rhs[0].text[len("function") :]
         return prefix + lhs + " = " + expr_list(s.rhs, adjust=len(s.lhs) > len(s.rhs))
     if s.kind == "return":
@@ -241,7 +256,7 @@ def _line(s: Statement) -> str:
     if s.kind == "label":
         return f"::L{s.dest}::"
     if s.kind == "close":
-        return f"local {lhs} <close> = {s.rhs[0].lua()}"
+        return f"local {lhs} = " + expr_list(s.rhs, adjust=len(s.lhs) > len(s.rhs))
     if s.kind == "raw":
         return s.rhs[0].text
     if s.kind == "empty":

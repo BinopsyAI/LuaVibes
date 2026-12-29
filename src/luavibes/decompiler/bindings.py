@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from bisect import bisect_left
-from collections import deque
+from collections import defaultdict, deque
 
 from ..analysis import SSA, Value
 from ..opcodes import Instruction
@@ -174,6 +174,7 @@ def isolated_captures(
                     "GETGLOBAL",
                     "MOVE",
                     "LOADK",
+                    "CALL",
                 )
             )
             or not all(start <= use < ends[0] for use in ssa.uses.get(value, ()))
@@ -181,6 +182,24 @@ def isolated_captures(
             continue
         name = names.allocate(f"captured_{reg}")
         names.values[value] = name
+        if cfg.code[start].name == "MOVE" and cfg.code[start].b > reg:
+            # The compiler can reserve a local with nil, compute a call
+            # above it, then move the result down before its first capture.
+            old = (reg, value[1] - 1)
+            prior = ssa.lifetimes.get(old)
+            if (
+                prior
+                and old[1] > 0
+                and not ssa.uses.get(old)
+                and old not in names.values
+                and cfg.owner[prior[0]] == cfg.owner[start]
+                and prior[0] < start
+                and cfg.code[prior[0]].name == "LOADNIL"
+                and ssa.writes[prior[0]] == {reg: old}
+                and not any(0 <= close_level(i) <= reg for i in cfg.code[prior[0] : start])
+            ):
+                names.values[old] = name
+                start = prior[0]
         names.scopes[name] = start + 1, ends[0]
         slots[reg] = {name}
         result.add(reg)
@@ -234,6 +253,91 @@ def separate_captures(
     return result
 
 
+def loop_depth(ssa: SSA) -> list[int]:
+    """Count the backward edges spanning each instruction."""
+    cfg = ssa.cfg
+    delta = [0] * (len(cfg.code) + 1)
+    for block in cfg.blocks.values():
+        for dest in block.successors:
+            if dest <= block.start:
+                delta[dest] += 1
+                delta[block.stop] -= 1
+    for pc in range(1, len(delta)):
+        delta[pc] += delta[pc - 1]
+    return delta
+
+
+def repeat_resources(
+    ssa: SSA,
+    names: Names,
+    masks: dict[int, int],
+    visible: list[int],
+    slots: dict[int, set[str]],
+) -> dict[int, str]:
+    """Bind a fresh resource captured before both exits from a repeat condition."""
+    cfg = ssa.cfg
+    sites: dict[int, list[int]] = defaultdict(list)
+    for op in cfg.code:
+        if op.name == "CLOSURE":
+            for reg in cfg.effects[op.pc].reads:
+                sites[reg].append(op.pc)
+    result = {}
+    repeating = loop_depth(ssa)
+    for reg, captures in sites.items():
+        ends = sorted(pc for pc, mask in masks.items() if mask & (1 << reg))
+        if len(ends) != 2 or ends[1] != ends[0] + 2:
+            continue
+        end = ends[0]
+        back = end + (3 if cfg.code[end].version == "5.4" else 1)
+        if (
+            back >= len(cfg.code)
+            or cfg.code[back].name != "JMP"
+            or (head := cfg.code[back].target) is None
+            or any(cfg.code[pc].name != "CLOSE" or cfg.code[pc].a != reg for pc in ends)
+        ):
+            continue
+        value = ssa.reads[captures[0]].get(reg)
+        if not value or not value[1]:
+            continue
+        start, last = ssa.lifetimes[value]
+        marker = start + 1
+        # The same register may initialize another local after the
+        # repeat. That local must have an independent reaching value
+        # and no further loop or close to cross.
+        resume = ends[1] + (2 if cfg.code[end].version == "5.4" else 1)
+        later = [pc for pc in captures if pc >= end]
+        if any(
+            pc < resume
+            or repeating[pc]
+            or (next_value := ssa.reads[pc].get(reg)) is None
+            or ssa.lifetimes[next_value][0] < resume
+            for pc in later
+        ):
+            continue
+        if (
+            not head <= start < marker < captures[0] <= last < end
+            or cfg.code[marker].name != "TBC"
+            or cfg.code[marker].a != reg
+            or cfg.code[start].name != "CALL"
+            or ssa.writes[start] != {reg: value}
+            or visible[start] & (1 << reg)
+            or any(ssa.reads[pc].get(reg) != value for pc in captures if pc < end)
+            or any(reg in row for row in ssa.writes[marker:end])
+            or any(
+                value in group[reg].incoming.values() for group in ssa.phis.values() if reg in group
+            )
+        ):
+            continue
+        # Every closure binds this one immutable resource, and no
+        # capture can remain open at the next initialization.
+        name = names.values.get(value) or names.allocate(f"resource_{reg}")
+        names.values[value] = name
+        names.scopes[name] = marker, end
+        result[marker] = name
+        slots[reg] = {name, *(names.capture(pc, reg) for pc in later)}
+    return result
+
+
 def closed_jit_values(
     ssa: SSA,
     names: Names,
@@ -251,14 +355,7 @@ def closed_jit_values(
     the parent never overwrites an open slot and no value crosses CLOSE.
     """
     cfg = ssa.cfg
-    delta = [0] * (len(cfg.code) + 1)
-    for block in cfg.blocks.values():
-        for dest in block.successors:
-            if dest <= block.start:
-                delta[dest] += 1
-                delta[block.stop] -= 1
-    for pc in range(1, len(delta)):
-        delta[pc] += delta[pc - 1]
+    delta = loop_depth(ssa)
     sites: dict[int, list[int]] = {}
     modified: set[int] = set()
     for ins in cfg.code:
@@ -305,6 +402,7 @@ def closed_jit_values(
                     "LOADK",
                     "LOADNIL",
                     "CALL",
+                    "CONCAT",
                 )
                 or any(
                     cfg.code[k].name in ("FORPREP", "FORLOOP", "TFORLOOP", "TFORCALL")
@@ -327,6 +425,155 @@ def closed_jit_values(
                 labels.add(name)
             if len(cfg.code) in groups:
                 labels.add(names.regs[reg])
+            slots[reg] = labels
+            result.add(reg)
+    return result
+
+
+def _interval_values(ssa: SSA, start: int, end: int, reg: int) -> set[Value]:
+    """Collect writes and merges in a single-entry region ending at a close."""
+    cfg = ssa.cfg
+    first = cfg.owner[start]
+    values = {row[reg] for row in ssa.writes[start:end] if reg in row}
+    if first == cfg.owner[end]:
+        return values
+    # A conditional or loop carries the binding through its merges.
+    # Every path enters at the declaration, then exits through a close
+    # (possibly on a conditional edge) or by returning from the function.
+    for pc in range(first, end + 1):
+        block = cfg.blocks.get(pc)
+        if not block:
+            continue
+        if pc != first and any(pred < first or pred >= end for pred in block.predecessors):
+            return set()
+        if block.stop <= end:
+            for target in block.successors:
+                if start <= target <= end:
+                    continue
+                if target != end + 1 or not 0 <= close_level(cfg.code[block.stop - 1]) <= reg:
+                    return set()
+        if pc > start and (phi := ssa.phis.get(pc, {}).get(reg)):
+            values.add(phi.value)
+    return values
+
+
+def _close_boundaries(
+    code: list[Instruction], closes: list[tuple[int, int]], reg: int
+) -> list[int]:
+    """Coalesce 5.2/5.3 closing jumps to a single lexical exit."""
+    ends: list[int] = []
+    for pc, level in closes:
+        if level > reg:
+            continue
+        # Both the early exit and the final fall-through jump close
+        # this binding. Never cross a close with another destination.
+        if ends and code[pc].name == "JMP" and code[ends[-1]].target == code[pc].target:
+            ends[-1] = pc
+        else:
+            ends.append(pc)
+    return ends
+
+
+def closed_intervals(
+    ssa: SSA,
+    names: Names,
+    visible: list[int],
+    slots: dict[int, set[str]],
+    excluded: set[int],
+    params: int,
+) -> set[int]:
+    """Separate consecutive lifetimes bounded by a capture and a complete close."""
+    cfg = ssa.cfg
+    # A loop may update the same cell on every iteration. It must not
+    # repeat the declaration: that would require a fresh cell each time.
+    repeating = loop_depth(ssa)
+    captures: dict[int, list[int]] = {}
+    closes: list[tuple[int, int]] = []
+    for op in cfg.code:
+        if op.name == "CLOSURE":
+            for reg in cfg.effects[op.pc].reads:
+                if reg >= params and reg not in excluded:
+                    captures.setdefault(reg, []).append(op.pc)
+        level = close_level(op)
+        if level >= 0:
+            closes.append((op.pc, level))
+    merged: dict[Value, set[Value]] = defaultdict(set)
+    for group in ssa.phis.values():
+        for phi in group.values():
+            for operand in phi.incoming.values():
+                merged[operand].add(phi.value)
+    result = set()
+    for reg, sites in captures.items():
+        # CLOSE A, UCLO A and the closing form of JMP release the
+        # entire suffix from A upward, including unmentioned slots.
+        # Never extend a binding past the first such boundary.
+        ends = _close_boundaries(cfg.code, closes, reg)
+        if not ends or len(names.scopes) + len(names.regs) + len(ends) > 145:
+            continue
+        groups: dict[int, tuple[int, set[Value]]] = {}
+        for pc in sites:
+            at = bisect_left(ends, pc)
+            if at == len(ends) or cfg.code[pc].a == reg:
+                break
+            end = ends[at]
+            if end in groups:
+                continue
+            value = ssa.reads[pc].get(reg)
+            if not value or not value[1]:
+                break
+            start = ssa.lifetimes[value][0]
+            if (
+                not start < pc < end
+                or repeating[start]
+                or repeating[end]
+                or cfg.owner[start] != cfg.owner[pc]
+                or visible[start] & (1 << reg)
+                or (at and start <= ends[at - 1])
+                or ssa.writes[start].get(reg) != value
+                or (
+                    len(ssa.writes[start]) != 1
+                    and not (
+                        cfg.code[start].name == "CALL"
+                        and cfg.code[start].c == len(ssa.writes[start]) + 1
+                        and cfg.code[start + 1].name == "TBC"
+                    )
+                )
+                or cfg.code[start].semantic
+                not in (
+                    "GETTABLE",
+                    "GETTABUP",
+                    "GETUPVAL",
+                    "GETGLOBAL",
+                    "LOADK",
+                    "LOADBOOL",
+                    "MOVE",
+                    "NEWTABLE",
+                    "CALL",
+                    "VARARG",
+                    "CONCAT",
+                )
+            ):
+                break
+            values = _interval_values(ssa, start, end, reg)
+            if not values:
+                break
+            # Neither a regular read nor a phi edge may carry this
+            # lifetime past its end, even with a use at the same PC.
+            if any(
+                (v in merged and not merged[v] <= values)
+                or any(not start <= use < end for use in ssa.uses.get(v, ()))
+                for v in values
+            ):
+                break
+            groups[end] = start, values
+        else:
+            labels = set()
+            for end, (start, values) in groups.items():
+                label = names.allocate(f"captured_{reg}")
+                for value in values:
+                    names.values[value] = label
+                names.scopes[label] = start + 1, end
+                labels.add(label)
             slots[reg] = labels
             result.add(reg)
     return result

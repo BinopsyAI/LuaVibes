@@ -203,6 +203,43 @@ def _field_stores(
     ):
         return
     right = other.lhs[0]
+    if (
+        right.kind == "field"
+        and right.args[0].kind == "reg"
+        and right.args[0].text == base.text
+        and right.args[0].reg == base.reg
+        and base.text not in folder.captured
+        and cfg.code[other.pc].name in ("SETTABLE", "SETFIELD")
+        and ref.reg in folder.first_capture
+        and not folder.observed(ref, stmt.pc)
+        and stmt.pc + 1 < len(cfg.code)
+        and ref.reg in folder.ssa.writes[stmt.pc + 1]
+        and ref.reg not in folder.ssa.reads[stmt.pc + 1]
+    ):
+        # Both stores use a stable local. The saved first value must
+        # be released before the next binding captures the same slot.
+        source = out[-2]
+        if (
+            source.kind == "assign"
+            and not source.local
+            and source.start >= 0
+            and len(source.lhs) == len(source.rhs) == 1
+            and source.last + 1 == other.start
+            and source.lhs[0].text not in folder.local_names
+            and source.lhs[0].text == ref.text
+            and source.lhs[0].reg == ref.reg
+            and first_write.get(ref.reg) == len(out) - 2
+            and cfg.owner[source.start] == cfg.owner[stmt.pc]
+            and (source.pc, stmt.pc) not in folder.guidance.retain
+            and folder._single_use(source, ref.reg, ref)
+            and all(n.reg < ref.reg for e in (*source.rhs, *other.rhs) for n in e.walk())
+        ):
+            stmt.lhs = (left, right)
+            stmt.rhs = (_single_value(source), _single_value(other))
+            stmt.start = source.start
+            del first_write[ref.reg]
+            del out[-2:]
+        return
     addresses = [base]
     if right.kind == "field" and cfg.code[other.pc].name in ("SETTABLE", "SETFIELD"):
         addresses.append(right.args[0])

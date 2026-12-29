@@ -6,6 +6,7 @@ from collections import Counter
 from dataclasses import replace
 
 from .ast import Expr, Statement, invert, truth
+from .bindings import close_level
 from .fold import Folder, _single_value
 from .structure import _test_pair
 
@@ -795,7 +796,12 @@ def _group(
             write = s.body[0]
             if (
                 test.kind == "reg"
-                and test.text not in volatile
+                and (
+                    test.text not in volatile
+                    or (
+                        test.reg in folder.immutable_slots and not folder.observed(test, write.last)
+                    )
+                )
                 and _same(write.lhs[0], test)
                 and not _reads(write.rhs[0], test)
             ):
@@ -835,6 +841,10 @@ def _group(
             and _same(result[-1].lhs[0], s.rhs[0])
             and not (historical and result[-1].rhs[0].kind in ("call", "method"))
             and (result[-1].pc, s.pc) not in retained
+            and not (
+                result[-1].last + 1 < s.start
+                and close_level(folder.ssa.cfg.code[result[-1].last + 1]) >= 0
+            )
             and s.rhs[0].text not in named
             and s.rhs[0].text not in volatile
         ):
@@ -887,6 +897,102 @@ def _disabled(items: list[Statement], counts: Counter[int], dead: frozenset[int]
     items[:] = out
 
 
+def _resource_repeat(
+    loop: Statement,
+    after: Statement | None,
+    counts: Counter[int],
+    consumed: set[int],
+    folder: Folder,
+) -> None:
+    """A repeat condition runs inside the scope of its to-be-closed locals."""
+    if (
+        loop.kind != "while"
+        or loop.rhs != (Expr("literal", "true"),)
+        or not loop.latch
+        or not loop.body
+    ):
+        return
+    code = folder.ssa.cfg.code
+    back = loop.latch.pc
+    if not 4 <= back < len(code) - 1 or code[back].name != "JMP" or code[back].target != loop.start:
+        return
+    # Lua 5.4 emits CLOSE/JMP twice. Lua 5.5 puts the exit close
+    # after the backward jump and branches to it on success.
+    early = code[back].version == "5.4"
+    size = 3 if early else 1
+    if len(loop.body) < size:
+        return
+    resource = loop.body[-size]
+    first = back - size
+    if (
+        resource.kind != "do"
+        or len(resource.body) < 2
+        or resource.body[0].kind != "close"
+        or not resource.latch
+        or resource.latch.pc != first
+        or code[first].name != "CLOSE"
+        or code[first + 2].name != "CLOSE"
+        or code[first].a != code[first + 2].a
+    ):
+        return
+    test = resource.body[-1]
+    if (
+        test.kind != "if"
+        or len(test.body) != 1
+        or test.other
+        or test.last != back - (4 if early else 3)
+        or code[test.last].name != "JMP"
+        or code[test.last].target != back - 1
+    ):
+        return
+    transfer = test.body[0]
+    if early:
+        leave, label = loop.body[-2:]
+        if (
+            leave.kind != "break"
+            or leave.pc != back - 2
+            or code[leave.pc].target != back + 1
+            or label.kind != "label"
+            or label.dest is None
+            or label.pc != back - 1
+            or transfer.kind != "goto"
+            or transfer.dest != label.dest
+            or counts[label.dest] != 1
+        ):
+            return
+        counts[label.dest] = 0
+    elif (
+        transfer.kind != "break" or transfer.pc != back - 2 or code[transfer.pc].target != back + 1
+    ):
+        return
+    loop.kind = "repeat"
+    loop.body[-size:] = resource.body[:-1]
+    loop.rhs = (invert(test.rhs[0]),) if early else test.rhs
+    loop.latch = replace(test, body=[], last=back if early else back + 1)
+    if early or not after or after.kind != "label" or after.dest is None or after.pc != back + 2:
+        return
+    # In 5.5 a break has its own CLOSE and bypasses the shared one.
+    # A jump from a nested loop would exit more than one loop.
+    pending = list(loop.body)
+    while pending:
+        item = pending.pop()
+        if item.kind in ("if", "do"):
+            pending.extend(item.body)
+            pending.extend(item.other)
+        if (
+            item.kind == "goto"
+            and item.dest == after.dest
+            and resource.pc < item.pc < back
+            and code[item.pc].target == after.pc
+            and code[item.pc - 1].name == "CLOSE"
+            and code[item.pc - 1].a == code[first].a
+        ):
+            item.kind, item.dest, item.start = "break", None, item.pc - 1
+            counts[after.dest] -= 1
+            if not counts[after.dest]:
+                consumed.add(after.dest)
+
+
 def simplify(
     items: list[Statement],
     folder: Folder,
@@ -901,6 +1007,7 @@ def simplify(
     )
 
     consumed: set[int] = set()
+    resources = any(op.name == "TBC" for op in folder.ssa.cfg.code)
 
     def visit(body: list[Statement], follow: Statement | None = None) -> None:
         if folder.jit and counts:
@@ -944,6 +1051,12 @@ def simplify(
                     retained.add((stmt.pc, stmt.last + 1))
                 joined.append(_logical_result(stmt, folder))
             body[:] = joined
+        elif folder.ssa.cfg.code and folder.ssa.cfg.code[0].modern:
+            # A close in another block does not alter a private
+            # LFALSESKIP/LOADTRUE pair at this join.
+            for i, stmt in enumerate(body):
+                if stmt.kind == "if":
+                    body[i] = _logical_result(stmt, folder)
         # A fallback can itself end in a short circuit (e.g. a and b
         # or read() or default). Folding that inner assignment exposes
         # the enclosing diamond at the next label.
@@ -965,6 +1078,11 @@ def simplify(
                 body.pop()
             elif not counts[follow.dest]:
                 consumed.add(follow.dest)
+        if resources:
+            for i, stmt in enumerate(body):
+                if stmt.kind == "while":
+                    after = body[i + 1] if i + 1 < len(body) else follow
+                    _resource_repeat(stmt, after, counts, consumed, folder)
         if consumed:
             body[:] = [s for s in body if s.kind != "label" or s.dest not in consumed]
 
