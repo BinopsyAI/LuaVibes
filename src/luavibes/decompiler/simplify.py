@@ -922,6 +922,46 @@ def _logical_result(arm: Statement, folder: Folder) -> Statement:
     return replace(other, start=arm.start, last=second, rhs=(result,))
 
 
+def _explicit_fallback(stmt: Statement, folder: Folder) -> Statement:
+    """Retain the literal-first branch of a LuaJIT fallback expression."""
+    jit = folder.jit
+    code = folder.ssa.cfg.code
+    if (
+        jit is None
+        or not _assignment(stmt)
+        or not 0 <= stmt.pc == stmt.start
+        or stmt.last != stmt.pc + 4
+        or stmt.last >= len(code)
+    ):
+        return stmt
+    value = stmt.rhs[0]
+    if value.kind != "bin" or value.text != "or":
+        return stmt
+    ref, literal = value.args
+    if ref.kind != "reg" or literal.kind != "literal" or literal.text in ("nil", "false"):
+        return stmt
+    test, branch, load, skip, move = code[stmt.pc : stmt.last + 1]
+    dst = stmt.lhs[0].reg
+    if (
+        (test.name, test.a, test.c) != ("TEST", ref.reg, 1)
+        or branch.name != "JMP"
+        or branch.target != move.pc
+        or (load.name, load.a) != ("LOADK", dst)
+        or skip.name != "JMP"
+        or skip.target != move.pc + 1
+        or (move.name, move.a, move.b) != ("MOVE", dst, ref.reg)
+        or jit.jit_jump_bases.get(jit.native_pcs[branch.pc]) != dst
+        or jit.jit_jump_bases.get(jit.native_pcs[skip.pc]) != dst + 1
+    ):
+        return stmt
+    # A truthy literal lets this arm jump past the separate read of the
+    # tested register. The two native jump bases encode a temporary
+    # result, whereas a direct `ref or literal` uses ISTC to copy it.
+    guard = Expr("un", "not ", (replace(ref, pc=test.pc),))
+    literal_arm = Expr("bin", "and", (guard, literal))
+    return replace(stmt, rhs=(replace(value, args=(literal_arm, ref)),))
+
+
 def _group(
     items: list[Statement],
     folder: Folder,
@@ -933,6 +973,7 @@ def _group(
     volatile = folder.captured
     result: list[Statement] = []
     for s in items:
+        s = _explicit_fallback(s, folder)
         if s.kind == "if" and not s.other and len(s.body) == 1 and _assignment(s.body[0]):
             test, positive = _as_test(s.rhs[0])
             write = s.body[0]

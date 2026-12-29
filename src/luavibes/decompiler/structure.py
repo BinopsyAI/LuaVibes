@@ -426,6 +426,47 @@ class Structurer:
                 return None
         return groups[0][1] if groups and groups[0][2] == taken else None
 
+    def _joined_return_arms(self, first: int, near: int, far: int, hi: int) -> bool:
+        """Recognize a LuaJIT if/else with two returns and a dead arm separator."""
+        if (
+            self.jump_bases is None
+            or not self.native_pcs
+            or hi != len(self.flat)
+            or not near + 1 < far < hi - 1
+        ):
+            return False
+        separator = self.flat[far - 1]
+        near_return = self.flat[far - 2]
+        far_return = self.flat[hi - 2]
+        epilogue = self.flat[hi - 1]
+        if (
+            near_return.kind != "return"
+            or far_return.kind != "return"
+            or near_return.pc in self.unreachable
+            or far_return.pc in self.unreachable
+            or epilogue.kind != "return"
+            or epilogue.rhs
+            or epilogue.pc not in self.unreachable
+            or near_return.last + 1 != separator.pc
+            or separator.last + 1 != self.flat[far].start
+            or far_return.last + 1 != epilogue.start
+            or not 0 <= separator.pc < len(self.native_pcs)
+            or not self._plain_jump(far - 1)
+            or separator.pc not in self.unreachable
+            or self.edges[far - 1] != hi - 1
+        ):
+            return False
+        # Keep the usual truth-test guard when joining can move a temporary
+        # release. Here the tests have no setup and their jumps use one base.
+        base = self.jump_bases.get(self.native_pcs[separator.pc])
+        return base is not None and all(
+            test.start == test.pc
+            and test.last == test.pc + 1
+            and 0 <= test.last < len(self.native_pcs)
+            and self.jump_bases.get(self.native_pcs[test.last]) == base
+            for test in self.flat[first:near]
+        )
+
     def _joined_tests(
         self, start: int, hi: int, exit_loop: int | None
     ) -> tuple[int, Expr, int] | None:
@@ -467,6 +508,7 @@ class Structurer:
             and not loop_exit
             and self.jump_bases is not None
             and any(self.code[self.flat[j].pc].name == "TEST" for j in range(start, stop))
+            and not self._joined_return_arms(start, stop, taken, hi)
         ):
             # Grouping across a LuaJIT truth test can move a temporary
             # release to a different jump. Keep its original test group.

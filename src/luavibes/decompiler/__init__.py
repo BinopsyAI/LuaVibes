@@ -1291,10 +1291,25 @@ def _reconstruct(
                 ]
             if parameters:
                 nested = result.replace("\n", "\n  ")
-                result = f"return function({', '.join(parameters)})\n  {nested}\nend"
+                factory_setup: list[str] = []
+                if capture_table:
+                    # Treat the input table as arguments, just like positional
+                    # captures. Each factory call owns its mutable bindings.
+                    values = parameters[0]
+                    cells = scope.reserve("capture_cells")
+                    loop_index = scope.reserve("capture_index")
+                    factory_setup = [
+                        f"  local {cells} = {{}}",
+                        f"  for {loop_index} = 1, {len(ups)} do",
+                        f"    {cells}[{loop_index}] = {values}[{loop_index}]",
+                        "  end",
+                        f"  {values} = {cells}",
+                    ]
+                signature = f"return function({', '.join(parameters)})"
+                result = "\n".join([signature, *factory_setup, f"  {nested}", "end"])
                 if source_map:
                     frames["main"] = [
-                        Origin("main", "wrapper"),
+                        *(Origin("main", "wrapper") for _ in range(1 + len(factory_setup))),
                         *frames["main"],
                         Origin("main", "delimiter"),
                     ]

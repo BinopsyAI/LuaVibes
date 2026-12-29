@@ -34,3 +34,50 @@ def test_export_very_wide_environment(version: str) -> None:
     assert len(r.captures) == 1 and r.capture_table
     text = f"local make=(function()\n{r.source}\nend)();local t={{}};for i=1,181 do t[i]=1 end;print(make(t)())"
     assert execute([str(d / "lua"), "-"], text.encode()) == (b"181\n", b"")
+
+
+@pytest.mark.parametrize("version", ("5.2", "5.3", "5.4", "5.5"))
+@pytest.mark.parametrize("strip", [False, True])
+def test_wide_export_owns_its_capture_cells(version: str, strip: bool) -> None:
+    d = ARTIFACTS / "x86_64" / version
+    up = [f"u{i}" for i in range(181)]
+    total = "+".join(f"({u} or 0)" for u in up)
+    src = f"""
+local {",".join(up)}
+return function()
+  local function add(value) u0 = (u0 or 0) + value end
+  local function read() return {total}, u0, u1, u180 end
+  return add, read
+end
+"""
+    raw = execute([str(d / "luac"), *(["-s"] if strip else []), "-o", "-", "-"], src.encode())[0]
+    c = load(raw)
+    r = reconstruct(c, function="0_0")
+    assert len(r.captures) == 1 and r.capture_table
+    assert r.source_map and r.source_map["capture_table"]
+    check = verify(c, r, compiler=d / "luac")
+    assert check.passed and check.details["selected_function"] == "main.0"
+    lines = r.source.splitlines()
+    rows = r.source_map["lines"]
+    assert len(lines) == len(rows)
+    copy_row = next(row for line, row in zip(lines, rows, strict=True) if "for " in line)
+    assert copy_row["kind"] == "wrapper" and copy_row["pc"] is None
+    text = f"""
+local make=(function()
+{r.source}
+end)()
+local values={{}}
+for i=3,181 do values[i]=1 end
+local add_a,read_a=make(values)()
+local add_b,read_b=make(values)()
+add_a(10)
+add_b(3)
+add_a(4)
+print(read_a())
+print(read_b())
+print(values[1],values[2],values[181])
+"""
+    assert execute([str(d / "lua"), "-"], text.encode()) == (
+        b"193\t14\tnil\t1\n182\t3\tnil\t1\nnil\tnil\t1\n",
+        b"",
+    )
