@@ -216,7 +216,15 @@ class LineMap:
             pc = last = start
         elif role in ("goto", "break"):
             # A conditional transfer uses the JMP paired with its predicate.
-            pc = start = last
+            # A Lua 5.5 iterator break can also own the preceding CLOSE.
+            if not (
+                role == "break"
+                and pc == last
+                and 0 <= start == pc - 1
+                and self.lift.code[start].name == "CLOSE"
+            ):
+                start = last
+            pc = last
         marker = self._loop_marker(s) if role in ("repeat", "while") else None
         if marker is not None and (
             role == "repeat" or (s.rhs[0].kind == "literal" and s.rhs[0].text == "true")

@@ -204,11 +204,98 @@ def test_returned_boolean_keeps_the_entire_native_range(compiler: Compiler) -> N
         "while true do mark(a); if a>3 then break end end return false",
         "while a do x(); if b then break end end",
         "while a do if b then if a==c then mark() end break end step() end",
+        "while a do if b or c then break end; work() end",
+        "while a do step(); if b or c then break end; work() end",
+        "for k,v in pairs(a) do if not v or v==b then break end; mark(v) end",
+        "for k,v in pairs(a) do if c then if b then mark(v) end break end end",
         "local i=0; repeat i=i+1; mark(i) until i>=3 or (a and (b or c)); return i",
     ],
 )
 def test_control_flow_evidence(compiler: Compiler, body: str) -> None:
     _exact(compiler, f"return function(a,b,c,...) {body} end")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "a=b and c or a; return a",
+        "a=b and f(c) or a; return a",
+        "a=b and {c} or a; return a",
+        "a=(b or c) and a; return a",
+        "a=b or (c and a); return a",
+        "a=(b or f()) and f(c) or a; return a",
+        "local x=a; x=b and f(c) or x; return x",
+        "local x=f(a) or 1; use(a); return a",
+        "a=(b==c) and a; return a",
+        "a=(b==c) or a; return a",
+        "local x=a or b; x=x or c; return x",
+        "local x=a and b; x=x and c; return x",
+        'local x=type(a)=="table" and a[1] or a; x=x or 1; return x',
+        "if not f(a or b,c) then action() end",
+        "if not f(a or b,c) and other() then action() end",
+        "if not a:m(b or c,c) then mark() end",
+        "if not f(c,a or b,g()) then mark() end",
+        "return nil,nil",
+        "return true,nil,nil",
+        "return 1,nil,nil,a",
+        "return a,nil,nil,f(b,c)",
+        "local t=a; local function swap() t=c; return 1 end; return t[swap()]",
+        "local x; use(function(n) x=n end); if x==global then return false,b end; return x",
+        'local x="p"..a..":"..b; return function() return x,a,b end',
+        'local x=a==1 and "yes" or "no"; x=x=="yes" and true or false; mark(x); return x',
+        "local t={}; for i=1,b do t[i]=0 end; local u={}; keep(function() return u end); return t",
+        "local t; t={key=f(a or b),next=c}; g(); return t",
+    ],
+)
+def test_conditional_operands_and_results(compiler: Compiler, body: str) -> None:
+    _exact(compiler, f"return function(a,b,c,...) {body} end")
+
+
+@pytest.mark.parametrize(
+    "compiler", [c for c in COMPILERS if c.family != "luajit"], indirect=True, ids=lambda c: c.name
+)
+def test_ordered_nested_records(compiler: Compiler) -> None:
+    _exact(compiler, "return function(a,b) local t={foo={[1]={val=f(a or b)}}}; return t end")
+    for count in (3, 15, 16, 17, 31, 32, 33):
+        entries = ["x=f()", "x=g()", *(f"v{i}=h()" for i in range(2, count))]
+        text = "return function() return {" + ",".join(entries) + "} end"
+        source = _exact(compiler, text)
+        assert source.index("x = f()") < source.index("x = g()")
+    separate = _exact(compiler, "return function() local t={x=1,y=2,z=3}; t.x=4; return t end")
+    assert ".x = 4" in separate
+
+
+@pytest.mark.parametrize(
+    "compiler", [c for c in COMPILERS if c.version == "5.1"], indirect=True, ids=lambda c: c.name
+)
+def test_jump_over_generic_loop(compiler: Compiler) -> None:
+    _exact(
+        compiler,
+        "return function(a,b,c,...) for k,v in pairs(a) do local t={} end "
+        "local x={}; return function() return x end end",
+    )
+    _exact(
+        compiler,
+        "return function(a,b,c) local t; local y=f(); local x=g(); "
+        "if x==1 then t=2 elseif y==3 then t=4 else t=5 end; return {k=t} end",
+    )
+
+
+@pytest.mark.parametrize(
+    "compiler", [c for c in COMPILERS if c.version == "5.5"], indirect=True, ids=lambda c: c.name
+)
+def test_break_includes_the_iterator_close(compiler: Compiler) -> None:
+    raw = compiler.compile(
+        "return function(a,b) for k,v in pairs(a) do "
+        "if not v or v==b then break end; mark(v) end end"
+    )
+    result = reconstruct(raw)
+    assert result.source_map
+    code = listing(raw)["functions"][1]["instructions"]
+    marker = next(row for row in result.source_map["lines"] if row["kind"] == "break")
+    assert marker["start_pc"] + 1 == marker["pc"] == marker["end_pc"]
+    assert code[marker["start_pc"] - 1]["name"] == "CLOSE"
+    assert code[marker["pc"] - 1]["name"] == "JMP"
 
 
 def test_empty_branches_belong_to_native_jumps(compiler: Compiler) -> None:
@@ -564,6 +651,43 @@ def test_conditional_fields_between_list_batches(compiler: Compiler) -> None:
         end
         test(false,nil,0); test(true,false,""); test(nil,true,false)
         """,
+        """
+        local function test(a,b,c)
+          local function update() a="updated"; print("call"); return c,1,nil end
+          a=b and update() or a
+          print(a)
+          a=(b==c) and a
+          print(a)
+          a=(b==nil) or a
+          print(a)
+        end
+        test(0,nil,true); test(1,true,false); test(2,true,nil); test(3,0,"")
+        """,
+        """
+        local a={x="old"}
+        local function change() a={x="new"}; print("key"); return "x" end
+        local saved=a
+        print(a[change()],saved.x,a.x)
+        local x=1
+        local function update() x=x+1; return x end
+        local y=x
+        print(x+update(),y+update(),x==update(),x)
+        """,
+        """
+        local t={}
+        function t:observe(a,...) print(self==t,a,select("#",...),...); return false end
+        local function change() t.observe=nil; print("changed"); return 3 end
+        local function tail() print("tail"); return nil,2,nil end
+        if not t:observe(false or change(),tail()) then print("done") end
+        local function pack(...) return 1,nil,nil,... end
+        print(select("#",pack(tail())),pack(tail()))
+        """,
+        """
+        local n=0
+        local function value() n=n+1; print(n); return n end
+        local t={field={key=value()},field={key=value()},last=value()}
+        print(n,t.field.key,t.last)
+        """,
     ],
     ids=[
         "upvalue-base",
@@ -590,6 +714,10 @@ def test_conditional_fields_between_list_batches(compiler: Compiler) -> None:
         "saved-scalar-reads",
         "address-before-results",
         "branch-effects",
+        "fallback-after-call",
+        "late-read-and-snapshot",
+        "guarded-receiver-and-nil-results",
+        "repeated-name-order",
     ],
 )
 def test_binding_behavior(compiler: Compiler, source: str) -> None:

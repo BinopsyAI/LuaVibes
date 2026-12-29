@@ -74,10 +74,12 @@ Recorded local ranges are one-based and end-exclusive in `--locals`. An empty ra
 ## Suggest readable names
 
 ```sh
-luavibes --infer-names tests/fixtures/chunks/x86_64-5.1-strip.luac \
-  --source-map -o suggested.lua
-luavibes --infer-names --html tests/fixtures/chunks/x86_64-5.1-strip.luac -o names.html
+luavibes --assemble tests/fixtures/bytecode/reused-length.lasm -o length.luac
+luavibes --infer-names length.luac --source-map -o suggested.lua
+luavibes --infer-names --html length.luac -o names.html
 ```
+
+This stripped example uses a length several times. The suggestion `length` labels the local that holds the result of `#r0`. When a length expression folds directly into a loop limit, there is no visible local to label.
 
 `--infer-names` is optional. It uses local evidence such as a module argument to `require`, a repeated field lookup, an assignment of a closure to a field or a getter call. It leaves existing debug scopes and parameters alone. Ambiguous positions, multiple competing names and merged bindings retain their generated labels. Suggestions never modify the original chunk or a symbol map. Each reported hint includes a register, a PC, a function path, the chosen label and a reason. They appear under `inferred_names` in the source map and verification receipt. The offline explorer shows them in **Locals**. These labels are guesses. LuaJIT can select a specialized iterator from a local name. To avoid introducing that optimization, inferred labels use `next_value` or `pairs_value` where appropriate. Original debug names stay intact.
 

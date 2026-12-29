@@ -77,6 +77,17 @@ def _table_sizes(alloc: Instruction) -> tuple[int | None, int | None]:
     return (alloc.b if alloc.b < 16 else None, h if h < 16 else ((h & 7) + 8) << ((h >> 3) - 1))
 
 
+def _record_minimum(alloc: Instruction) -> int:
+    """Smallest hash field count that produces this NEWTABLE encoding."""
+    if alloc.modern:
+        return 1 + ((1 << (alloc.b - 1)) // 2) if alloc.b else 0
+    if alloc.c <= 16:
+        return alloc.c
+    # The previous floating-byte bucket is the largest smaller count.
+    prev = alloc.c - 1
+    return (((prev & 7) + 8) << ((prev >> 3) - 1)) + 1
+
+
 class Folder:
     def __init__(
         self,
@@ -437,6 +448,17 @@ class Folder:
             return False
         first = cfg.code[after]
         if (
+            op.name == "TEST"
+            and first.semantic in ("LOADK", "LOADBOOL")
+            and first.a == reg
+            and cfg.code[target.pc + 1].target == after + 1
+            and after + 1 < len(cfg.code)
+            and self.starts_above(reg, after + 1)
+        ):
+            # Even an unused result can reserve a local. Keep its
+            # initializer and default together when no phi survives.
+            return True
+        if (
             self.paired_tests
             and not self.jit
             and op.semantic in COMPARE
@@ -448,6 +470,21 @@ class Folder:
             # An initial update of an outer local needs no scratch
             # slot. The next expression reveals the live frame.
             first = cfg.code[after + 1]
+            if (
+                first.name == "JMP"
+                and first.target is not None
+                and first.pc < first.target < min(first.pc + 64, len(cfg.code))
+                and cfg.code[first.target].name == "NEWTABLE"
+                and cfg.code[first.target].a == reg + 1
+                and all(
+                    inst.name in ("JMP", "EQ", "TEST", "LOADK", "LOADBOOL")
+                    and all(r < reg for r in self.ssa.writes[inst.pc])
+                    for inst in cfg.code[first.pc + 1 : first.target]
+                )
+            ):
+                # If all arms only update lower slots, the first
+                # allocation at the join still exposes the live local.
+                return True
         if self.jit:
             if op.semantic in COMPARE:
                 jump = self.jit.native_pcs[target.pc + 1]
@@ -516,6 +553,33 @@ class Folder:
             or (right.kind in ("name", "field", "index", "call", "method") and op.c > ref.reg)
         )
 
+    def _late_local_read(self, exprs: tuple[Expr, ...], target: Expr) -> bool:
+        """Is the captured left operand still read in place by this instruction?"""
+        if not self.register_windows or len(exprs) != 1:
+            return False
+        expr = exprs[0]
+        if expr.kind == "un" and expr.text == "not ":
+            expr = expr.args[0]
+        if expr.kind not in ("index", "bin") or expr.args[1] is not target:
+            return False
+        left = expr.args[0]
+        if (
+            left.kind != "reg"
+            or left.pc != target.pc
+            or not 0 <= left.reg < target.reg
+            or "[" in left.text
+            or left.text not in self.captured
+        ):
+            return False
+        # The right operand can replace the captured local. A separate
+        # MOVE would indicate an earlier snapshot and must survive.
+        op = self.ssa.cfg.code[target.pc]
+        if expr.kind == "index":
+            return op.name == "GETTABLE" and (op.b, op.c) == (left.reg, target.reg)
+        if op.name in ("EQ", "LT", "LE"):
+            return _comparison_inputs(op) == (left.reg, target.reg)
+        return op.name in BINARY and (op.b, op.c) == (left.reg, target.reg)
+
     def _fold(self, prev: Statement, s: Statement) -> bool:
         if prev.kind == "self" and s.rhs:
             return self._method(prev, s)
@@ -533,7 +597,19 @@ class Folder:
                 s.kind == "forin"
                 and len(prev.lhs) == len(s.rhs)
                 and all(
-                    a.kind == b.kind == "reg" and a.reg == b.reg and a.text not in self.captured
+                    a.kind == b.kind == "reg"
+                    and a.reg == b.reg
+                    and (
+                        a.text not in self.captured
+                        or (
+                            self.paired_tests
+                            and s.dest is not None
+                            and s.dest + 2 < len(self.ssa.writes)
+                            and not self.observed(a, s.dest + 2)
+                            and a.reg in self.ssa.writes[s.dest + 2]
+                            and a.reg not in self.ssa.reads[s.dest + 2]
+                        )
+                    )
                     for a, b in zip(prev.lhs, s.rhs, strict=True)
                 )
             ):
@@ -818,14 +894,17 @@ class Folder:
             ):
                 exprs = s.rhs
             sequence = Expr("list", args=exprs)
-            if not _before(sequence, target, self.captured, self.delayed_method):
+            if not _before(
+                sequence, target, self.captured, self.delayed_method
+            ) and not self._late_local_read(exprs, target):
                 # An eventual capture does not make the current callee or
                 # the address of a private table write observable yet.
                 if (
                     not self.register_windows
                     or not self.first_capture
                     or not (
-                        any(expr.kind == "call" for expr in s.rhs)
+                        any(expr.kind in ("call", "concat") for expr in s.rhs)
+                        or s.kind in ("for", "forin", "setlist")
                         or (s.kind == "store" and s.lhs[0].kind in ("field", "index"))
                         or (s.kind == "return" and len(s.rhs) > 1)
                     )
@@ -970,6 +1049,22 @@ class Folder:
         if any(x.text in self.captured or x.text in self.local_names for x in prev.lhs):
             return False
         first, width = prev.lhs[0].reg, len(prev.lhs)
+        if s.kind == "return" and self.register_windows and s.pc >= 0:
+            # One LOADNIL can supply adjacent fixed results, even in
+            # front of an open final call. Preserve their exact arity.
+            op = self.ssa.cfg.code[s.pc]
+            offset = first - op.a
+            if (
+                op.name == "RETURN"
+                and 0 <= offset <= len(s.rhs) - width
+                and all(
+                    ref.reg == dest.reg and ref.pc == s.pc and self._single_use(prev, dest.reg, ref)
+                    for ref, dest in zip(s.rhs[offset : offset + width], prev.lhs, strict=True)
+                )
+            ):
+                nils = (replace(prev.rhs[0], pc=prev.pc),) * width
+                s.rhs = (*s.rhs[:offset], *nils, *s.rhs[offset + width :])
+                return True
         for expr in s.rhs:
             for call in expr.walk():
                 if call.kind not in ("call", "method"):
@@ -1206,7 +1301,8 @@ class Folder:
                 # hash storage. Additional writes remain separate.
                 alloc = self.ssa.cfg.code[prev.pc]
                 _, capacity = _table_sizes(alloc)
-                if alloc.name == "NEWTABLE" and capacity is not None and len(keys) >= capacity:
+                count = len(table.args) if not self.list_sizes[prev.pc] else len(keys)
+                if alloc.name == "NEWTABLE" and capacity is not None and count >= capacity:
                     return False
             if self.jit:
                 # Do not absorb writes after a local enters scope. Even
@@ -1230,7 +1326,22 @@ class Folder:
                 ):
                     return False
             if keys and (key is None or None in keys or key in keys):
-                if not (
+                repeated_name = (
+                    self.register_windows
+                    and not self.jit
+                    and key is not None
+                    and key.startswith('"')
+                    and key in keys
+                    and None not in keys
+                    and prev.last + 1 == s.start
+                    and (alloc := self.ssa.cfg.code[prev.pc]).name == "NEWTABLE"
+                    and _table_sizes(alloc)[0] == 0
+                    and len(table.args) < _record_minimum(alloc)
+                )
+                # Only an unfilled record allocation proves a repeated
+                # name is still a constructor field. Preserve both writes
+                # in order, never coalesce them or cross a list flush.
+                if not repeated_name and not (
                     keys == {None}
                     and key is None
                     and not self.list_sizes[prev.pc]
@@ -1688,24 +1799,31 @@ class Folder:
             choice = self._literal_argument(arm) if arm else None
             if choice:
                 output[-1] = choice
-            if (
-                len(output) >= (3 if self.jit else 2)
-                and stmt.kind in ("return", "call", "assign")
-                and len(stmt.rhs) == 1
-                and stmt.rhs[0].kind == "call"
-                and len(stmt.rhs[0].args) >= 3
+            if len(stmt.rhs) == 1 and (
+                stmt.kind in ("return", "call", "assign", "forin")
+                or (self.register_windows and stmt.kind == "if")
             ):
-                self._guarded_method(output, stmt)
-            if (
-                (
-                    stmt.kind in ("return", "call", "assign", "forin")
-                    or (self.register_windows and stmt.kind == "if")
-                )
-                and len(stmt.rhs) == 1
-                and stmt.rhs[0].kind == "call"
-                and len(stmt.rhs[0].args) > 1
-            ):
-                self._guarded_arguments(output, stmt)
+                root = call = stmt.rhs[0]
+                if stmt.kind == "if":
+                    # The first operand is always evaluated. Later operands
+                    # can be conditional or observe changes made by this call.
+                    while (call.kind == "un" and call.text == "not ") or (
+                        call.kind == "bin" and call.text in ("and", "or")
+                    ):
+                        call = call.args[0]
+                if call.kind == "call" and len(call.args) > 1:
+                    use = stmt if root is call else replace(stmt, rhs=(call,))
+                    if (
+                        stmt.kind != "forin"
+                        and len(output) >= (3 if self.jit else 2)
+                        and len(call.args) >= 3
+                    ):
+                        self._guarded_method(output, use)
+                    if use.rhs[0].kind == "call":
+                        self._guarded_arguments(output, use)
+                    if root is not call and use.rhs[0] is not call:
+                        stmt.rhs = (root.substitute(call, use.rhs[0]),)
+                        stmt.start = use.start
             # A private result can also feed another operation or become
             # a local initializer. Keep explicit arms for an older binding.
             if arm and choice and output and output[-1] is choice and not self._choice_slot(arm):

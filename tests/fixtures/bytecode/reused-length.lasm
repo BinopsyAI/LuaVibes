@@ -1,0 +1,29 @@
+.luavibes 1 5.1 little 4
+.header 1b4c75615100010408040800
+.u64le 0
+.i32le 0
+.i32le 0
+.u8 0
+.u8 0
+.u8 2
+.u8 5
+.i32le 8
+
+.code main ; 8 words, 0 parameters, 5 slots
+  1: VARARG 0 2 0  ; 0x24 [-] write R0
+  2: LEN 1 0 0  ; 0x28 [-] write R1, read R0
+  3: GETGLOBAL 2 0  ; 0x2c [-] write R2, K0="print"
+  4: MOVE 3 1 0  ; 0x30 [-] write R3, read R1
+  5: MOVE 4 1 0  ; 0x34 [-] write R4, read R1
+  6: CALL 2 3 1  ; 0x38 [-] read R2, R3, R4
+  7: RETURN 1 2 0  ; 0x3c [-] read R1
+  8: RETURN 0 1 0  ; 0x40 [-]
+.end
+.i32le 1
+.u8 4
+.u64le 6
+.bytes 7072696e7400 ; "print\000"
+.i32le 0
+.i32le 0
+.i32le 0
+.i32le 0

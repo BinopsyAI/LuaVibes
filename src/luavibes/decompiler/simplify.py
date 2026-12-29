@@ -599,6 +599,99 @@ def _literal_alternative(stmt: Statement, folder: Folder) -> Statement:
     return replace(stmt, last=yes.pc, rhs=(expr,))
 
 
+def _fallback_operand(
+    out: list[Statement], gate: Statement, test: Expr, folder: Folder
+) -> tuple[Expr, int]:
+    """Read a private temporary at its paired test and conditional copy."""
+    if not out or not _assignment(out[-1]):
+        return test, gate.start
+    part = out[-1]
+    ssa = folder.ssa
+    definition = ssa.writes[part.pc].get(test.reg)
+    if (
+        not _same(part.lhs[0], test)
+        or part.lhs[0].reg != test.reg
+        or part.last + 1 != gate.start
+        or gate.start in folder.targets
+        or (part.pc, gate.pc) in folder.guidance.retain
+        or part.rhs[0].kind in ("wrapped", "function")
+        or test.text in folder.local_names
+        or folder.observed(test, gate.pc)
+        or definition is None
+        or ssa.reads[gate.pc].get(test.reg) != definition
+        or ssa.reads[gate.last].get(test.reg) != definition
+        or folder.starts_above(test.reg, gate.last + 1)
+    ):
+        return test, gate.start
+    uses = ssa.uses.get(definition, [])
+    if uses != [gate.pc, gate.last] and not (
+        part.rhs[0].kind == "table"
+        and uses[-2:] == [gate.pc, gate.last]
+        and all(part.start <= pc <= part.last for pc in uses[:-2])
+    ):
+        return test, gate.start
+    return _single_value(out.pop()), part.start
+
+
+def _self_fallback(out: list[Statement], arm: Statement, folder: Folder) -> Statement:
+    """Recover a destination read which the compiler omitted as a self-copy."""
+    if arm.kind != "if" or arm.pc < 0 or len(arm.body) != 1 or not _assignment(arm.body[0]):
+        return arm
+    write = arm.body[0]
+    dst, value = write.lhs[0], write.rhs[0]
+    code = folder.ssa.cfg.code
+    if not 0 <= write.pc < len(code) - 1 or not code[write.pc].test_copy:
+        return arm
+    test, jump = code[write.pc : write.pc + 2]
+    if jump.name != "JMP" or jump.target != write.pc + 2 or test.a != dst.reg:
+        return arm
+    if write.pc == arm.pc:
+        # On success TESTSET copies the tested value. On failure the
+        # previous contents survive, even when the operand changed them.
+        ref, positive = _as_test(arm.rhs[0])
+        if (
+            arm.other
+            or arm.last != arm.pc + 1
+            or ref.reg != test.b
+            or not _same(ref, value)
+            or dst.reg == ref.reg
+        ):
+            return arm
+        expression, start = _fallback_operand(out, arm, ref, folder)
+        op = "or" if positive else "and"
+        result = Expr("bin", op, (expression, dst))
+        return replace(write, start=start, last=arm.last, rhs=(result,))
+    # An earlier guard can go to the same join, leaving the same
+    # destination untouched. Keep the fallback after the guarded read.
+    if (
+        write.start != arm.last + 1
+        or write.last != write.pc + 1
+        or value.kind != "bin"
+        or value.text not in ("and", "or")
+        or not _same(value.args[1], dst)
+        or code[arm.last].name != "JMP"
+        or code[arm.last].target != jump.target
+    ):
+        return arm
+    if arm.other:
+        if (
+            len(arm.other) != 1
+            or not _assignment(arm.other[0])
+            or arm.other[0].pc != arm.pc
+            or not _same(arm.other[0].lhs[0], dst)
+            or not code[arm.pc].test_copy
+        ):
+            return arm
+        choice = _test_pair(arm.rhs[0], arm.body, arm.other, arm.pc)
+        if choice.kind != "assign":
+            return arm
+        return replace(choice, start=arm.start)
+    op = value.text
+    left = arm.rhs[0] if op == "or" else invert(arm.rhs[0])
+    joined = Expr("bin", "and" if op == "or" else "or", (left, value.args[0]))
+    return replace(write, start=arm.start, rhs=(replace(value, args=(joined, dst)),))
+
+
 def _logical_result(arm: Statement, folder: Folder) -> Statement:
     """Recognize a skipped Boolean materializer at the end of a value expression."""
     if arm.kind == "assign":
@@ -606,11 +699,19 @@ def _logical_result(arm: Statement, folder: Folder) -> Statement:
     if arm.kind != "if" or not arm.body or not arm.other:
         return arm
     value, other = arm.body[0], arm.other[0]
+    # In "x = predicate and x" the successful path jumps straight
+    # over both Boolean loads. Only the false store is reachable.
+    implicit = value.kind == "empty" or (value.kind == "if" and folder.jit is not None)
     if (
-        not _assignment(value)
-        or not _assignment(other)
-        or not _same(value.lhs[0], other.lhs[0])
-        or value.lhs[0].reg != other.lhs[0].reg
+        not _assignment(other)
+        or (
+            not implicit
+            and (
+                not _assignment(value)
+                or not _same(value.lhs[0], other.lhs[0])
+                or value.lhs[0].reg != other.lhs[0].reg
+            )
+        )
         or other.rhs[0].kind != "literal"
         or other.rhs[0].text not in ("true", "false")
         or value.start != arm.last + 1
@@ -620,7 +721,7 @@ def _logical_result(arm: Statement, folder: Folder) -> Statement:
         return arm
     reg = other.lhs[0].reg
     cfg = folder.ssa.cfg
-    skip = value.last + 1
+    skip = value.last if implicit else value.last + 1
     first, second = skip + 1, skip + (3 if folder.jit else 2)
     yes = other.rhs[0].text == "true"
     unused = first if yes else second
@@ -641,8 +742,9 @@ def _logical_result(arm: Statement, folder: Folder) -> Statement:
         # both constants even when only one is reachable.
         disabled = arm.body if yes else arm.other
         if (
-            len(arm.body) + len(arm.other) != 3
-            or len(disabled) != 2
+            len(arm.body) != (1 if implicit or not yes else 2)
+            or len(arm.other) != (1 if yes else 2)
+            or (implicit and (value.kind == "if") != yes)
             or a.name != "LOADK"
             or b.name != "LOADK"
             or folder.jit.constants[a.bx] is not False
@@ -651,7 +753,7 @@ def _logical_result(arm: Statement, folder: Folder) -> Statement:
             or cfg.code[first + 1].target != second + 1
         ):
             return arm
-        marker = disabled[1]
+        marker = disabled[-1]
         if (
             marker.kind != "if"
             or marker.rhs != (Expr("literal", "false"),)
@@ -673,17 +775,19 @@ def _logical_result(arm: Statement, folder: Folder) -> Statement:
     ):
         return arm
     test = truth(_condition(invert(arm.rhs[0]) if yes else arm.rhs[0]))
-    result = Expr("bin", "or" if yes else "and", (test, _single_value(value)))
+    right = other.lhs[0] if implicit else _single_value(value)
+    result = Expr("bin", "or" if yes else "and", (test, right))
     return replace(other, start=arm.start, last=second, rhs=(result,))
 
 
 def _group(
     items: list[Statement],
-    volatile: set[str],
+    folder: Folder,
     named: set[str],
     historical: bool,
     retained: set[tuple[int, int]],
 ) -> None:
+    volatile = folder.captured
     result: list[Statement] = []
     for s in items:
         if s.kind == "if" and not s.other and len(s.body) == 1 and _assignment(s.body[0]):
@@ -698,8 +802,21 @@ def _group(
                 value = _single_value(write)
                 left = test
                 start = s.start
+                # A TEST of the completed join reads a previously
+                # assigned result. Flattening both expressions would
+                # instead let the first test skip the second assignment.
+                separate = (
+                    folder.register_windows
+                    and test.reg in folder.ssa.phis.get(s.start, {})
+                    and result
+                    and _assignment(result[-1])
+                    and _same(result[-1].lhs[0], test)
+                    and result[-1].rhs[0].kind == "bin"
+                    and result[-1].rhs[0].text in ("and", "or")
+                )
                 if (
-                    result
+                    not separate
+                    and result
                     and _assignment(result[-1])
                     and _same(result[-1].lhs[0], test)
                     and result[-1].rhs[0].kind != "literal"
@@ -708,6 +825,8 @@ def _group(
                     left = result.pop().rhs[0].single()
                 expr = Expr("bin", "and" if positive else "or", (left, value))
                 s = replace(write, rhs=(expr,), start=start)
+                if separate:
+                    retained.add((s.pc, s.last + 1))
         if (
             s.kind == "return"
             and len(s.rhs) == 1
@@ -817,12 +936,19 @@ def simplify(
                 counts[follow.dest] = 0
         _diamonds(body, counts, folder, follow)
         if folder.register_windows:
-            body[:] = [_logical_result(stmt, folder) for stmt in body]
+            joined: list[Statement] = []
+            for source in body:
+                stmt = _self_fallback(joined, source, folder)
+                if stmt is not source:
+                    # A direct return would allocate a different result slot.
+                    retained.add((stmt.pc, stmt.last + 1))
+                joined.append(_logical_result(stmt, folder))
+            body[:] = joined
         # A fallback can itself end in a short circuit (e.g. a and b
         # or read() or default). Folding that inner assignment exposes
         # the enclosing diamond at the next label.
         before = len(body)
-        _group(body, folder.captured, named, historical, retained)
+        _group(body, folder, named, historical, retained)
         if len(body) < before:
             _diamonds(body, counts, folder, follow)
         if folder.jit:

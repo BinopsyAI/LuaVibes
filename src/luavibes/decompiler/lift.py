@@ -375,7 +375,20 @@ class Lifter:
             # beneath a new allocation must not move into a nested arm.
             high = p.params + int(bool(p.flags & 1))
             first_write = True
-            for effect in ssa.cfg.effects:
+            for op, effect in zip(self.code, ssa.cfg.effects, strict=True):
+                if (
+                    op.name == "JMP"
+                    and (target := op.target) is not None
+                    and op.pc < target < len(self.code) - 1
+                    and (iterator := self.code[target]).name == "TFORLOOP"
+                    and self.code[target + 1].name == "JMP"
+                    and self.code[target + 1].target == op.pc + 1
+                    and iterator.a + 3 <= high
+                ):
+                    # The initial jump executes TFORLOOP before the body.
+                    # Its result slots are already initialized, even though
+                    # their writes occur after the body in the listing.
+                    high = max(high, iterator.a + 3 + iterator.c)
                 if effect.writes:
                     low = min(effect.writes)
                     for slot in range(high, low):

@@ -8,7 +8,7 @@ from dataclasses import replace
 from ..opcodes.tables import BINARY, UNARY
 from .assignments import assignments
 from .ast import Expr, Statement
-from .fold import Folder, _before, _key, _single_value, _table_sizes
+from .fold import Folder, _before, _key, _record_minimum, _single_value, _table_sizes
 
 
 def _binding(stmt: Statement) -> bool:
@@ -141,6 +141,16 @@ def _operands(
         )
         if ref is not None and ref.pc >= 0:
             read = folder.ssa.cfg.code[ref.pc]
+            if read.semantic in ("EQ", "LT", "LE") and ref.pc + 3 <= stmt.last:
+                load, test = folder.ssa.cfg.code[ref.pc + 2 : ref.pc + 4]
+                if (
+                    load.semantic == "LOADBOOL"
+                    and test.test_copy
+                    and test.a == reg < load.a == test.b
+                ):
+                    # The condition consumed an existing binding. Its
+                    # true/false alternative was built in a higher slot.
+                    break
             if (
                 read.name in ("TEST", "TESTSET")
                 and value.kind == "bin"
@@ -528,7 +538,7 @@ def _record(folder: Folder, out: list[Statement], store: Statement) -> None:
         or store.kind != "assign"
         or len(store.lhs) != 1
         or len(store.rhs) != 1
-        or store.lhs[0].kind != "field"
+        or store.lhs[0].kind not in ("field", "index")
     ):
         return
     init = out[-1]
@@ -536,6 +546,36 @@ def _record(folder: Folder, out: list[Statement], store: Statement) -> None:
     cfg = folder.ssa.cfg
     alloc = cfg.code[init.pc]
     if alloc.name != "NEWTABLE":
+        return
+    if (
+        not folder.jit
+        and len(out) >= 2
+        and init.rhs[0].kind == "table"
+        and store.rhs[0].kind == "reg"
+        and store.rhs[0].reg == init.lhs[0].reg == base.reg + 1
+        and init.last + 1 == store.start
+        and store.start not in folder.targets
+        and out[-2].last + 1 == init.start
+        and _key(store.lhs[0]) is not None
+        and _allocation(folder, out, base, store.pc) == len(out) - 2
+    ):
+        # A recovered child can complete its parent, including a
+        # numeric hash entry such as {[1]={x=f(a or b)}}.
+        parent = out[-2]
+        allocation = cfg.code[parent.pc]
+        candidate = replace(store, kind="store")
+        if (
+            _table_sizes(allocation)[0] == 0
+            and len(parent.rhs[0].args) < _record_minimum(allocation)
+            and folder._fold(init, candidate)
+        ):
+            candidate.start = init.start
+            if folder._table(parent, candidate):
+                store.start, store.pc = parent.start, candidate.pc
+                store.lhs, store.rhs = candidate.lhs, candidate.rhs
+                del out[-2:]
+                return
+    if store.lhs[0].kind != "field":
         return
     if (
         init.rhs[0].kind == "table"
@@ -802,6 +842,22 @@ def recover_values(folder: Folder, items: list[Statement], helper: str | None) -
                 _upvalue_key(folder, out, stmt)
                 _tested_comparison(folder, out, stmt)
                 _operands(folder, out, stmt)
+                if (
+                    _binding(stmt)
+                    and out
+                    and _binding(out[-1])
+                    and out[-1].rhs[0].kind == "table"
+                    and stmt.rhs[0].kind == "reg"
+                    and stmt.lhs[0].reg < stmt.rhs[0].reg
+                    and folder.ssa.cfg.code[stmt.pc].name == "MOVE"
+                    and folder.ssa.cfg.code[out[-1].pc].name == "NEWTABLE"
+                    and _private_value(folder, out[-1], stmt.rhs[0], stmt.start)
+                    and stmt.start not in folder.targets
+                    and folder._fold(out[-1], stmt)
+                ):
+                    # The constructor was completed after recovering
+                    # one of its fields. The copy publishes the result.
+                    stmt.start = out.pop().start
                 if (
                     folder.final_slots is not None
                     and stmt.kind == "return"

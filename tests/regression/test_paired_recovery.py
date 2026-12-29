@@ -94,9 +94,18 @@ def test_later_capture_does_not_split_initial_record(compiler: Compiler) -> None
         if "title =" in line
     )
     ins = listing(chunk)["functions"][0]["instructions"]
-    assert ins[mixed["start_pc"] - 1]["name"] == "NEWTABLE"
-    assert ins[mixed["end_pc"] - 1]["name"] == "SETLIST"
-    assert compare_chunks(chunk, compiler.compile(result.source)).passed
+    # The whole nested constructor now fits on the declaration line.
+    # Its span includes the child list flush and the outer field store.
+    code = [op["name"] for op in ins[mixed["start_pc"] - 1 : mixed["end_pc"]]]
+    assert code == [
+        "NEWTABLE",
+        "NEWTABLE",
+        "SETTABLE",
+        *(["NEWTABLE", "SETTABLE"] * 5),
+        "SETLIST",
+        "SETTABLE",
+    ]
+    assert compare_chunks(chunk, compiler.compile(result.source)).status == "exact"
 
 
 @pytest.mark.parametrize("compiler", JIT, ids=lambda c: c.name)

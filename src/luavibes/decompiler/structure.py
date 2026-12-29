@@ -328,6 +328,24 @@ class Structurer:
     def _transfer(self, s: Statement, dest: int, exit_loop: int | None) -> Statement:
         if self._leaves_loop(dest, exit_loop):
             return Statement("break", s.pc)
+        if (
+            self.preserve_branches
+            and exit_loop is not None
+            and dest == exit_loop + 1
+            and exit_loop < len(self.flat)
+            and self.flat[exit_loop].kind == "boundary"
+            and s.kind == "jump"
+            and s.pc > 0
+            and self.code[s.pc].version == "5.5"
+            and (close := self.flat[exit_loop].pc) > 0
+            and self.code[close - 1].name == "TFORLOOP"
+            and self.code[close].name == self.code[s.pc - 1].name == "CLOSE"
+            and self.code[close].a == self.code[s.pc - 1].a
+            and self.code[s.pc].target == close + 1
+        ):
+            # A break closes the iterator before jumping over the
+            # matching CLOSE on the ordinary loop exit.
+            return Statement("break", s.pc, start=s.pc - 1)
         self.labels.add(dest)
         return Statement("goto", s.pc, dest=dest)
 
@@ -402,7 +420,12 @@ class Structurer:
         stop = start
         while stop < hi:
             s = self.flat[stop]
-            if s.kind != "branch" or s.body or stop in self.back:
+            if (
+                s.kind != "branch"
+                or s.body
+                or stop in self.back
+                or (stop > start and s.start in self.loop_hints)
+            ):
                 break
             if self.edges[stop] <= stop or stop - start >= 64:
                 return None
@@ -847,11 +870,24 @@ class Structurer:
                     and self.flat[i + 1].kind == "branch"
                     and not self.flat[i + 1].body
                     and i + 1 not in self.back
+                    and self.flat[i + 1].start not in self.loop_hints
                 ):
                     next_dest = self.edges[i + 1]
                     other = self.flat[i + 1].rhs[0]
                     if next_dest == dest:
                         cond = Expr("bin", "or", (cond, other))
+                    elif (
+                        exit_loop is not None
+                        and at not in self.back
+                        and dest == exit_loop
+                        and next_dest == i + 3 <= hi
+                        and self._plain_jump(i + 2)
+                        and self.edges.get(i + 2) == dest
+                    ):
+                        # In "if a or b then break end" the compiler
+                        # can thread the first edge through the break.
+                        cond = Expr("bin", "and", (invert(cond), other))
+                        dest = next_dest
                     elif dest == i + 2:
                         cond = Expr("bin", "and", (invert(cond), other))
                         dest = next_dest
@@ -868,7 +904,8 @@ class Structurer:
                 if (
                     exit_loop is not None
                     and dest == exit_loop
-                    and i + 2 < hi < exit_loop - 1
+                    and i + 2 < hi < exit_loop
+                    and (hi < exit_loop - 1 or self.flat[hi].kind == "latch")
                     and (
                         self.code[pc].version == "5.1"
                         or self._break_padding(self.flat[hi - 1].pc, self.starts[hi])
@@ -979,7 +1016,7 @@ class Structurer:
                 if not (dest == i + 1 or (i == hi - 1 and dest in follow)):
                     items.append(self._transfer(s, dest, exit_loop))
                 if items:
-                    items[0].start = s.start
+                    items[0].start = min(items[0].start, s.start)
                     result.extend(items)
                 elif self.incoming.get(i):
                     result.append(Statement("nop", pc, start=s.start))
