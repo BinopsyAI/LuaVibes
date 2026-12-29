@@ -119,12 +119,12 @@ class Lowerer(RegisterBuilder[JitPrototype]):
                     len(obj.array),
                     self.first_object.get(d - 1, -1),
                     self.first_object.get(d + 1, -1),
+                    dump_nil_keys=self.chunk.version == "LuaJIT 2.0",
                 )
             else:
-                # A hash constructor may reserve its array just for key 0.
-                # Do not use that reservation as proof of positional fields.
-                bits = d >> 11
-                self.p.jit_tables[len(self.p.code)] = TableHint(0 if bits else d, hash_bits=bits)
+                # A mixed allocation may reserve the array just for
+                # key zero. Preserve both fields of the allocation.
+                self.p.jit_tables[len(self.p.code)] = TableHint(d & 2047, hash_bits=d >> 11)
             self.emit("NEWTABLE", a)
         elif n == "TSETM":
             val = self.value(i)

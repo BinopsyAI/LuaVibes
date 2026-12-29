@@ -1159,6 +1159,18 @@ class Lifter:
             next_index = 1
             for template_key, item in self.p.templates.get(pc, ()):
                 if item is None:
+                    if self.folder.jit and not isinstance(template_key, bytes):
+                        # Revision 1 can retain an explicit nil hash key.
+                        # It belongs to TDUP, with no following TSET.
+                        fields.append(
+                            Expr(
+                                "pair",
+                                args=(
+                                    Expr("literal", literal(template_key, self.v)),
+                                    Expr("literal", "nil", pc=pc),
+                                ),
+                            )
+                        )
                     continue
                 entry = Expr("literal", literal(item, self.v), pc=pc)
                 if type(template_key) is int and template_key == next_index:
@@ -1273,11 +1285,9 @@ class Lifter:
                     )
             else:
                 self.folder.add(stmt)
-            if i.pc in self.p.templates:
+            if not self.folder.jit and i.pc in self.p.templates:
                 for key, value in self.p.templates[i.pc]:
-                    # The folder keeps pending LuaJIT hash reservations
-                    # until their corresponding stores actually merge.
-                    if value is None and not (self.folder.jit and isinstance(key, bytes)):
+                    if value is None:
                         target = self.field(
                             self.reg(i.a, True), Expr("literal", literal(key, self.v))
                         )

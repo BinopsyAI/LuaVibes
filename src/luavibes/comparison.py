@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import struct
+from collections import Counter
 from collections.abc import Iterator
 
 from .chunk.prototype import Chunk, Constant, Prototype
@@ -56,6 +57,48 @@ def _objects(p: Prototype) -> Iterator[object]:
                 )
             else:
                 yield obj
+
+
+def table_layout_changes(p: Prototype, q: Prototype) -> Counter[str]:
+    """Explain placement differences without weakening executable identity."""
+    counts: Counter[str] = Counter()
+    if (
+        not isinstance(p, JitPrototype)
+        or not isinstance(q, JitPrototype)
+        or p.code != q.code
+        or len(p.objects) != len(q.objects)
+    ):
+        return counts
+
+    def inventory(t: Table) -> dict[tuple[type, object], tuple[type, object]] | None:
+        entries = {}
+        for key, value in t.entries():
+            # Integer array indices are doubles in the hash part. Keep
+            # values typed, including signed zeros and Boolean literals.
+            if isinstance(key, float) and key.is_integer():
+                key = int(key)
+            k = scalar(key)
+            if k in entries:
+                return None
+            entries[k] = scalar(value)
+        return entries
+
+    for left, right in zip(p.objects, q.objects, strict=True):
+        if not isinstance(left, Table) or not isinstance(right, Table):
+            continue
+        a, b = inventory(left), inventory(right)
+        if a is None or b is None:
+            continue
+        if a != b:
+            nil = scalar(None)
+            if {k: v for k, v in a.items() if v != nil} != {k: v for k, v in b.items() if v != nil}:
+                continue
+            counts["nil-reservations"] += 1
+        if tuple(map(scalar, left.array)) != tuple(map(scalar, right.array)):
+            counts["array-hash-storage"] += 1
+        elif a == b and list(a) != list(b):
+            counts["hash-order"] += 1
+    return counts
 
 
 def changes(p: Prototype, q: Prototype) -> list[str]:

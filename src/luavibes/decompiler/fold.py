@@ -12,7 +12,14 @@ from ..opcodes import Instruction
 from ..opcodes.tables import BINARY, COMPARE, UNARY
 from ..patterns.policy import Guidance
 from .ast import Expr, Statement, invert
-from .jit_tables import empty_arguments, open_constructor, place_constants, positional
+from .jit_tables import (
+    empty_arguments,
+    open_constructor,
+    ordered_tail,
+    place_constants,
+    positional,
+    template_layout,
+)
 from .names import Names
 from .open_tables import stage_fields
 
@@ -55,6 +62,10 @@ def _key(expr: Expr) -> str | None:
     if expr.text:
         return f'"{expr.text}"'
     key = expr.args[0] if expr.kind == "pair" else expr.args[1]
+    if key.kind == "literal" and key.text in ("0.0", "-0.0"):
+        # The printer retains the number spelling. Both zero signs
+        # and integer zero still denote the same table entry.
+        return "0"
     if key.kind == "literal" and (key.text.startswith('"') or key.text.isdecimal()):
         return key.text
     return None
@@ -143,6 +154,15 @@ class Folder:
             else None
         )
         self.empty_arguments = empty_arguments(jit, ssa) if jit else set()
+        self.string_templates = (
+            {
+                pc
+                for pc, fields in jit.templates.items()
+                if all(isinstance(k, bytes) and v is not None for k, v in fields)
+            }
+            if jit
+            else set()
+        )
         self.local_starts = {v: pc for (pc, _), v in ssa.entries.items()}
         self.reserved_keys = (
             {
@@ -555,6 +575,21 @@ class Folder:
 
     def _late_local_read(self, exprs: tuple[Expr, ...], target: Expr) -> bool:
         """Is the captured left operand still read in place by this instruction?"""
+        if self.jit and len(exprs) == 3 and exprs[-1] is target:
+            base, key, _ = exprs
+            op = self.ssa.cfg.code[target.pc]
+            # A TSETV can read a key directly from its binding after
+            # evaluating the RHS. Do not discard a saved copy of the key.
+            return (
+                op.name == "SETTABLE"
+                and base.kind == key.kind == "reg"
+                and base.pc == key.pc == op.pc
+                and (op.a, op.b, op.c) == (base.reg, key.reg, target.reg)
+                and key.reg < base.reg < target.reg
+                and key.text in self.captured
+                and base.text not in self.captured
+                and "[" not in base.text + key.text
+            )
         if not self.register_windows or len(exprs) != 1:
             return False
         expr = exprs[0]
@@ -1201,6 +1236,22 @@ class Folder:
         return False
 
     def complete_table(self, pc: int, table: Expr) -> Expr:
+        table = self._place_table(pc, table)
+        if not self.jit or pc not in self.jit.templates:
+            return table
+        reg = self.ssa.cfg.code[pc].a
+        owner = self.ssa.writes[pc].get(reg)
+        # A pending TSETM fixes the number of list positions. A later
+        # ordinary mutation cannot supply a missing template constant.
+        complete = owner is not None and not any(
+            (use, reg) not in self.consumed
+            and self.ssa.cfg.code[use].name == "SETLIST"
+            and self.ssa.cfg.code[use].a == reg
+            for use in self.ssa.uses.get(owner, ())
+        )
+        return template_layout(self.jit, pc, table, complete=complete)
+
+    def _place_table(self, pc: int, table: Expr) -> Expr:
         if self.jit and (hint := self.jit.jit_tables.get(pc)):
             # Unmerged TDUP reservations affect the hash capacity even
             # though looking up a reserved name returns nil. Retain them
@@ -1233,7 +1284,8 @@ class Folder:
                             positional(table, offset=hint.capacity - 1, capacity=hint.capacity)
                             or table
                         )
-                    return positional(table, capacity=hint.capacity) or table
+                    if not hint.hash_bits:
+                        return positional(table, capacity=hint.capacity) or table
         return table
 
     def _table(self, prev: Statement, s: Statement) -> bool:
@@ -1279,6 +1331,7 @@ class Folder:
                 len(s.rhs) == 1
                 and s.rhs[0].kind == "literal"
                 and s.rhs[0].text == "nil"
+                and not self._hash_record(prev, s)
                 and (
                     self.jit
                     or not self.register_windows
@@ -1313,8 +1366,10 @@ class Folder:
                     # unknown index. Keep the ordered assignment explicit.
                     return False
                 if key is not None and key.startswith('"'):
-                    if key not in self.reserved_keys.get(prev.pc, {}) and (
-                        prev.pc not in self.empty_arguments or s.rhs[0].kind == "literal"
+                    if (
+                        key not in self.reserved_keys.get(prev.pc, {})
+                        and (prev.pc not in self.empty_arguments or s.rhs[0].kind == "literal")
+                        and not self._unreserved_field(prev, s)
                     ):
                         return False
                 elif key is not None and s.rhs[0].kind == "literal":
@@ -1341,11 +1396,15 @@ class Folder:
                 # Only an unfilled record allocation proves a repeated
                 # name is still a constructor field. Preserve both writes
                 # in order, never coalesce them or cross a list flush.
-                if not repeated_name and not (
-                    keys == {None}
-                    and key is None
-                    and not self.list_sizes[prev.pc]
-                    and self._computed_record(prev, s)
+                if (
+                    not repeated_name
+                    and not self._hash_record(prev, s)
+                    and not (
+                        keys == {None}
+                        and key is None
+                        and not self.list_sizes[prev.pc]
+                        and self._computed_record(prev, s)
+                    )
                 ):
                     return False
             fields = (Expr("pair", base.text, (*base.args[1:], *s.rhs), pc=s.pc),)
@@ -1383,6 +1442,35 @@ class Folder:
         s.pc = prev.pc
         return True
 
+    def _hash_record(self, init: Statement, store: Statement) -> bool:
+        """A pure TNEW hash can contain mixed runtime keys in store order."""
+        if not self.jit or init.last + 1 != store.start or store.lhs[0].kind != "index":
+            return False
+        hint = self.jit.jit_tables.get(init.pc)
+        return bool(
+            hint
+            and hint.hash_bits
+            and not hint.capacity
+            and len(init.rhs[0].args) < 1 << hint.hash_bits
+            and self.ssa.cfg.code[store.pc].name == "SETTABLE"
+            and (store.lhs[0].args[1].kind != "literal" or store.rhs[0].kind != "literal")
+        )
+
+    def _unreserved_field(self, init: Statement, store: Statement) -> bool:
+        """Some LuaJIT writers omit nil reservations for named fields."""
+        if (
+            not self.jit
+            or init.pc not in self.string_templates
+            or init.last + 1 != store.start
+            or store.start >= store.pc
+            or store.rhs[0].kind == "literal"
+            or self.jit.jit_tables[init.pc].capacity
+        ):
+            return False
+        # In a constructor, the parser first evaluates the value, then
+        # interns the field name. A later assignment interns its key first.
+        return self._field_order(replace(store, last=store.pc - 1), store) == "value"
+
     def _computed_record(self, init: Statement, store: Statement) -> bool:
         """Match sequential runtime key lookups in an allocated hash part."""
         if not self.register_windows or init.last + 1 != store.start:
@@ -1390,13 +1478,19 @@ class Folder:
         code = self.ssa.cfg.code
         alloc = code[init.pc]
         table = init.rhs[0]
+
+        def runtime_key(key: Expr) -> bool:
+            if key.kind == "reg":
+                return key.text not in self.captured and "[" not in key.text
+            return key.kind in ("field", "index", "name", "concat", "call", "method")
+
         if (
             alloc.name != "NEWTABLE"
             or alloc.a != init.lhs[0].reg
             or table.pc != alloc.pc
             or not table.args
             or store.lhs[0].kind != "index"
-            or store.lhs[0].args[1].kind not in ("field", "index", "name")
+            or not runtime_key(store.lhs[0].args[1])
         ):
             return False
         if self.jit:
@@ -1413,7 +1507,7 @@ class Folder:
         return (
             first.kind == "pair"
             and not first.text
-            and first.args[0].kind in ("field", "index", "name")
+            and runtime_key(first.args[0])
             and first.pc > init.pc
         )
 
@@ -1932,6 +2026,102 @@ class Folder:
         store.start, store.rhs = tmp.start, (value,)
         return True
 
+    def _reservation_after_indices(
+        self, output: list[Statement], store: Statement, key: str, owner: Value, start: int
+    ) -> bool:
+        """A LuaJIT 2.0 reservation can survive a resize via a runtime field."""
+        if (
+            not self.jit
+            or not self.jit.jit_tables[start].dump_nil_keys
+            or (
+                not self.jit.jit_tables[start].capacity
+                and all(isinstance(k, bytes) for k, _ in self.jit.templates[start])
+            )
+            or store.rhs[0].kind in ("literal", "reg")
+            or output[-1].pc == start
+        ):
+            return False
+        base = store.lhs[0].args[0]
+        first = len(output) - 1
+        while first >= 0 and output[first].pc > start:
+            item = output[first]
+            if (
+                len(output) - first > 64
+                or item.kind != "assign"
+                or len(item.lhs) != 1
+                or item.lhs[0].kind != "index"
+                or item.lhs[0].args[0].text != base.text
+            ):
+                return False
+            first -= 1
+        if first < 0:
+            return False
+        init = output[first]
+        if (
+            init.kind != "assign"
+            or init.pc != start
+            or len(init.lhs) != 1
+            or init.lhs[0].text != base.text
+            or len(init.rhs) != 1
+            or init.rhs[0].kind != "table"
+            or any(v.expand for v in init.rhs[0].args)
+        ):
+            return False
+        fields = list(init.rhs[0].args)
+        matches = [
+            i
+            for i, f in enumerate(fields)
+            if f.kind == "pair" and f.pc < 0 and _key(f) == key and f.args[-1].text == "nil"
+        ]
+        if len(matches) != 1:
+            return False
+        del fields[matches[0]]
+        used = set()
+        cursor = init.last + 1
+        for item in [*output[first + 1 :], store]:
+            if (
+                item.kind != "assign"
+                or item.start != cursor
+                or len(item.lhs) != 1
+                or len(item.rhs) != 1
+                or self.ssa.cfg.code[item.pc].name != "SETTABLE"
+                or self.ssa.cfg.code[item.pc].a != base.reg
+                or self.ssa.reads[item.pc].get(base.reg) != owner
+            ):
+                return False
+            left, value = item.lhs[0], item.rhs[0]
+            if (
+                (item is not store and left.kind != "index")
+                or left.args[0].text != base.text
+                or left.args[0].reg != base.reg
+                or (value.kind == "literal" and left.args[1].kind == "literal")
+                or any(n.reg == base.reg for e in (*left.args[1:], value) for n in e.walk())
+            ):
+                return False
+            fields.append(
+                Expr(
+                    "pair",
+                    left.text,
+                    (*left.args[1:], value.single()),
+                    pc=item.pc,
+                    span=(item.start, item.last),
+                )
+            )
+            cursor = item.last + 1
+            used.add(item.pc)
+        if any(
+            pc < store.pc and pc not in used and (pc, base.reg) not in self.consumed
+            for pc in self.ssa.uses[owner]
+        ) or not self._private_fill(start, store.pc, base.reg):
+            return False
+        self.reserved_keys[start].pop(key)
+        self.consumed.update((pc, base.reg) for pc in used)
+        joined = replace(init.rhs[0], args=tuple(fields))
+        init.rhs = (template_layout(self.jit, start, joined, complete=False),)
+        init.last = store.last
+        del output[first + 1 :]
+        return True
+
     def _reserved_field(self, output: list[Statement], store: Statement) -> bool:
         """Join a deferred LuaJIT field only while its template remains private."""
         if not output or store.kind != "assign" or len(store.lhs) != 1 or len(store.rhs) != 1:
@@ -1956,6 +2146,8 @@ class Folder:
         start = self.ssa.lifetimes[owner][0]
         if key not in self.reserved_keys.get(start, {}):
             return False
+        if self._reservation_after_indices(output, store, key, owner, start):
+            return True
         after = output[-1]
         tmp = None if after.pc == start else after
         if tmp and len(output) < 2:
@@ -2294,9 +2486,13 @@ class Folder:
                 return False
             fields.extend(fixed)
             offset = len(fixed)
-        result = open_constructor(table, fields, tail, offset)
+        result = open_constructor(table, fields, tail, offset, computed=self.jit is not None)
+        if result is None and self.jit and delayed is None:
+            result = ordered_tail(table, fields, tail, offset, template=start in self.jit.templates)
         if result is None:
             return False
+        if self.jit:
+            result = template_layout(self.jit, start, result, complete=True)
         stmt.kind, stmt.lhs, stmt.rhs = "assign", init.lhs, (result,)
         if delayed is not None:
             stmt.start = pending[0].start if pending else tail_call.start

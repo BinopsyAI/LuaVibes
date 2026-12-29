@@ -26,7 +26,7 @@ from .analysis.ssa import SSA, Value, analyze
 from .binary.extractor import validate_references
 from .chunk import Chunk, load
 from .chunk.prototype import Constant, Prototype
-from .comparison import changes, compatible, scalar
+from .comparison import changes, compatible, scalar, table_layout_changes
 from .decompiler.result import Reconstruction
 from .errors import LuaError, ReconstructionError
 from .folding import Key, folded_booleans
@@ -1009,11 +1009,14 @@ def compare_chunks(
     old = dict(original.main.walk())
     new = dict(rebuilt.main.walk())
     differences: Counter[str] = Counter()
+    layouts: Counter[str] = Counter()
     examples: list[dict[str, Any]] = []
     for name, p in old.items():
         changed = changes(p, new[name]) if name in new else ["missing-function"]
         if changed:
             differences.update(changed)
+            if "objects" in changed:
+                layouts.update(table_layout_changes(p, new[name]))
             if len(examples) < 12:
                 examples.append({"function": name, "differences": changed})
     if len(new.keys() - old.keys()):
@@ -1039,6 +1042,8 @@ def compare_chunks(
     }
     if not differences:
         return Verification("exact", "all executable fields match", details=detail)
+    if layouts:
+        detail["jit_table_layout"] = dict(layouts)
     reasons = []
     if len(new) != len(old) + generated_functions:
         reasons.append("unexpected prototype count")

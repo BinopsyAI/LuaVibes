@@ -201,12 +201,18 @@ def test_delayed_field_maps_include_the_final_store(compiler: Compiler) -> None:
     ],
     ids=["dynamic", "duplicate", "overlapping"],
 )
-def test_unproven_key_order_keeps_the_helper(compiler: Compiler, fields: str) -> None:
+def test_overlapping_entries_need_evidence_of_write_order(compiler: Compiler, fields: str) -> None:
     _available(compiler)
-    chunk = compiler.compile(
-        f"return function(mark, tail, take) return {{{fields}, tail('last')}} end"
-    )
+    text = f"return function(mark, tail, take) return {{{fields}, tail('last')}} end"
+    chunk = compiler.compile(text)
     result = reconstruct(chunk)
+    if compiler.family == "luajit":
+        # Every runtime field has its own store and TSETM fixes the
+        # prefix width. Exercise both branches without a global select.
+        _check(compiler, text)
+        assert compare_chunks(chunk, compiler.compile(result.source)).status == "exact"
+        return
+    # PUC SETLIST batches entries. This shape still needs staging.
     assert "append_values" in result.source
     with pytest.raises(ReconstructionError, match="standard-helper"):
         result.require_strict()

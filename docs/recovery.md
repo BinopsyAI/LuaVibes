@@ -144,6 +144,8 @@ The structural comparison checks callable signatures, helper counts, referenced 
 
 For a LuaJIT table with sparse numeric keys, repeated compilation of identical source can produce different array and hash storage layouts. Inspect the template entries and instructions in both listings. A layout difference can affect iteration order or a sparse table's length, even if all the entries agree. The exact comparison keeps that distinction.
 
+When the instructions and object slots align, the verification receipt can include `details.jit_table_layout`. It counts templates with reordered hash entries (`hash-order`), different array storage (`array-hash-storage`) or changed nil-valued hash slots (`nil-reservations`). These counts require matching non-nil entries and preserve the types of their values. They explain a difference without changing the verification grade. See [LuaJIT template recovery](dialects.md) for the limits of the allocation evidence.
+
 ```python
 from luavibes import load, reconstruct, verify
 

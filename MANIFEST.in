@@ -3,7 +3,7 @@ recursive-include docs *.md
 recursive-include tools *.py
 include toolchains/SHA512SUMS toolchains/wheels.sha256 toolchains/references.json toolchains/dialects.json toolchains/official.json toolchains/legacy.json toolchains/MUSL-COPYRIGHT
 recursive-include tests *.py
-recursive-include tests/fixtures *.luac *.lua *.list *.txt *.json *.exe *.dll *.macho *.dylib *.so *.o *.elf
+recursive-include tests/fixtures *.luac *.lua *.lasm *.list *.txt *.json *.exe *.dll *.macho *.dylib *.so *.o *.elf
 include docs/research/catalog.json docs/research/catalog.html.in
 include toolchains/luau.json toolchains/community.json tools/luau_fixture.cpp tools/luau_behavior.cpp
 include src/luavibes/py.typed

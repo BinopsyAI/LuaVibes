@@ -6,7 +6,138 @@ from dataclasses import replace
 
 from ..analysis import SSA
 from ..chunk.prototype import Prototype
+from ..literals import literal
 from .ast import Expr
+from .jit_layout import Key, restore_layout, retain_nil_keys
+
+
+def _numeric_key(field: Expr) -> int | None:
+    if field.kind != "pair" or field.text:
+        return None
+    key = field.args[0]
+    if key.kind != "literal" or len(key.text) > 10 or not key.text.isdecimal():
+        return None
+    return int(key.text)
+
+
+def _trimmed_template(p: Prototype, pc: int, table: Expr) -> Expr:
+    """Restore the shortest list consistent with an empty dumped TDUP."""
+    # The dump writer trims trailing nils. TNEW and TDUP still create
+    # different storage, even when the dump has no non-nil constants.
+    # In particular a table first written at index 2 can have a different
+    # length if the compiler creates a hash instead of duplicating TDUP.
+    nil = Expr("literal", "nil", pc=pc)
+    if not table.args:
+        return replace(table, args=(nil,))
+    hint = p.jit_tables[pc]
+    if table.args[-1].expand:
+        if not any(
+            f.kind == "literal"
+            or (
+                f.kind == "pair"
+                and (
+                    f.text
+                    or (
+                        f.args[0].kind == "literal"
+                        and (f.args[0].text.startswith('"') or f.args[1].kind == "literal")
+                    )
+                )
+            )
+            for f in table.args[:-1]
+        ):
+            # All surviving stores are dynamic. The empty TDUP still
+            # needs a constant. A keyed hole leaves the open offset intact.
+            width = sum(f.kind != "pair" for f in table.args)
+            pair = Expr("pair", args=(Expr("literal", str(width)), nil))
+            at = 0
+            if hint.previous_object_pc > p.native_pcs[pc]:
+                for i, item in enumerate(table.args[:-1], 1):
+                    at = i
+                    end = item.span[1] if item.span else item.pc
+                    if end >= 0 and p.native_pcs[end] >= hint.previous_object_pc:
+                        break
+            return replace(table, args=(*table.args[:at], pair, *table.args[at:]))
+        # A TSETM fixed prefix may start with a hole followed by a
+        # computed key. Only move the nil across explicit record fields.
+        i = next((i for i, f in enumerate(table.args) if f.kind != "pair"), 0)
+        if (
+            i
+            and table.args[i] == nil
+            and table.args[0].pc >= 0
+            and hint.previous_object_pc <= p.native_pcs[pc]
+            and p.native_pcs[pc] < hint.next_object_pc < p.native_pcs[table.args[0].pc]
+        ):
+            return replace(table, args=(nil, *table.args[:i], *table.args[i + 1 :]))
+        return table
+    indices: list[int] = []
+    for field in table.args:
+        index = _numeric_key(field)
+        if (
+            index is None
+            or index <= (indices[-1] if indices else 0)
+            or field.pc < 0
+            or index > len(table.args) + 32
+        ):
+            if all(
+                f.kind == "pair"
+                and f.pc >= 0
+                and not f.text
+                and not (f.args[0].kind == "literal" and f.args[0].text.startswith('"'))
+                for f in table.args
+            ):
+                # A constructor made only of runtime index writes would
+                # use TNEW. Place a missing nil at the point where the
+                # parser first needed a template, preserving every key.
+                at = 0
+                if hint.previous_object_pc > p.native_pcs[pc]:
+                    at = next(
+                        (
+                            i
+                            for i, item in enumerate(table.args, 1)
+                            if p.native_pcs[item.pc] >= hint.previous_object_pc
+                        ),
+                        len(table.args),
+                    )
+                return replace(table, args=(*table.args[:at], nil, *table.args[at:]))
+            return table
+        indices.append(index)
+    result = positional(table, offset=indices[-1])
+    if result is None:
+        return table
+    if len(indices) < indices[-1]:
+        return result
+    if p.native_pcs[pc] < hint.next_object_pc < p.native_pcs[table.args[0].pc] and (
+        hint.previous_object_pc <= p.native_pcs[pc]
+    ):
+        # The template already existed when the first key was written.
+        return replace(table, args=(nil, *table.args))
+    # A final nil closes the last call or vararg at one result. The
+    # original number of erased trailing holes is unrecoverable.
+    return replace(result, args=(*result.args, nil))
+
+
+def template_layout(p: Prototype, pc: int, table: Expr, *, complete: bool) -> Expr:
+    """Use the serialized array boundary to place constant numeric keys."""
+    if pc not in p.templates:
+        return table
+    if not p.templates[pc]:
+        if complete:
+            return _trimmed_template(p, pc, table)
+        return table
+    hint = p.jit_tables[pc]
+    result = restore_layout(table, hint.capacity, dump_nil_keys=hint.dump_nil_keys)
+    if hint.dump_nil_keys:
+        nil_keys: set[Key] = set()
+        known: set[Key] = set()
+        for key, value in p.templates[pc]:
+            text = literal(key, "5.1")
+            slot = int(text) if text.isdecimal() and len(text) <= 10 else text
+            known.add(slot)
+            if value is None:
+                nil_keys.add(slot)
+        if nil_keys or (result.args and result.args[-1].expand):
+            result = retain_nil_keys(result, hint.capacity, nil_keys, known)
+    return result
 
 
 def empty_arguments(p: Prototype, ssa: SSA) -> set[int]:
@@ -99,7 +230,12 @@ def place_constants(p: Prototype, pc: int, table: Expr, offset: int | None = Non
 
 
 def positional(
-    table: Expr, *, offset: int | None = None, capacity: int = 0, template: bool = False
+    table: Expr,
+    *,
+    offset: int | None = None,
+    capacity: int = 0,
+    template: bool = False,
+    computed: bool = False,
 ) -> Expr | None:
     """Return a constructor with exactly 'offset' list fields before an open tail.
 
@@ -115,6 +251,15 @@ def positional(
     # An actual TDUP array bounds the padding independently of any TSETM
     # bias. Keep the expansion bounded even for a very large sparse dump.
     limit = max(len(fields) + 32, min(capacity - 1, 2047))
+    if (
+        offset is not None
+        and limit < offset <= 2047
+        and any(f.pc >= 0 and _numeric_key(f) == offset for f in fields)
+    ):
+        # At 256 the compiler switches from TSETB to TSETV with a
+        # separate key load. The last store confirms the TSETM bias
+        # even if the template writer trimmed every preceding nil.
+        limit = offset
     if offset is not None and not 0 <= offset <= limit:
         # A sparse bias in a TSETM operand is not a request to print billions
         # of nils. Leave the isolated flush to the ordinary helper.
@@ -132,6 +277,9 @@ def positional(
                 ordered.append((0, pair))
                 continue
         elif field.text or (field.args[0].kind == "literal" and field.args[0].text.startswith('"')):
+            ordered.append((0, field))
+            continue
+        elif computed and field.pc >= 0 and field.args[0].kind != "literal":
             ordered.append((0, field))
             continue
         else:
@@ -200,7 +348,105 @@ def positional(
     return replace(table, args=(*result, *extra))
 
 
-def open_constructor(table: Expr, fields: list[Expr], tail: Expr, offset: int) -> Expr | None:
+def ordered_tail(
+    table: Expr, fields: list[Expr], tail: Expr, offset: int, *, template: bool
+) -> Expr | None:
+    """Keep repeated stores in execution order before a native TSETM.
+
+    Repeated numeric writes need not consume another list slot. TSETM
+    fixes the number of positional values, and a prior TDUP can account
+    for erased nils. Never add holes to a TNEW constructor.
+    """
+    # An earlier fold can have printed the whole sparse array.
+    # Outliers beyond the TSETM prefix must remain explicitly keyed.
+    implicit = sum(f.kind != "pair" for f in fields)
+    if template and implicit > offset:
+        expanded = []
+        index = 0
+        for item in fields:
+            if item.kind != "pair":
+                index += 1
+                if index > offset:
+                    key_expr = Expr("literal", str(index))
+                    if item.kind == "literal" and item.pc == table.pc:
+                        if item.text == "nil":
+                            continue
+                        item = Expr("pair", args=(key_expr, item))
+                    elif item.span and item.span[1] > table.pc and not item.expand:
+                        # Positional printing retained the native store
+                        # in the span. Restore its index for this prefix.
+                        item = Expr("pair", args=(key_expr, item), pc=item.span[1])
+                    else:
+                        return None
+            expanded.append(item)
+        fields = expanded
+        implicit = offset
+    if not implicit <= offset <= len(fields) + 32 or any(f.expand for f in fields):
+        return None
+
+    def name(f: Expr) -> str:
+        if f.kind != "pair":
+            return ""
+        if f.text:
+            return f'"{f.text}"'
+        key = f.args[0]
+        return key.text if key.kind == "literal" and key.text.startswith('"') else ""
+
+    runtime_names = {name(f) for f in fields if f.pc >= 0 and name(f)}
+    fixed = {
+        i: f.args[-1]
+        for f in fields
+        if f.pc < 0 and (i := _numeric_key(f)) is not None and implicit < i <= offset
+    }
+    if fixed and not template:
+        return None
+    result = []
+    constants = []
+    width = 0
+    nil = Expr("literal", "nil", pc=table.pc)
+    for f in fields:
+        if f.kind != "pair":
+            width += 1
+            result.append(f)
+            continue
+        if f.pc < 0:
+            if _numeric_key(f) in fixed:
+                continue
+            if name(f) in runtime_names:
+                # Dynamic string fields already reserve their keys.
+                # A final constant remains in TDUP before the stores.
+                if f.args[-1].text != "nil":
+                    constants.append(f)
+            else:
+                result.append(f)
+            continue
+        key = _numeric_key(f)
+        value = f.args[-1]
+        if value.kind == "literal" and (f.text or f.args[0].kind == "literal"):
+            # Recompiling as a keyed literal could hoist this store
+            # before a previous runtime write.
+            return None
+        if key is not None and key not in fixed and implicit <= width < key <= offset:
+            if not template and key > width + 1:
+                return None
+            result.extend(fixed.get(i, nil) for i in range(width + 1, key))
+            start = value.span[0] if value.span else value.pc
+            if 0 <= start <= f.pc:
+                value = replace(value, span=(start, f.pc))
+            result.append(value.single())
+            width = key
+        else:
+            result.append(f)
+    if width < offset and not template:
+        return None
+    result.extend(fixed.get(i, nil) for i in range(width + 1, offset + 1))
+    result.extend(constants)
+    return replace(table, args=(*result, tail))
+
+
+def open_constructor(
+    table: Expr, fields: list[Expr], tail: Expr, offset: int, *, computed: bool = False
+) -> Expr | None:
     """Recognize a fixed prefix with a known width before an open tail."""
     count = 0
     keys: set[str] = set()
@@ -219,6 +465,10 @@ def open_constructor(table: Expr, fields: list[Expr], tail: Expr, offset: int) -
             key = f'"{field.text}"'
         elif field.args[0].kind == "literal":
             key = field.args[0].text
+        elif computed and field.pc >= 0:
+            # A dynamic TSETV is a record write, not a list value. Its
+            # position among runtime stores is preserved by positional().
+            continue
         else:
             return None
         if key in keys:
@@ -238,7 +488,7 @@ def open_constructor(table: Expr, fields: list[Expr], tail: Expr, offset: int) -
             return None
     # The TSETM offset fixes the list width. Gaps between dynamic
     # stores and before the tail can therefore be restored as nils.
-    fixed = positional(replace(table, args=tuple(fields)), offset=offset)
+    fixed = positional(replace(table, args=tuple(fields)), offset=offset, computed=computed)
     if fixed is None:
         return None
     return replace(fixed, args=(*fixed.args, tail))

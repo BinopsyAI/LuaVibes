@@ -121,6 +121,33 @@ def test_jit_template_contents_are_part_of_identity() -> None:
     assert changes(a, replace(a, objects=[Table((True,), ())])) == ["objects"]
 
 
+def test_jit_layout_evidence_does_not_relax_identity() -> None:
+    chunk = load(CORPUS / "dialects/luajit-v2.1-debug.luac")
+    assert isinstance(chunk.main, JitPrototype)
+    obj = Table((None, True), ((b"a", 1), (b"b", 2)))
+
+    def with_table(t: Table):
+        assert isinstance(chunk.main, JitPrototype)
+        return replace(chunk, main=replace(chunk.main, objects=[t, *chunk.main.objects[1:]]))
+
+    for other, kind in (
+        (Table(obj.array, obj.pairs[::-1]), "hash-order"),
+        (Table((), ((1.0, True), *obj.pairs)), "array-hash-storage"),
+        (Table(obj.array, (*obj.pairs, (b"c", None))), "nil-reservations"),
+    ):
+        check = compare_chunks(with_table(obj), with_table(other))
+        assert check.status == "structural"
+        assert check.details["jit_table_layout"] == {kind: 1}
+    for other in (
+        Table((None, 1), obj.pairs),
+        Table(obj.array, ((b"a", 1.0), (b"b", 2))),
+        Table(obj.array, (*obj.pairs, (b"a", None))),
+    ):
+        check = compare_chunks(with_table(obj), with_table(other))
+        assert check.status != "exact"
+        assert "jit_table_layout" not in check.details
+
+
 def test_reject_inconsistent_maps_and_duplicate_records() -> None:
     t = load(CORPUS / "chunks/armv7-5.4-strip.luac")
     d = load(CORPUS / "chunks/aarch64-5.4-debug.luac")

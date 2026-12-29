@@ -35,6 +35,8 @@ class TableHint:
     previous_object_pc: int = -1
     next_object_pc: int = -1
     hash_bits: int = 0
+    # Revision 1 records occupied hash keys even when their value is nil.
+    dump_nil_keys: bool = False
 
 
 @dataclass(slots=True)

@@ -18,6 +18,7 @@ from .ast import Expr, Statement, render
 from .expressions import recover_values
 from .hints import NameHint, suggestions, surviving_slots
 from .iterators import restore_initializers
+from .jit_layout import ERASED_VALUE
 from .lift import Lifter
 from .names import ChunkNames, Names
 from .result import Diagnostic, LineMap, Origin, Reconstruction, make_map, native
@@ -970,6 +971,26 @@ def _reconstruct(
                 lift.helper = None
         if lift.helper:
             helpers.add(path)
+        if original.is_jit and any(h.dump_nil_keys for h in p.jit_tables.values()):
+            erased = {
+                part.pc
+                for node in items
+                for stmt in node.walk()
+                for expr in (*stmt.lhs, *stmt.rhs)
+                for part in expr.walk()
+                if part.kind == "literal" and part.text == ERASED_VALUE
+            }
+            for pc in sorted(erased):
+                issues.append(
+                    Diagnostic(
+                        "template-overwrite",
+                        "a temporary template value was erased during compilation. "
+                        "The marked false is a placeholder for that unknown value",
+                        path,
+                        native(p, pc) + 1,
+                        "info",
+                    )
+                )
         if p.stack_version:
             from ..stack.source import fold_guards
 

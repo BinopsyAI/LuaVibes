@@ -85,13 +85,23 @@ def test_partial_symbol_directory_for_batch(fixtures: Path, tmp_path: Path) -> N
     assert main([*opts, "--strict"]) == 1
 
 
+def test_strict_accepts_ordered_jit_stores(pattern_bytes: dict[str, bytes], tmp_path: Path) -> None:
+    path = tmp_path / "ordered.luac"
+    path.write_bytes(pattern_bytes["jit-helper"])
+    dest = tmp_path / "ordered.lua"
+    assert main([str(path), "--strict", "-o", str(dest)]) == 0
+    source = dest.read_text()
+    assert "{First(), [key] = Second(), Last()}" in source
+    assert "append_values" not in source
+
+
 def test_strict_and_missing_compiler_preserve_source(
     pattern_bytes: dict[str, bytes], tmp_path: Path, capsys
 ) -> None:
-    # This computed key prevents the open constructor fold, so strict
-    # reconstruction must decline even without an installed compiler.
+    # PUC batches a conditional list after a computed-key record.
+    # Strict reconstruction must decline even without a compiler.
     path = tmp_path / "needs-helper.luac"
-    path.write_bytes(pattern_bytes["jit-helper"])
+    path.write_bytes(pattern_bytes["puc-helper"])
     dest = tmp_path / "existing.lua"
     dest.write_text("preserve")
     report = tmp_path / "report.json"
