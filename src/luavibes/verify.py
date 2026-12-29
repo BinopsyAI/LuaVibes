@@ -32,6 +32,7 @@ from .errors import LuaError, ReconstructionError
 from .folding import Key, folded_booleans
 from .ir import delayed_lookup, list_offset
 from .jit.opcodes import PRIMITIVES, Op, decode
+from .jit.profiles import HISTORY, Writer
 from .jit.reader import FR2, CData, JitPrototype, Table
 from .luau import LuauChunk
 from .luau.profiles import PROFILES
@@ -80,6 +81,56 @@ def _profile(c: Chunk) -> str:
     return f"Lua {c.version} {h.variant} (integer={h.integer_size}, number={h.number_size}, integral={h.integral})"
 
 
+def _compiler_root() -> Path | None:
+    if not sys.platform.startswith("linux"):
+        return None
+    configured = os.environ.get("LUAVIBES_COMPILER_ROOT")
+    if configured:
+        return Path(configured).resolve()
+    pkg = Path(__file__).resolve().parent
+    return pkg.parent.parent if pkg.parent.name == "src" else None
+
+
+def jit_history_files() -> tuple[Path, ...]:
+    """Files that a history run must protect, even when a probe fails."""
+    root = _compiler_root()
+    if root is None:
+        return ()
+    variants = ["luajit-fr1", "luajit-v2.1"]
+    variants.extend(w.variant(fr2) for w in HISTORY for fr2 in (False, True))
+    return tuple(
+        root / ".cache/dialects" / name / filename
+        for name in variants
+        for filename in ("luajit", "build.json")
+    )
+
+
+def _historical_program(writer: Writer, fr2: bool) -> tuple[Path, str]:
+    """Historical references are optional local builds, never PATH lookups."""
+    root = _compiler_root()
+    if root is None:
+        raise _Failure("unavailable", "no trusted LuaJIT reference build root")
+    name = writer.variant(fr2)
+    directory = root / ".cache/dialects" / name
+    program = directory / "luajit"
+    receipt = directory / "build.json"
+    if not receipt.is_file() or not program.is_file():
+        raise _Failure(
+            "unavailable", f"missing {name}, build with tools/build_dialects.py --jit-history"
+        )
+    try:
+        record = json.loads(receipt.read_text())
+        if not isinstance(record, dict) or not writer.matches(record, fr2):
+            raise _Failure("incompatible", f"unexpected version, source or build flags for {name}")
+        with program.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if record["files"]["luajit"] != digest:
+            raise _Failure("unavailable", f"{name} checksum differs from its build record")
+    except (KeyError, TypeError, json.JSONDecodeError) as exc:
+        raise _Failure("unavailable", f"invalid {name} build record") from exc
+    return program.resolve(), digest
+
+
 def _program(c: Chunk, explicit: str | Path | None) -> Path:
     if explicit is not None:
         p = Path(explicit).resolve()
@@ -88,10 +139,8 @@ def _program(c: Chunk, explicit: str | Path | None) -> Path:
         return p
     # Only consider the project's own checksummed native build or tools
     # on an absolute PATH entry. Never search next to an input by default.
-    pkg = Path(__file__).resolve().parent
-    configured = os.environ.get("LUAVIBES_COMPILER_ROOT")
-    if (configured or pkg.parent.name == "src") and sys.platform.startswith("linux"):
-        root = Path(configured).resolve() if configured else pkg.parent.parent
+    root = _compiler_root()
+    if root is not None:
         version = c.version
         machine = os.uname().machine
         arch = {"i386": "x86", "i686": "x86", "armv7l": "armv7"}.get(machine, machine)
@@ -138,7 +187,7 @@ def _program(c: Chunk, explicit: str | Path | None) -> Path:
             except (KeyError, TypeError, json.JSONDecodeError) as exc:
                 raise _Failure("unavailable", "invalid compiler build record") from exc
             return candidate.resolve()
-        if configured:
+        if os.environ.get("LUAVIBES_COMPILER_ROOT"):
             raise _Failure(
                 "unavailable", f"missing compiler or build record for {_profile(c)} under {root}"
             )
@@ -1269,7 +1318,7 @@ def _text_rounding_only(text: Chunk, precise: Chunk) -> bool:
     return changed
 
 
-def verify(
+def _verify_one(
     chunk: Chunk,
     recovered: Reconstruction | str,
     *,
@@ -1389,3 +1438,87 @@ def verify(
         return Verification(exc.status, str(exc), selected, details)
     except (OSError, LuaError, UnicodeError) as exc:
         return Verification("unavailable", str(exc), selected)
+
+
+def verify(
+    chunk: Chunk,
+    recovered: Reconstruction | str,
+    *,
+    compiler: str | Path | None = None,
+    timeout: float = 10,
+    table: OpcodeTable | None = None,
+    protected: tuple[Path, ...] = (),
+    prefer_exact: bool = False,
+    jit_history: bool = False,
+) -> Verification:
+    """Compile text without executing the input or the result.
+
+    With jit_history, compare the very same text against each installed
+    LuaJIT 2.1 reference. Only a complete exact result can supersede the
+    primary verdict. Each writer keeps its own comparison in the report.
+    """
+    if compiler is not None and jit_history:
+        raise ValueError("choose a single compiler or the LuaJIT reference set")
+    history = jit_history and chunk.is_jit and chunk.version == "LuaJIT 2.1"
+    if history and protected:
+        try:
+            if any(
+                path.exists() and candidate.exists() and path.samefile(candidate)
+                for candidate in jit_history_files()
+                for path in protected
+            ):
+                return Verification(
+                    "unavailable", "a compiler or its build record overlaps input or output"
+                )
+        except OSError as exc:
+            return Verification("unavailable", str(exc))
+    primary = _verify_one(
+        chunk,
+        recovered,
+        compiler=compiler,
+        timeout=timeout,
+        table=table,
+        protected=protected,
+        prefer_exact=prefer_exact,
+    )
+    if not history or primary.status == "invalid-source":
+        return primary
+    if primary.compiler:
+        try:
+            if any(p.exists() and p.samefile(primary.compiler) for p in protected):
+                return primary
+        except OSError as exc:
+            return Verification("unavailable", str(exc), primary.compiler)
+    chosen, profile = primary, "default"
+    reports = [{"profile": profile, **primary.as_dict()}]
+    fr2 = bool(chunk.header.dump_flags & FR2)
+    for writer in HISTORY:
+        name = writer.variant(fr2)
+        evidence = {"profile": name, "revision": writer.revision, "archive_sha256": writer.sha256}
+        try:
+            program, digest = _historical_program(writer, fr2)
+            evidence["compiler_sha256"] = digest
+            trial = _verify_one(
+                chunk,
+                recovered,
+                compiler=program,
+                timeout=timeout,
+                table=table,
+                protected=protected,
+                prefer_exact=prefer_exact,
+            )
+        except _Failure as exc:
+            trial = Verification(exc.status, str(exc))
+        except (OSError, UnicodeError) as exc:
+            trial = Verification("unavailable", str(exc))
+        reports.append({**evidence, **trial.as_dict()})
+        if trial.status == "exact" and chosen.status != "exact":
+            chosen, profile = trial, name
+    message = chosen.message
+    if chosen is not primary:
+        message += f" ({profile}, primary result {primary.status})"
+    details = {
+        **chosen.details,
+        "jit_history": {"selected": profile, "writers": reports},
+    }
+    return Verification(chosen.status, message, chosen.compiler, details)

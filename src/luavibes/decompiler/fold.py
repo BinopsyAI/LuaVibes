@@ -13,12 +13,13 @@ from ..opcodes import Instruction
 from ..opcodes.tables import BINARY, COMPARE, UNARY
 from ..patterns.policy import Guidance
 from .ast import Expr, Statement, invert
+from .jit_order import LegacyOrder
 from .jit_tables import (
-    empty_arguments,
     open_constructor,
     ordered_tail,
     place_constants,
     positional,
+    private_arguments,
     template_layout,
 )
 from .names import Names
@@ -125,6 +126,7 @@ class Folder:
         self.order_conflicts = {match.span.pc for match in guidance.conflicts}
         self.stack_version = stack_version
         self.jit = jit
+        self.legacy_order: LegacyOrder | None = None
         self.generic_iterators = (
             {site.pc for site in jit.jit_iterator_inputs if site.instack and not site.specialized}
             if jit
@@ -189,7 +191,7 @@ class Folder:
             if end and end.modern and end.name in ("RETURN0", "RETURN") and end.b == 1
             else None
         )
-        self.empty_arguments = empty_arguments(jit, ssa) if jit else set()
+        self.private_arguments = private_arguments(jit, ssa) if jit else set()
         self.string_templates = (
             {
                 pc
@@ -997,9 +999,10 @@ class Folder:
                     hint = self.jit.jit_tables[at]
                     if (
                         _key(left) in self.reserved_keys.get(at, {})
+                        or (self.legacy_order is not None and store.pc in self.legacy_order.stores)
                         or hint.previous_object_pc > self.jit.native_pcs[at]
                         or not self.jit.templates[at]
-                        or at in self.empty_arguments
+                        or at in self.private_arguments
                         or (
                             prev.rhs[0].kind not in ("call", "method")
                             and store.pc + 1 < len(code)
@@ -1760,6 +1763,8 @@ class Folder:
                 table = replace(table, args=(*table.args[:end], *fields, *table.args[end:]))
             if not (table.args and table.args[-1].expand):
                 table = place_constants(self.jit, pc, table)
+                if self.legacy_order is not None:
+                    table = self.legacy_order.arrange(pc, table)
                 if hint.capacity:
                     # The serialized TDUP array includes slot zero. Retain
                     # leading holes and the original array storage when a
@@ -1857,7 +1862,7 @@ class Folder:
                 if key is not None and key.startswith('"'):
                     if (
                         key not in self.reserved_keys.get(prev.pc, {})
-                        and (prev.pc not in self.empty_arguments or s.rhs[0].kind == "literal")
+                        and (prev.pc not in self.private_arguments or s.rhs[0].kind == "literal")
                         and not self._unreserved_field(prev, s)
                     ):
                         return False
@@ -2008,14 +2013,15 @@ class Folder:
             or self.jit.jit_tables[init.pc].capacity
         ):
             return False
+        missing = self.legacy_order is not None and store.pc in self.legacy_order.stores
         if store.start == store.pc:
-            return store.rhs[0].kind == "reg" and self._embedded_record(init, store)
+            return store.rhs[0].kind == "reg" and (missing or self._embedded_record(init, store))
         # In a constructor, the parser first evaluates the value, then
         # interns the field name. A later assignment interns its key first.
         order = self._field_order(replace(store, last=store.pc - 1), store)
         if order is not None:
             return order == "value"
-        if self._embedded_record(init, store):
+        if missing or self._embedded_record(init, store):
             return True
         if (
             not init.rhs[0].args

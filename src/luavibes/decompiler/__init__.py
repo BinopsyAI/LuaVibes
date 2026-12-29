@@ -19,6 +19,7 @@ from .expressions import recover_values
 from .hints import NameHint, suggestions, surviving_slots
 from .iterators import iterator_aliases, restore_initializers
 from .jit_layout import ERASED_VALUE
+from .jit_order import LegacyOrder, physical_order
 from .lift import Lifter
 from .names import ChunkNames, Names
 from .result import Diagnostic, LineMap, Origin, Reconstruction, make_map, native
@@ -759,6 +760,7 @@ def _reconstruct(
     if chunk.inspection_only:
         raise ReconstructionError(f"source recovery unavailable for {chunk.version}, use --disasm")
     whole = chunk
+    legacy_order = physical_order(whole)
     compiler_profile = profile(chunk) if use_patterns and table is None else None
     decisions: list[Evidence] = []
     rejected: list[Evidence] = []
@@ -1024,6 +1026,8 @@ def _reconstruct(
             compiler_profile,
         )
         lift.outer_names = occupied
+        if legacy_order and p.templates:
+            lift.folder.legacy_order = LegacyOrder(p, ssa)
         flat = lift.run()
         if version in ("5.4", "5.5"):
             capture_attributes(lift, upvalue_writes)
@@ -1209,6 +1213,21 @@ def _reconstruct(
                         "ISNEXT. The original identifier is unavailable",
                         origin_path,
                         native(p, pc) + 1,
+                        "info",
+                    )
+                )
+        if source_order := lift.folder.legacy_order:
+            inferred = source_order.changed | {
+                pc for pc, _ in lift.folder.consumed if pc in source_order.stores
+            }
+            if inferred:
+                issues.append(
+                    Diagnostic(
+                        "template-order",
+                        "inferred literal field placement using LuaJIT 2.1.0-beta3 table order. "
+                        "Other insertion orders can produce the same dump",
+                        origin_path,
+                        native(p, min(inferred)) + 1,
                         "info",
                     )
                 )

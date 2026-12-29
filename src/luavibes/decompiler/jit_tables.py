@@ -140,12 +140,11 @@ def template_layout(p: Prototype, pc: int, table: Expr, *, complete: bool) -> Ex
     return result
 
 
-def empty_arguments(p: Prototype, ssa: SSA) -> set[int]:
-    """Find unreserved TDUPs in private arguments and nested list entries.
+def private_arguments(p: Prototype, ssa: SSA) -> set[int]:
+    """Find unreserved TDUPs in private argument and result slots.
 
-    A dump can omit the placeholder hash slots of dynamic fields. A single
-    fixed call must consume the fresh table after those writes. Do not
-    assume the same for a local table, a computed key or a later mutation.
+    A dump can omit the placeholder hash slots of dynamic fields. A
+    repeated read, computed key or later mutation ends this evidence.
     """
     result = set()
     code = ssa.cfg.code
@@ -187,12 +186,16 @@ def empty_arguments(p: Prototype, ssa: SSA) -> set[int]:
                 )
             ):
                 continue
-        elif (
-            template
-            or last.name not in ("CALL", "TAILCALL")
-            or not first <= reg < first + last.b - 1
-        ):
+        elif last.name == "RETURN":
+            # A single RET1 can return a local in place. A fixed
+            # multi-result RET copies named locals to fresh slots.
+            if last.b <= 2 or not last.a <= reg < last.a + last.b - 1:
+                continue
+        elif last.name not in ("CALL", "TAILCALL") or not first <= reg < first + last.b - 1:
             continue
+        # A saved local would be copied into the argument window.
+        # A direct argument can also have a nonempty constant prefix
+        # in writers that omit the other named fields from TDUP.
         if all(
             op.name == "SETTABLE"
             and op.a == reg

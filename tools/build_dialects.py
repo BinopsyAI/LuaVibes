@@ -8,16 +8,21 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
-from targets import CACHE, RELEASES, TARGETS, TOOLS, digest, fetch, run_logged, unpack
+from targets import CACHE, RELEASES, ROOT, TARGETS, TOOLS, digest, fetch, run_logged, unpack
+
+sys.path.insert(0, str(ROOT / "src"))
+from luavibes.jit.profiles import HISTORY
 
 OUT = CACHE / "dialects"
 NATIVE_JIT = ("luajit-v2.0", "luajit-v2.1", "luajit-fr1")
 CROSS_JIT = {f"jit-{name}": TARGETS[name] for name in ("x86", "armv7", "aarch64", "mips64")}
 JIT = (*NATIVE_JIT, *CROSS_JIT)
 LNUM = ("lnum32", "lnum64")
+HISTORICAL = {w.variant(fr2): (w, fr2) for w in HISTORY for fr2 in (False, True)}
 
 
 def build(name: str, inputs: dict[str, Path], jobs: int, force: bool) -> None:
@@ -25,12 +30,19 @@ def build(name: str, inputs: dict[str, Path], jobs: int, force: bool) -> None:
     abi = CROSS_JIT.get(name)
     log = OUT / f"{name}.log"
     receipt = target / "build.json"
-    compiler = "luajit" if name in JIT else "luac"
+    historical = HISTORICAL.get(name)
+    compiler = "luajit" if name in JIT or name in HISTORICAL else "luac"
     fingerprints = {k: digest(p) for k, p in inputs.items()}
     if not force and receipt.is_file():
         previous = json.loads(receipt.read_text())
-        if previous.get("inputs") == fingerprints and all(
-            (target / f).is_file() and digest(target / f) == h for f, h in previous["files"].items()
+        if (
+            previous.get("inputs") == fingerprints
+            and compiler in previous.get("files", {})
+            and (not historical or historical[0].matches(previous, historical[1]))
+            and all(
+                (target / f).is_file() and digest(target / f) == h
+                for f, h in previous["files"].items()
+            )
         ):
             print(name, "verified")
             return
@@ -46,11 +58,16 @@ def build(name: str, inputs: dict[str, Path], jobs: int, force: bool) -> None:
             "SOURCE_DATE_EPOCH": "0",
         }
         files: tuple[str, ...]
-        if name in JIT:
-            release = "luajit-v2.0" if name == "luajit-v2.0" else "luajit-v2.1"
+        if compiler == "luajit":
+            if historical:
+                writer, fr2 = historical
+                release = writer.name
+                flags = writer.flags(fr2)
+            else:
+                release = "luajit-v2.0" if name == "luajit-v2.0" else "luajit-v2.1"
+                flags = "-DLUAJIT_DISABLE_GC64" if name == "luajit-fr1" else ""
             unpack(inputs[release], work)
             src = next(work.glob("LuaJIT-*/src"))
-            flags = "-DLUAJIT_DISABLE_GC64" if name == "luajit-fr1" else ""
             cmd = ["make", f"-j{jobs}", "BUILDMODE=static", f"XCFLAGS={flags}"]
             if abi:
                 # buildvm must run on the host at the target word size.
@@ -78,6 +95,18 @@ def build(name: str, inputs: dict[str, Path], jobs: int, force: bool) -> None:
             cmd = ["make", f"-j{jobs}", "all", f"CFLAGS={flags}"]
             files = ("lua", "luac")
         run_logged(cmd, src, log, env=env)
+        if historical:
+            # Ask the writer for its dump header. The frame flag is a
+            # property of the built VM, independent of the version text.
+            probe = subprocess.run(
+                [src / compiler, "-joff", "-e", "io.write(string.dump(function() end, true))"],
+                check=True,
+                capture_output=True,
+                timeout=10,
+                env=env,
+            ).stdout
+            if not probe.startswith(b"\x1bLJ\x02") or len(probe) < 5 or bool(probe[4] & 8) != fr2:
+                raise ValueError(f"unexpected LuaJIT frame mode for {name}")
         if abi:
             abi.check_elf(src / compiler)
         version = (
@@ -102,6 +131,8 @@ def build(name: str, inputs: dict[str, Path], jobs: int, force: bool) -> None:
             "inputs": fingerprints,
             "files": {f: digest(target / f) for f in files},
         }
+        if historical and not historical[0].matches(record, historical[1]):
+            raise ValueError(f"unexpected reference writer build for {name}")
         receipt.write_text(json.dumps(record, indent=2) + "\n")
 
 
@@ -109,6 +140,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--force", action="store_true")
+    parser.add_argument(
+        "--jit-history",
+        action="store_true",
+        help="also build pinned historical LuaJIT 2.1 FR1 and FR2 reference writers",
+    )
     parser.add_argument(
         "--cross", action="store_true", help="Also build x86, ARMv7, AArch64 and MIPS64 LuaJIT"
     )
@@ -125,6 +161,11 @@ def main() -> None:
         if name in CROSS_JIT:
             CROSS_JIT[name].install(args.offline)
         build(name, inputs, args.jobs, args.force)
+    if args.jit_history:
+        for name, (writer, _) in HISTORICAL.items():
+            url = "https://codeload.github.com/LuaJIT/LuaJIT/tar.gz/" + writer.revision
+            archive = fetch(url, writer.sha256, args.offline)
+            build(name, {writer.name: archive}, args.jobs, args.force)
 
 
 if __name__ == "__main__":

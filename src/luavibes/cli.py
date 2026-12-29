@@ -27,6 +27,7 @@ from .jit import MAGIC as JIT_MAGIC
 from .opcodes import OpcodeTable
 from .patterns.catalog import catalog_text, pattern_catalog
 from .symbols import MissingSymbols, symbol_file, symbol_map
+from .verify import jit_history_files
 
 
 def parser() -> argparse.ArgumentParser:
@@ -197,6 +198,11 @@ def parser() -> argparse.ArgumentParser:
         "--verify",
         action="store_true",
         help="compile recovered text and compare structure without running it",
+    )
+    p.add_argument(
+        "--verify-jit-history",
+        action="store_true",
+        help="verify and compare LuaJIT 2.1 output with optional historical writers",
     )
     p.add_argument(
         "--verify-report",
@@ -464,7 +470,19 @@ class _Run:
             )
             if p is not None
         )
+        self.history = jit_history_files() if args.verify_jit_history else ()
+        self.inputs += self.history
         self.protected = self.inputs + ((args.verify_report,) if args.verify_report else ())
+
+    def check_history(self, path: Path) -> None:
+        # An absent compiler or receipt is still a file location. A
+        # recursive or sidecar output must not create a directory there.
+        if self.history:
+            resolved = path.resolve()
+            for item in self.history:
+                target = item.resolve()
+                if target in resolved.parents or resolved in target.parents:
+                    raise LuaError(f"output overlaps a compiler or build record: {item}")
 
     def sidecar(self, path: Path, dest: Path | None, multiple: bool) -> Path | None:
         a = self.args
@@ -515,6 +533,7 @@ class _Run:
             if first in second.parents or second in first.parents:
                 raise LuaError("source and source map paths overlap")
         for p in paths:
+            self.check_history(p)
             _protect(p, forbidden)
             if batch:
                 root = (
@@ -572,6 +591,7 @@ class _Run:
                 table=table,
                 protected=outputs,
                 prefer_exact=a.strict,
+                jit_history=a.verify_jit_history,
             )
             receipt.update(check.as_dict())
             if check.compiler and a.verify_report:
@@ -865,6 +885,10 @@ def main(argv: list[str] | None = None) -> int:
         cli.error("--pattern-profile requires --pattern-catalog")
     if args.verify_timeout is None:
         args.verify_timeout = 10
+    if args.verify_jit_history:
+        if args.compiler:
+            cli.error("choose --compiler or --verify-jit-history")
+        args.verify = True
     commands.configure(args, cli)
     if args.input is None and isinstance(args.source_map, Path):
         args.input, args.source_map = args.source_map, True
@@ -985,6 +1009,7 @@ def main(argv: list[str] | None = None) -> int:
     run = _Run(args)
     try:
         if args.verify_report:
+            run.check_history(args.verify_report)
             extra_paths = []
             if args.output:
                 extra_paths.append(args.output)
