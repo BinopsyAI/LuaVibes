@@ -69,7 +69,10 @@ def test_reject_dynamically_linked_engine() -> None:
         ("luajit-v2.0", 1, False),
         ("luajit-fr1", 2, False),
         ("luajit-v2.1", 2, True),
-        *((profile, 2, fr2) for profile, (_, fr2) in engines.HISTORICAL.items()),
+        *(
+            (profile, writer.dump_revision, fr2)
+            for profile, (writer, fr2) in engines.HISTORICAL.items()
+        ),
     ],
 )
 def test_static_jit_dump_profile(profile: str, version: int, fr2: bool) -> None:

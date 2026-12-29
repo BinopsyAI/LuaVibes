@@ -1,7 +1,8 @@
-"""Optional reference writers for the LuaJIT 2.1 dump format."""
+"""Optional LuaJIT reference writers grouped by dump revision."""
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 
@@ -12,8 +13,19 @@ class Writer:
     revision: str
     sha256: str
     default_fr2: bool
+    dump_revision: int = 2
+
+    @property
+    def frame_modes(self) -> tuple[bool, ...]:
+        return (False, True) if self.dump_revision == 2 else (False,)
+
+    @property
+    def lua_version(self) -> str:
+        return "LuaJIT 2.0" if self.dump_revision == 1 else "LuaJIT 2.1"
 
     def variant(self, fr2: bool) -> str:
+        if fr2 not in self.frame_modes:
+            raise ValueError("LuaJIT dump revision 1 has no FR2 encoding")
         return self.name + ("-fr2" if fr2 else "-fr1")
 
     def flags(self, fr2: bool) -> str:
@@ -21,7 +33,7 @@ class Writer:
             return ""
         return "-DLUAJIT_ENABLE_GC64" if fr2 else "-DLUAJIT_DISABLE_GC64"
 
-    def matches(self, record: dict[str, object], fr2: bool) -> bool:
+    def matches(self, record: Mapping[str, object], fr2: bool) -> bool:
         version = record.get("version")
         return (
             isinstance(version, str)
@@ -31,9 +43,17 @@ class Writer:
         )
 
 
-# Both precede the change that serializes reserved nil-valued keys.
+# These writers precede the change that saves reserved nil-valued keys.
 # The January writer also understands deterministic string.dump output.
 HISTORY = (
+    Writer(
+        "luajit-2.0-2024-01",
+        "2.0.1706707763",
+        "14987af80ab583514f19ef36d1023655324fc757",
+        "9922e67bfddb02fb218a27d3228855d774dabce7957e10b2eb9c074d8a52ed93",
+        False,
+        dump_revision=1,
+    ),
     Writer(
         "luajit-2024-01",
         "2.1.1706707900",

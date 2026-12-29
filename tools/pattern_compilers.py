@@ -35,6 +35,9 @@ class Compiler:
     @property
     def version(self) -> str:
         if self.family == "luajit":
+            historical = build_dialects.HISTORICAL.get(self.release)
+            if historical:
+                return historical[0].lua_version.removeprefix("LuaJIT ")
             return "2.0" if self.release == "luajit-v2.0" else "2.1"
         if self.family == "lnum":
             return "5.1"
@@ -125,6 +128,19 @@ class Compiler:
         base = build_dialects.OUT / self.release
         exe = "luajit" if self.family == "luajit" else "luac"
         stamp = json.loads((base / "build.json").read_text())
+        historical = (
+            build_dialects.HISTORICAL.get(self.release) if self.family == "luajit" else None
+        )
+        if historical:
+            writer, fr2 = historical
+            files = stamp.get("files") if isinstance(stamp, dict) else None
+            if (
+                not isinstance(files, dict)
+                or not writer.matches(stamp, fr2)
+                or digest(base / exe) != files.get(exe)
+            ):
+                raise ValueError(f"unverified dialect compiler {self.name}")
+            return record | dict(source=writer.sha256, flags=writer.flags(fr2))
         pins = json.loads((TOOLS / "dialects.json").read_text())
         expected = {name: row["sha256"] for name, row in pins.items()}
         expected["lua-5.1"] = RELEASES["5.1"][1]
@@ -152,9 +168,11 @@ class Compiler:
             data, _ = compile_source(self.release, abi, src, modes(self.release)[self.mode])
         elif self.family == "luajit":
             exe = build_dialects.OUT / self.release / "luajit"
-            flags = (
-                ('"ds"' if stripped else '"d"') if self.version == "2.1" else str(stripped).lower()
-            )
+            # Beta3 uses the same boolean strip argument as LuaJIT 2.0.
+            if self.version == "2.1" and not self.release.startswith("luajit-beta3-"):
+                flags = '"ds"' if stripped else '"d"'
+            else:
+                flags = "true" if stripped else "false"
             driver = (
                 'local s=io.read("*a");assert(s:byte(1)~=27);'
                 'local f=assert(loadstring(s,"=probe"));'

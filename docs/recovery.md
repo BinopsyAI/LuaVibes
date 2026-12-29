@@ -130,7 +130,7 @@ The `--luau --dec` source backend uses the original dump's PC positions and matc
 
 ## Compiler selection
 
-Use `--compiler PATH` for a trusted, matching `luac`, `luau-compile` or LuaJIT executable. Do not point this option at a program from an untrusted input tree. In a Linux checkout the default is a native build whose hash matches its build record. For an installed wheel set `LUAVIBES_COMPILER_ROOT` to a trusted extracted project directory containing `artifacts/` for Lua 5.1 through 5.5. Optional builds use `.cache/numeric/` for matched 32-bit number layouts, `.cache/dialects/` for LuaJIT and LNUM, `.cache/legacy/` for Lua 2.4 through 5.0, and `.cache/luau/` for Luau. An explicitly configured root must contain the selected compiler and record. Without a configured root or checkout build, LuaVibes searches absolute entries in `PATH` for a versioned or generic compiler. The portable wheel itself contains no Lua tools.
+Use `--compiler PATH` for a trusted, matching `luac`, `luau-compile` or LuaJIT executable. Do not point this option at a program from an untrusted input tree. In a Linux checkout the default is a native build whose hash matches its build record. For an installed wheel set `LUAVIBES_COMPILER_ROOT` to a trusted extracted project directory containing `artifacts/` for Lua 5.1 through 5.5. Optional builds use `.cache/numeric/` for matched 32-bit number layouts, `.cache/dialects/` for LuaJIT and LNUM, `.cache/legacy/` for Lua 2.4 through 5.0, and `.cache/luau/` for Luau. An explicitly configured root must contain the selected compiler and record. Without a configured root or checkout build, LuaVibes searches absolute entries in `PATH` for a versioned or generic compiler. If a compiler produces a valid probe with an incompatible ABI, LuaVibes checks the next distinct command name before giving up. Explicit selections and pinned builds stay authoritative. The portable wheel itself contains no Lua tools.
 
 The probe checks the Lua version, integer and number representation, and LuaJIT call frame. The chunk header generally identifies a minor release. If patch-level behavior matters, select the exact patch release yourself. A compact Lua 5.4 header can be checked with a stock 5.4 writer. LNUM32 and LNUM64 need their matching builds. LuaJIT needs the corresponding dump revision and FR1 or FR2 call layout. See [dialect builds](dialects.md).
 
@@ -138,7 +138,7 @@ Each invocation uses a temporary working directory and a minimal environment. Th
 
 ### Comparing several LuaJIT writers
 
-`--verify-jit-history` enables verification. For LuaJIT 2.1 the CLI compiles the same recovered text with the default compiler and each installed [historical reference](dialects.md#historical-luajit-writers) for the input's call frame. A single writer must reproduce the complete executable tree for an exact grade. Partial matches across different writers never combine. Other Lua versions use their ordinary verification path. Choose either this option or an explicit `--compiler`.
+`--verify-jit-history` enables verification. For LuaJIT 2.0 and 2.1 the CLI compiles the same recovered text with the default compiler and each installed [historical reference](dialects.md#historical-luajit-writers) for the input's call frame. A single writer must reproduce the complete executable tree for an exact grade. Partial matches across different writers never combine. Other Lua versions use their ordinary verification path. Choose either this option or an explicit `--compiler`.
 
 ```python
 from luavibes import load, reconstruct, verify

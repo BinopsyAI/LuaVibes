@@ -207,7 +207,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--verify-jit-history",
         action="store_true",
-        help="verify and compare LuaJIT 2.1 output with optional historical writers",
+        help="verify and compare LuaJIT 2.0 or 2.1 output with optional historical writers",
     )
     p.add_argument(
         "--verify-report",

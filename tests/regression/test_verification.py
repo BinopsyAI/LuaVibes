@@ -275,7 +275,7 @@ def test_auto_compiler_is_protected_from_report(
     import importlib
 
     module = importlib.import_module("luavibes.verify")
-    monkeypatch.setattr(module, "_program", lambda chunk, compiler: path)
+    monkeypatch.setattr(module, "_programs", lambda chunk, compiler: iter([path]))
     src = tmp_path / "input"
     src.write_bytes(execute([str(ARTIFACTS / "x86_64/5.2/luac"), "-o", "-", "-"], b"return 1")[0])
     assert main([str(src), "--verify-report", str(path)]) == 1

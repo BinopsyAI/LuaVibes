@@ -22,7 +22,7 @@ NATIVE_JIT = ("luajit-v2.0", "luajit-v2.1", "luajit-fr1")
 CROSS_JIT = {f"jit-{name}": TARGETS[name] for name in ("x86", "armv7", "aarch64", "mips64")}
 JIT = (*NATIVE_JIT, *CROSS_JIT)
 LNUM = ("lnum32", "lnum64")
-HISTORICAL = {w.variant(fr2): (w, fr2) for w in HISTORY for fr2 in (False, True)}
+HISTORICAL = {w.variant(fr2): (w, fr2) for w in HISTORY for fr2 in w.frame_modes}
 
 
 def build(name: str, inputs: dict[str, Path], jobs: int, force: bool) -> None:
@@ -105,7 +105,8 @@ def build(name: str, inputs: dict[str, Path], jobs: int, force: bool) -> None:
                 timeout=10,
                 env=env,
             ).stdout
-            if not probe.startswith(b"\x1bLJ\x02") or len(probe) < 5 or bool(probe[4] & 8) != fr2:
+            prefix = b"\x1bLJ" + bytes([writer.dump_revision])
+            if not probe.startswith(prefix) or len(probe) < 5 or bool(probe[4] & 8) != fr2:
                 raise ValueError(f"unexpected LuaJIT frame mode for {name}")
         if abi:
             abi.check_elf(src / compiler)
@@ -143,7 +144,7 @@ def main() -> None:
     parser.add_argument(
         "--jit-history",
         action="store_true",
-        help="also build pinned historical LuaJIT 2.1 FR1 and FR2 reference writers",
+        help="also build pinned LuaJIT 2.0 and 2.1 historical reference writers",
     )
     parser.add_argument(
         "--cross", action="store_true", help="Also build x86, ARMv7, AArch64 and MIPS64 LuaJIT"

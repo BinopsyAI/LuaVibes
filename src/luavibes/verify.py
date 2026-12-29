@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 from collections import Counter
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -96,8 +97,8 @@ def jit_history_files() -> tuple[Path, ...]:
     root = _compiler_root()
     if root is None:
         return ()
-    variants = ["luajit-fr1", "luajit-v2.1"]
-    variants.extend(w.variant(fr2) for w in HISTORY for fr2 in (False, True))
+    variants = ["luajit-v2.0", "luajit-fr1", "luajit-v2.1"]
+    variants.extend(w.variant(fr2) for w in HISTORY for fr2 in w.frame_modes)
     return tuple(
         root / ".cache/dialects" / name / filename
         for name in variants
@@ -176,13 +177,20 @@ def _lnum_float_program(c: Chunk) -> Path:
 
 
 def _program(c: Chunk, explicit: str | Path | None) -> Path:
+    return next(_programs(c, explicit))
+
+
+def _programs(c: Chunk, explicit: str | Path | None) -> Iterator[Path]:
+    """An explicit or pinned build is authoritative. PATH aliases may differ in ABI."""
     if explicit is not None:
         p = Path(explicit).resolve()
         if not p.is_file() or not os.access(p, os.X_OK):
             raise _Failure("unavailable", f"compiler is missing or not executable: {p}")
-        return p
+        yield p
+        return
     if c.header.variant.startswith("lnum") and c.header.number_size == 4:
-        return _lnum_float_program(c)
+        yield _lnum_float_program(c)
+        return
     # Only consider the project's own checksummed native build or tools
     # on an absolute PATH entry. Never search next to an input by default.
     root = _compiler_root()
@@ -232,7 +240,8 @@ def _program(c: Chunk, explicit: str | Path | None) -> Path:
                         )
             except (KeyError, TypeError, json.JSONDecodeError) as exc:
                 raise _Failure("unavailable", "invalid compiler build record") from exc
-            return candidate.resolve()
+            yield candidate.resolve()
+            return
         if os.environ.get("LUAVIBES_COMPILER_ROOT"):
             raise _Failure(
                 "unavailable", f"missing compiler or build record for {_profile(c)} under {root}"
@@ -245,11 +254,16 @@ def _program(c: Chunk, explicit: str | Path | None) -> Path:
         else (f"luac{c.version}", f"luac-{c.version}", "luac" + c.version.replace(".", ""), "luac")
     )
     path = os.pathsep.join(s for s in os.get_exec_path() if Path(s).is_absolute())
+    seen: set[Path] = set()
     for name in commands:
         found = shutil.which(name, path=path)
         if found:
-            return Path(found).resolve()
-    raise _Failure("unavailable", f"no compiler for {_profile(c)}, use --compiler PATH")
+            program = Path(found).resolve()
+            if program not in seen:
+                seen.add(program)
+                yield program
+    if not seen:
+        raise _Failure("unavailable", f"no compiler for {_profile(c)}, use --compiler PATH")
 
 
 def _feedback_flag(chunk: LuauChunk) -> bool:
@@ -1382,10 +1396,12 @@ def _verify_one(
     if not 0 < timeout <= 600:
         raise ValueError("compiler timeout must be positive and at most 600 seconds")
     try:
-        program = _program(chunk, compiler)
-        selected = str(program)
-        if any(p.exists() and p.samefile(program) for p in protected):
-            raise _Failure("unavailable", "refusing to use an input or output as the compiler")
+        programs = tuple(_programs(chunk, compiler))
+        for candidate in programs:
+            if any(p.exists() and p.samefile(candidate) for p in protected):
+                selected = str(candidate)
+                raise _Failure("unavailable", "refusing to use an input or output as the compiler")
+        selected = str(programs[0])
         text = recovered.source if isinstance(recovered, Reconstruction) else recovered
         if not isinstance(text, str):
             raise _Failure("invalid-source", "expected generated Lua text")
@@ -1395,8 +1411,12 @@ def _verify_one(
         luau = chunk if isinstance(chunk, LuauChunk) else None
         stack = chunk if chunk.is_stack else None
         probe_text = b"probe=1\n" if stack else b"return 1\n"
-        probe = _compile(program, probe_text, chunk.is_jit, timeout, luau, stack=stack)
-        if not compatible(chunk, probe):
+        for program in programs:
+            selected = str(program)
+            probe = _compile(program, probe_text, chunk.is_jit, timeout, luau, stack=stack)
+            if compatible(chunk, probe):
+                break
+        else:
             raise _Failure("incompatible", f"expected {_profile(chunk)}, got {_profile(probe)}")
         compiling = True
         source = (text + "\n").encode()
@@ -1500,12 +1520,16 @@ def verify(
     """Compile text without executing the input or the result.
 
     With jit_history, compare the very same text against each installed
-    LuaJIT 2.1 reference. Only a complete exact result can supersede the
+    LuaJIT reference for this dump revision. Only an exact result can replace the
     primary verdict. Each writer keeps its own comparison in the report.
     """
     if compiler is not None and jit_history:
         raise ValueError("choose a single compiler or the LuaJIT reference set")
-    history = jit_history and chunk.is_jit and chunk.version == "LuaJIT 2.1"
+    history = tuple(
+        writer
+        for writer in HISTORY
+        if jit_history and chunk.is_jit and chunk.version == writer.lua_version
+    )
     if history and protected:
         try:
             if any(
@@ -1538,7 +1562,7 @@ def verify(
     chosen, profile = primary, "default"
     reports = [{"profile": profile, **primary.as_dict()}]
     fr2 = bool(chunk.header.dump_flags & FR2)
-    for writer in HISTORY:
+    for writer in history:
         name = writer.variant(fr2)
         evidence = {"profile": name, "revision": writer.revision, "archive_sha256": writer.sha256}
         try:
