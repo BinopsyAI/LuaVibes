@@ -27,6 +27,7 @@ from runtime_compare import (
     SUBSTITUTES,
     Input,
     Pair,
+    Returns,
     compare,
     execute_pairs,
     failure_steps,
@@ -81,6 +82,11 @@ def _object(fields: list[tuple[str, Any]]) -> Any:
         if not isinstance(obj["$bytes"], str):
             raise ValueError("expected a hexadecimal byte string")
         return bytes.fromhex(obj["$bytes"])
+    if set(obj) == {"$returns"}:
+        values = obj["$returns"]
+        if not isinstance(values, list) or len(values) > 64:
+            raise ValueError("expected an array of up to 64 callback results")
+        return Returns(tuple(values))
     return obj
 
 

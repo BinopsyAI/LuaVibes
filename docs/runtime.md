@@ -72,6 +72,16 @@ Supply exactly one synthetic value per external upvalue, in the dump's slot orde
 
 For inputs that represent callbacks, use `{"$input":"return-first"}`, `return-nil`, `return-false`, `return-true`, `return-one` or `return-multiple` in that object. The last form returns the first argument, a nil and the argument count. Each callback records its arguments and order. `{"$input":"environment"}` supplies the restricted test environment, for example to a captured `_ENV`.
 
+Use `{"$returns":[7,null,false]}` to supply a callback with an exact result tuple. An empty array means zero results. An array containing a single `null` means one nil result. A callback may have up to 64 fixed results. Returned tables retain their identity across calls. These are data fixtures and cannot contain Lua source.
+
+The following input supplies a function that returns a table and a trailing nil. The second argument is a distinct recording object. Accessing a missing field on the object creates another recording object. Repeated lookups return the same field until it is assigned a different value. Calls return nil unless you select a different result with `--substitutes`.
+
+```json
+[
+  {"args": [{"$returns": [{"n": 2}, null]}, {"$input": "object"}], "calls": 2}
+]
+```
+
 By default the test environment blocks external lookups. `--libraries` exposes selected computational primitives and string, table, math and bit operations. `--substitutes nil|false|true|one|object` explicitly models unknown dependencies with inert recorders. Imports return synthetic objects. Calls on them return the chosen value. The runner records lookups, writes and calls. It never resolves vendor packages. Treat these results as evidence about the simulated interaction only. Two matching closure shapes remain inconclusive. A different visible field, a different result type or a one-sided error can still disprove agreement. File access, OS commands and dynamic loading stay unavailable to the test program.
 
 ## Reading the results

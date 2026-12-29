@@ -53,6 +53,7 @@ class Input(Enum):
     """Synthetic inputs with no host backing. Each callback records its calls."""
 
     ENVIRONMENT = "e"
+    OBJECT = "o"
     RETURN_NIL = "h0"
     RETURN_TRUE = "h1"
     RETURN_FALSE = "h2"
@@ -61,11 +62,29 @@ class Input(Enum):
     RETURN_ONE = "h5"
 
 
+@dataclass(frozen=True, slots=True)
+class Returns:
+    """A recording callback with a fixed result tuple, including trailing nils."""
+
+    values: tuple[Any, ...]
+
+
 def value(v: Any, depth: int = 0, seen: dict[int, int] | None = None) -> bytes:
     if depth >= 9:
         raise ValueError("test input too deep")
     if isinstance(v, Input):
         return v.value.encode("ascii") + b"\n"
+    if isinstance(v, Returns):
+        if len(v.values) > 64:
+            raise ValueError("too many synthetic callback results")
+        if seen is None:
+            seen = {}
+        result = bytearray(f"u{len(v.values)}\n".encode("ascii"))
+        for item in v.values:
+            result.extend(value(item, depth + 1, seen))
+            if len(result) > MAX_PACKET:
+                raise ValueError("oversize callback data")
+        return bytes(result)
     if v is None:
         return b"n\n"
     if isinstance(v, bool):

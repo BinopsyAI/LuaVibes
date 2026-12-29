@@ -112,11 +112,56 @@ local function encode(nodes)
   return text
 end
 
+local allowed, watched = {}, {}
+local function watch(name, t)
+  local original={}
+  for k,v in next,t do original[k]=v end
+  watched[#watched+1]={name=name,live=t,original=original}
+end
+local function note(event, ...)
+  if events.n>=256 then error(unsupported,0) end
+  events.n=events.n+1
+  events[events.n]=event .. ":" .. encode({pack(...)})
+end
+local next_proxy=0
+local function proxy()
+  if next_proxy>=256 then error(unsupported,0) end
+  next_proxy=next_proxy+1
+  local id="p"..next_proxy
+  local object, fields, written={},{},{}
+  watch(id,object)
+  watch(id..".fields",fields)
+  mocks[object]=id
+  return setmetatable(object,{
+    __index=function(_,key)
+      note(id..".read",key)
+      if not written[key] then
+        fields[key]=proxy()
+        written[key]=true
+      end
+      return fields[key]
+    end,
+    __newindex=function(_,key,v)
+      note(id..".write",key,v)
+      fields[key]=v
+      written[key]=true
+    end,
+    __call=function(_,...)
+      note(id..".call",...)
+      if not dependency or dependency==0 then return nil end
+      if dependency==1 then return false end
+      if dependency==2 then return true end
+      if dependency==3 then return 1 end
+      return proxy()
+    end,
+  })
+end
+
 -- Inputs are typed data, never interpolated into the source.
 -- A callback has a unique identity and a predetermined result. Snapshot
 -- its argument values immediately, before the caller can mutate a table.
 local callback_id = 0
-local function callback(kind)
+local function callback(kind,results)
   callback_id = callback_id+1
   local name = "c" .. callback_id
   local function invoke(...)
@@ -124,6 +169,7 @@ local function callback(kind)
     local args=pack(...)
     events.n=events.n+1
     events[events.n]=name .. ":" .. encode({args})
+    if results then return unpack(results,1,results.n) end
     if kind==0 then return nil end
     if kind==1 then return true end
     if kind==2 then return false end
@@ -141,6 +187,14 @@ local function take(depth)
   local token = assert(read("*l"))
   local tag, data = token:sub(1,1),token:sub(2)
   if token == "e" then return env end
+  if token == "o" then return proxy() end
+  if tag == "u" then
+    local count = assert(tonumber(data))
+    assert(count>=0 and count<=64)
+    local results = {n=count}
+    for i=1,count do results[i]=take(depth+1) end
+    return callback(nil,results)
+  end
   if token:match("^h[0-5]$") then return callback(tonumber(data)) end
   if token == "n" then return nil end
   if token == "t" then return true end
@@ -189,12 +243,6 @@ end
 
 -- This is an in-guest whitelist, not the isolation boundary. The host
 -- never runs this script. No module loading or external services.
-local allowed, watched = {}, {}
-local function watch(name, t)
-  local original={}
-  for k,v in next,t do original[k]=v end
-  watched[#watched+1]={name=name,live=t,original=original}
-end
 local function subset(lib, names)
   local result={}
   for key in names:gmatch("%S+") do result[key]=lib[key] end
@@ -238,44 +286,6 @@ local suppressed = {
   load=true, loadstring=true, dofile=true, loadfile=true, collectgarbage=true,
   getmetatable=true, setmetatable=true, getfenv=true, setfenv=true, _G=true,
 }
-local function note(event, ...)
-  if events.n>=256 then error(unsupported,0) end
-  events.n=events.n+1
-  events[events.n]=event .. ":" .. encode({pack(...)})
-end
-local next_proxy=0
-local function proxy()
-  if next_proxy>=256 then error(unsupported,0) end
-  next_proxy=next_proxy+1
-  local id="p"..next_proxy
-  local object, fields, written={},{},{}
-  watch(id,object)
-  watch(id..".fields",fields)
-  mocks[object]=id
-  return setmetatable(object,{
-    __index=function(_,key)
-      note(id..".read",key)
-      if not written[key] then
-        fields[key]=proxy()
-        written[key]=true
-      end
-      return fields[key]
-    end,
-    __newindex=function(_,key,v)
-      note(id..".write",key,v)
-      fields[key]=v
-      written[key]=true
-    end,
-    __call=function(_,...)
-      note(id..".call",...)
-      if dependency==0 then return nil end
-      if dependency==1 then return false end
-      if dependency==2 then return true end
-      if dependency==3 then return 1 end
-      return proxy()
-    end,
-  })
-end
 local published, assigned={},{}
 if dependency then
   watch("published",published)
