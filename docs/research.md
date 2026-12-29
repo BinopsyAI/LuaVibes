@@ -10,7 +10,7 @@ Other projects shaped individual features. The LuaDec family informed function s
 
 ## Search the local catalog
 
-Open `luavibes-0.6.4-research.html` from the release bundle or build it from the source tree.
+Open `luavibes-0.7.0-research.html` from the release bundle or build it from the source tree.
 
 ```sh
 python tools/research_catalog.py --html research.html

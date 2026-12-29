@@ -77,6 +77,10 @@ python tools/target_luavibes.py --arch mips64 --info tests/fixtures/chunks/x86-5
 
 The wrapper supplies the target interpreter, Python home, project source path and QEMU as needed. It only starts the static analysis CLI. You can also use the installed host `luavibes` on the same inputs.
 
+## Optional runtime comparisons
+
+Use the [KVM guide](runtime.md) for the separate execution tool. The standard compiler comparison and static analysis do not require a guest. To reproduce the single-precision LNUM compiler evidence, run `python tools/runtime_engines.py lnum32-float` after the dialect build.
+
 ## Optional language tools
 
 The [historical and Luau builders](versions.md) use pinned release archives. The Luau reference compiler requires GNU C++17. A separate optional text-based runtime checks only the locally generated Luau programs. The directory `.cache/` holds these build products. Neither the wheel nor the Linux runtime distribution contains the historical compilers, the Luau reference programs or the research source archives. `--html` uses the HTML, CSS and JavaScript assets packaged in the wheel. No web server is required.
@@ -92,6 +96,6 @@ python -m build
 python tools/package_release.py
 ```
 
-The standard build produces a portable wheel and a source distribution. The combined Linux ZIP also contains `luavibes-0.6.4-patterns.html` for comparing compiler outputs without installing Python. The release packager checks the full validation report against the current implementation, test inputs, compiler pins and build manifests, then packages the separate Linux Lua and Python artifacts under `dist/` with checksums. The target archives unpack into the project directory. The compiler archives are separate cached inputs. The wheel does not include toolchains, test binaries or interpreters. Optional LNUM and LuaJIT compilers stay in the build cache. The instructions for rebuilding them are in [the dialect guide](dialects.md).
+The standard build produces a portable wheel and a source distribution. The combined Linux ZIP also contains `luavibes-0.7.0-patterns.html` for comparing compiler outputs without installing Python. The release packager checks the full validation report against the current implementation, test inputs, compiler pins and build manifests, then packages the separate Linux Lua and Python artifacts under `dist/` with checksums. The target archives unpack into the project directory. The compiler archives are separate cached inputs. The wheel does not include toolchains, test binaries or interpreters. Optional LNUM and LuaJIT compilers stay in the build cache. The instructions for rebuilding them are in [the dialect guide](dialects.md).
 
-If the optional example collection has been generated, the release packager verifies and includes it. The same command writes a combined `luavibes-0.6.4-linux-release.zip` and a SHA-256 sidecar. Extract it and follow `START-HERE.txt` to install the wheel offline, open the samples and optionally unpack the Linux runtimes. Use `sha256sum -c SHA256SUMS` in the extracted directory to check the contents.
+If the optional example collection has been generated, the release packager verifies and includes it. The same command writes a combined `luavibes-0.7.0-linux-release.zip` and a SHA-256 sidecar. Extract it and follow `START-HERE.txt` to install the wheel offline, open the samples and optionally unpack the Linux runtimes. Use `sha256sum -c SHA256SUMS` in the extracted directory to check the contents.

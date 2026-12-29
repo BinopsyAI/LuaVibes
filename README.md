@@ -8,7 +8,7 @@ LuaVibes disassembles PUC-Lua bytecode from **Lua 2.4 through 5.5**, **LuaJIT 2.
 
 The Python package uses only the standard library. It can locate and extract directly embedded chunks from ELF, Windows PE and Mach-O files. Analysis is static. The CLI never executes an input program. Optional verification sends generated text to a separate compiler.
 
-## Upgrading to LuaVibes 0.6
+## Upgrading to LuaVibes 0.7
 
 Install the [current release](https://github.com/BinopsyAI/LuaVibes/releases/latest) or use the checkout below. Run `luavibes` or `python -m luavibes` and import the `luavibes` package. If you keep the optional reference compilers elsewhere, set `LUAVIBES_COMPILER_ROOT` to the directory containing their builds.
 
@@ -94,9 +94,13 @@ luavibes tests/fixtures/chunks/ppc64-5.5-strip.luac \
   --compiler artifacts/x86_64/5.5/luac -o recovered.lua
 ```
 
-The compiler is optional. Build it as described in the [build guide](docs/build.md) or select your own trusted executable. Only generated text is compiled. LuaVibes never runs that text. `--strict` refuses known reconstruction risks. Combined with `--verify` it also requires matching executable fields. The [recovery guide](docs/recovery.md) explains candidate symbols, source positions, compiler selection, comparison levels and error handling.
+The compiler is optional. Build it as described in the [build guide](docs/build.md) or select your own trusted executable. The static verifier compiles only generated text. It never invokes the resulting function. `--strict` refuses known reconstruction risks. Combined with `--verify` it also requires matching executable fields. The [recovery guide](docs/recovery.md) explains candidate symbols, source positions, compiler selection, comparison levels and error handling.
 
-For older LuaJIT 2.1 dumps, the instructions can match even when the compiler writes table fields in a different order. With [historical reference writers](docs/dialects.md#historical-luajit-writers) installed, `--verify-jit-history` checks the same recovered text with each writer. The report keeps the default result and shows which compiler, if any, reproduced the complete program.
+For older LuaJIT 2.0 and 2.1 dumps, the instructions can match even when the compiler stores different table reservations or writes fields in a different order. With [historical reference writers](docs/dialects.md#historical-luajit-writers) installed, `--verify-jit-history` checks the same recovered text with each writer. The report keeps the default result and shows which compiler, if any, reproduced the complete program.
+
+## Compare behavior in an isolated guest
+
+The optional [runtime comparison tool](docs/runtime.md) runs an explicitly selected Lua function and its reconstruction in separate processes inside a disposable KVM guest. It compares typed results, return counts, argument mutations and synthetic callback traces. Use `--line-events` to link observed execution to the original instruction offsets and recovered source. The tool is available from the source tree on Linux x86-64. It does not change the behavior of `luavibes --verify`.
 
 ## Command line
 

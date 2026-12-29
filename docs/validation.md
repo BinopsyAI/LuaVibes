@@ -1,6 +1,6 @@
 # Validation
 
-The validation programs only execute pinned, reviewed Lua sources and generated programs from a fixed grammar. The analysis package does not import the build tools. Never put arbitrary samples into the trusted manifest.
+The release suite executes only reviewed test programs and cases generated from fixed grammars. The optional [runtime comparison tool](runtime.md) runs explicitly selected inputs in separate guest processes. The analysis package does not import the build tools. Never put arbitrary samples into the trusted manifest.
 
 ## Commands
 
@@ -21,6 +21,7 @@ python tools/check_upstream.py
 python tools/check_releases.py
 python tools/build_dialects.py --cross
 python tools/build_dialects.py --jit-history
+python tools/runtime_engines.py lnum32-float
 python tools/check_dialects.py --cross --seeds 150
 python tools/check_recovery.py --dialects --matrix
 python tools/build_legacy.py --all
@@ -109,7 +110,7 @@ The [version guide](versions.md) describes the separate reference toolchains and
 
 ## Additional compiler checks
 
-The optional [historical LuaJIT writers](dialects.md#historical-luajit-writers) exercise both frame layouts on Linux x86-64. `tests/regression/test_jit_history.py` checks repeated dynamic names, byte strings, ordinary and nested constructors, selected compiler receipts and failure paths. Each exact comparison uses one complete native dump. The runtime tests use the current pinned VM and authored fixtures.
+The optional [historical LuaJIT writers](dialects.md#historical-luajit-writers) cover LuaJIT 2.0 FR1 and LuaJIT 2.1 FR1 and FR2 on Linux x86-64. `tests/regression/test_jit_history.py` checks repeated dynamic names, byte strings, ordinary and nested constructors, selected compiler receipts and failure paths. Each exact comparison uses one complete native dump. The runtime tests use the current pinned VM and authored fixtures.
 
 `tests/regression/test_unreachable.py` compares code skipped by `break`, `return` and `goto`. It checks the surviving expressions and their native instruction ranges, then forces garbage collection on live paths to check when weak references disappear.
 
@@ -132,7 +133,7 @@ These checks cannot recover original names from stripped programs or prove seman
 
 The [edge-case walkthrough](edge-cases.md) identifies individual instruction sequences, expected outputs and failure modes.
 
-After running the build and release checks above, `python tools/make_edge_pack.py` assembles `dist/luavibes-0.6.4-edge-cases.zip`. It pairs each compiled input with a source fixture, an instruction listing, recovered Lua and the output of the original program. It verifies those outputs against the recompiled source before packaging. Its TSV index maps each case name to its directory and records compiler configuration, byte order, format, size and SHA-256.
+After running the build and release checks above, `python tools/make_edge_pack.py` assembles `dist/luavibes-0.7.0-edge-cases.zip`. It pairs each compiled input with a source fixture, an instruction listing, recovered Lua and the output of the original program. It verifies those outputs against the recompiled source before packaging. Its TSV index maps each case name to its directory and records compiler configuration, byte order, format, size and SHA-256.
 
 The collection uses 30 x86-64 Lua releases, 30 additional PUC-Lua architecture/version combinations, seven LuaJIT configurations, two LNUM layouts and one synthetic compact header. The count is per producer and debug setting. Multiple compilers can emit identical bytes. The source comes from reviewed fixtures and fixed generators. No external firmware is included.
 
