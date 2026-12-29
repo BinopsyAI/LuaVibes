@@ -497,6 +497,46 @@ class Folder:
         # free slot, not a slot below it.
         if ret.pc == len(code) - 2 and self.final_slots is not None:
             return 0 <= reg < self.final_slots
+        if 0 <= prev.start < prev.last - 2 and prev.last == ret.pc - 1:
+            # A Boolean loaded below a still-live operand must assign
+            # to a local. A fresh returned expression uses a higher slot.
+            left, right = code[prev.last - 1 : prev.last + 1]
+            if (
+                self.register_windows
+                and not self.jit
+                and left.semantic == right.semantic == "LOADBOOL"
+                and left.a == right.a == reg
+                and left.target == ret.pc
+                and not any(reg in self.ssa.writes[pc] for pc in range(prev.start, prev.last - 1))
+                and any(
+                    node.kind == "reg"
+                    and node.reg > reg
+                    and node.pc >= 0
+                    and (source := self.ssa.reads[node.pc].get(node.reg))
+                    and self.ssa.lifetimes[source][0] < prev.start
+                    for value in prev.rhs
+                    for node in value.walk()
+                )
+            ):
+                return True
+            # LuaJIT records the first free register on both jumps
+            # of the Boolean materializer. An existing destination is
+            # below both frames, even in a stripped dump.
+            if self.jit and prev.start < prev.last - 3:
+                test, no, skip, yes = code[prev.last - 3 : prev.last + 1]
+                if (
+                    test.name == skip.name == "JMP"
+                    and no.name == yes.name == "LOADK"
+                    and no.a == yes.a == reg
+                    and self.jit.constants[no.bx] is False
+                    and self.jit.constants[yes.bx] is True
+                    and test.target == yes.pc
+                    and skip.target == ret.pc
+                ):
+                    frames = self.jit.jit_jump_bases
+                    floor = frames.get(self.jit.native_pcs[test.pc], 0)
+                    if reg < floor and floor == frames.get(self.jit.native_pcs[skip.pc]):
+                        return True
         # A single local can be returned in place. A copy upward
         # establishes a separate binding. A constructor copied down
         # publishes a fresh table to a previously allocated local.

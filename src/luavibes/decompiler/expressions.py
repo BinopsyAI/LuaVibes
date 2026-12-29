@@ -35,6 +35,9 @@ def _private_value(
         or slot.text in folder.local_names
         or folder.observed(ref, ref.pc)
         or (part.pc, ref.pc) in folder.guidance.retain
+        # A previous pass can establish that the source occupied
+        # a separate lower slot. Keep that decision across joins.
+        or (part.pc, ref.pc) in folder.retained_slots
     ):
         return False
     ssa = folder.ssa
@@ -72,6 +75,23 @@ def _private_value(
     )
 
 
+def _result_window(folder: Folder, stmt: Statement) -> bool:
+    """Can a name write or multi-result call retain an argument window?"""
+    if _binding(stmt):
+        return True
+    if len(stmt.rhs) != 1 or not stmt.lhs or stmt.pc < 0:
+        return False
+    op = folder.ssa.cfg.code[stmt.pc]
+    kind = stmt.rhs[0].kind
+    if len(stmt.lhs) > 1:
+        return kind in ("call", "method") and op.name == "CALL"
+    if stmt.lhs[0].kind != "name":
+        return False
+    if kind == "concat":
+        return op.name in ("SETGLOBAL", "SETTABUP")
+    return folder.jit is not None and kind in ("call", "method") and op.name == "SETGLOBAL"
+
+
 def _operands(
     folder: Folder, out: list[Statement], stmt: Statement, *, minimum: int | None = None
 ) -> None:
@@ -85,23 +105,7 @@ def _operands(
             and (len(stmt.rhs) != 1 or stmt.rhs[0].kind != "call" or stmt.rhs[0].pc < 0)
         )
         or not stmt.rhs
-        or (
-            stmt.kind == "assign"
-            and not _binding(stmt)
-            and not (
-                len(stmt.rhs) == 1
-                and stmt.rhs[0].kind in ("call", "method")
-                and (
-                    (len(stmt.lhs) > 1 and folder.ssa.cfg.code[stmt.pc].name == "CALL")
-                    or (
-                        folder.jit
-                        and len(stmt.lhs) == 1
-                        and stmt.lhs[0].kind == "name"
-                        and folder.ssa.cfg.code[stmt.pc].name == "SETGLOBAL"
-                    )
-                )
-            )
-        )
+        or (stmt.kind == "assign" and not _result_window(folder, stmt))
         or (minimum is None and stmt.pc in folder.open_offsets)
     ):
         return
@@ -122,7 +126,12 @@ def _operands(
         op = folder.ssa.cfg.code[stmt.rhs[0].pc]
         if op.name != "CALL" or op.c != (5 if op.modern else 4):
             return
-    base = minimum if minimum is not None else op.b if op.name == "MOVE" else op.a
+    if minimum is not None:
+        base = minimum
+    elif op.name == "SETTABUP":
+        base = op.c
+    else:
+        base = op.b if op.name == "MOVE" else op.a
     nodes = list(root.walk())
     order = {id(e): i for i, e in enumerate(nodes)}
     refs = {e.reg: e for e in nodes if e.kind == "reg"}
@@ -1043,9 +1052,9 @@ def recover_values(folder: Folder, items: list[Statement], helper: str | None) -
                     and stmt.lhs[0].kind == "name"
                     and stmt.rhs[0].kind == "reg"
                     and _binding(out[-1])
-                    # Resolving a conditional argument may have just
-                    # completed a call that feeds a direct name write.
-                    and out[-1].rhs[0].kind in ("bin", "call", "method")
+                    # Resolving a conditional operand may have just
+                    # completed an expression feeding a name write.
+                    and out[-1].rhs[0].kind in ("bin", "call", "method", "concat")
                     and folder._direct_name_write(out[-1], stmt, stmt.rhs[0])
                 ):
                     joined_value = folder.inline_temporary(out[-1], stmt, stmt.rhs[0])

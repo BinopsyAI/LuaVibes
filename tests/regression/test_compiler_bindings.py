@@ -78,6 +78,15 @@ def _exact(compiler: Compiler, text: str) -> str:
         "local x,y=f(); return x,y",
         "for i=1,4 do value(i) end; local t=a; local function f(v) return t,v end; "
         "local x,y=f(2); return x,y",
+        "local t={x=1,y=2}; local y=t[c] or c; local other={}; return y..b,other",
+        "return ({x=1,y=2})[c] or c",
+        'if a=="A" then G=(flag and "X" or "A").."suffix" else f() end',
+        'local result; local p=f(); result=(not p.flag) and (p.kind=="ok"); return result',
+        'local result; local p=f(); if p.flag or p.kind~="ok" then result=false '
+        "else result=true end; return result",
+        "local result; local p=f(); if not p.flag and not p.kind then result=true "
+        "else result=false end; return result",
+        'local p=f(); return (not p.flag) and (p.kind=="ok")',
         "local t=a; t[b+0]=(b==1 and 'x' or 'y'); t[b+1]=c; return t",
         "local x,y; x=nil; y=nil; use(x,y); return x,y",
         "local x; x=nil; use(x); return x",
@@ -1215,6 +1224,24 @@ def test_conditional_fields_between_list_batches(compiler: Compiler) -> None:
         local t={-z,z,1}
         show(t)
         """,
+        """
+        local function read(p)
+          local result
+          local t=setmetatable({}, {__index=function(_,k) print(k); return p[k] end})
+          result=(not t.flag) and (t.kind=="ok")
+          return result
+        end
+        print(read({flag=false,kind="ok"}),read({flag=0}),read({kind=false}))
+        local function first(v) print("first",v); return v end
+        local function last() print("last"); return "!" end
+        local function publish(a)
+          if a then message=(first(a) and "yes" or "no")..last()
+          else message=first("skip") end
+          print(message)
+        end
+        publish(0)
+        publish(false)
+        """,
     ],
     ids=[
         "upvalue-base",
@@ -1261,6 +1288,7 @@ def test_conditional_fields_between_list_batches(compiler: Compiler) -> None:
         "mixed-short-circuit-operands",
         "guarded-call-and-global-store",
         "signed-floating-zero",
+        "existing-boolean-result-and-global-concat",
     ],
 )
 def test_binding_behavior(compiler: Compiler, source: str) -> None:

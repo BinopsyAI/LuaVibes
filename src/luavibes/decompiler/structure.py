@@ -750,7 +750,7 @@ class Structurer:
         body[:] = out
 
     def _explicit_boolean(
-        self, yes: list[Statement], no: list[Statement], jump: int, test_end: int
+        self, yes: list[Statement], no: list[Statement], jump: int, test_start: int, test_end: int
     ) -> bool:
         """A source if can store opposite literals into an existing local."""
         if len(yes) != 1 or len(no) != 1 or not self._plain_jump(jump):
@@ -788,9 +788,25 @@ class Structurer:
                 for pos in self.incoming.get(self.edges[jump], ())
             ):
                 return False
-            return all(
-                self.jump_bases.get(self.native_pcs[at], 0) > a.lhs[0].reg for at in (test_end, pc)
-            )
+            floor = self.jump_bases.get(self.native_pcs[test_end], 0)
+            join = self.jump_bases.get(self.native_pcs[pc], 0)
+            if min(floor, join) <= a.lhs[0].reg:
+                return False
+            # In a Boolean expression the earlier short circuit can
+            # release its scratch operand before the jump to a Boolean
+            # load. A source if keeps that operand in the test frame.
+            if floor == join and test_start >= 0 and a.rhs[0].text == "false":
+                for pos in range(test_start, test_end - 1):
+                    test, transfer = self.code[pos], self.code[pos + 1]
+                    if (
+                        test.name == "TEST"
+                        and test.a >= floor
+                        and transfer.name == "JMP"
+                        and transfer.target == a.pc
+                        and self.jump_bases.get(self.native_pcs[pos + 1]) == test.a
+                    ):
+                        return False
+            return True
         return all(
             op.name in ("LOADFALSE", "LOADTRUE") or (op.name == "LOADBOOL" and not op.c)
             for op in (self.code[a.pc], self.code[b.pc])
@@ -1081,7 +1097,7 @@ class Structurer:
                             # Inverting this test loses the skip over the
                             # else arm and obscures an empty elseif.
                             yes = [Statement("empty", last.pc)]
-                        explicit = self._explicit_boolean(yes, no, end - 1, condition_end)
+                        explicit = self._explicit_boolean(yes, no, end - 1, s.pc, condition_end)
                         end = join
                     elif (
                         not s.body
