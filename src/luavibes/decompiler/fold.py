@@ -552,6 +552,22 @@ class Folder:
             # A copy into a higher slot can establish a new binding.
             # Don't conflate a recycled slot with an earlier lifetime.
             first_value = self.ssa.lifetimes.get((reg, 1))
+            if (
+                producer.name == "CLOSURE"
+                and prev.last + 1 == op.pc
+                and op.a == reg + 1
+                and (copy := self.ssa.writes[op.pc].get(op.a))
+                and len(uses := self.ssa.uses.get(copy, [])) == 1
+                and op.pc < uses[0]
+                and (call := cfg.code[uses[0]]).name in ("CALL", "TAILCALL")
+                and call.a == op.a
+                and self.ssa.reads[call.pc].get(op.a) == copy
+                and cfg.owner[op.pc] == cfg.owner[call.pc]
+            ):
+                # An immediately invoked anonymous function would
+                # already occupy the callee slot. The move preserves a
+                # separate binding, even if a loop used it earlier.
+                return True
             return op.a > reg and (
                 prev.rhs[0].kind != "function"
                 or (first_value is not None and first_value[0] >= prev.start)
@@ -1250,6 +1266,21 @@ class Folder:
             for expr in exprs:
                 for part in expr.walk():
                     if part.kind == "un" and part.args[0] is target and not test_literal:
+                        # These compilers deliberately materialize -0.0
+                        # as a zero load and a runtime negation. Preserve
+                        # the floating spelling on integer-aware Lua.
+                        unary = self.ssa.cfg.code[target.pc]
+                        if (
+                            self.register_windows
+                            and unary.name == "UNM"
+                            and unary.a == unary.b == reg
+                            and target.pc == prev.pc + 1
+                            and (
+                                (self.jit and value.text == "0")
+                                or (unary.version >= "5.3" and value.text == "0.0")
+                            )
+                        ):
+                            continue
                         return False
                     if (
                         part.kind == "bin"

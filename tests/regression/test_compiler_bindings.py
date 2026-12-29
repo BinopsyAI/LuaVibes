@@ -71,6 +71,13 @@ def _exact(compiler: Compiler, text: str) -> str:
         "if false then value(1) end; return value(10)",
         "if nil then value(1) end; return value(10)",
         "local flag=false; if flag then value(1) end; return value(10)",
+        "return {1,2,-0.0}",
+        "return {x=-0.0,y=-0.0}",
+        "local x=-0.0; return 1/x",
+        "for i=1,4 do value(i) end; local t=a; local function f() return t end; "
+        "local x,y=f(); return x,y",
+        "for i=1,4 do value(i) end; local t=a; local function f(v) return t,v end; "
+        "local x,y=f(2); return x,y",
         "local t=a; t[b+0]=(b==1 and 'x' or 'y'); t[b+1]=c; return t",
         "local x,y; x=nil; y=nil; use(x,y); return x,y",
         "local x; x=nil; use(x); return x",
@@ -1199,6 +1206,15 @@ def test_conditional_fields_between_list_batches(compiler: Compiler) -> None:
         f({kind=true},0,4)
         f(false,1,2)
         """,
+        """
+        local function show(t)
+          for i=1,3 do print(i,1/t[i]) end
+        end
+        show({0.0,1,-0.0})
+        local z=0.0
+        local t={-z,z,1}
+        show(t)
+        """,
     ],
     ids=[
         "upvalue-base",
@@ -1244,6 +1260,7 @@ def test_conditional_fields_between_list_batches(compiler: Compiler) -> None:
         "close-before-repeat-test",
         "mixed-short-circuit-operands",
         "guarded-call-and-global-store",
+        "signed-floating-zero",
     ],
 )
 def test_binding_behavior(compiler: Compiler, source: str) -> None:
