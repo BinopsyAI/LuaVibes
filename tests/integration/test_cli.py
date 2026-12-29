@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from luavibes import load, scan
+from luavibes import UnsupportedFormat, load, scan, unsupported_format
 from luavibes.cli import main
 
 
@@ -259,3 +259,54 @@ def test_unsupported_format_diagnostic(tmp_path: Path, capsys, prefix: bytes) ->
         assert not dest.is_file()
     assert main(["--scan", "--json", str(path)]) == 0
     assert json.loads(capsys.readouterr().out) == []
+    match = UnsupportedFormat("Fate/Z", len(prefix), path.stat().st_size)
+    assert unsupported_format(path) == unsupported_format(path.read_bytes()) == match
+    assert main(["--info", "--include-unsupported", "--json", str(path)]) == 0
+    row = json.loads(capsys.readouterr().out)
+    assert row == {"file": str(path), **match.metadata()}
+    assert row["status"] == "unsupported" and row["version"] is row["length"] is None
+    assert "test input" not in str(row)
+
+
+def test_unsupported_signature_is_bounded(binary: bytes) -> None:
+    header = b"\x1bFate/Z\x1b"
+    for data in (binary, b"", header[:-1], b"text" + header, b"#!no newline" + header):
+        assert unsupported_format(data) is None
+    assert unsupported_format(b"#!" + b"x" * 4094 + b"\n" + header) is None
+    match = unsupported_format(b"#!" + b"x" * 4093 + b"\n" + header)
+    assert match is not None and match.offset == 4096
+
+
+@pytest.mark.parametrize("json_mode", [False, True])
+def test_scan_includes_unsupported_files_on_request(
+    tmp_path: Path, binary: bytes, json_mode: bool
+) -> None:
+    (tmp_path / "valid.luac").write_bytes(binary)
+    nested = tmp_path / "nested"
+    nested.mkdir()
+    unknown = nested / "script"
+    raw = b"#!/bin/lua\r\n\x1bFate/Z\x1bexample"
+    unknown.write_bytes(raw)
+    (nested / "noise").write_bytes(b"plain text")
+    output = tmp_path / "report"
+    args = ["--recursive", "--scan", "--include-unsupported", str(tmp_path), "-o", str(output)]
+    if json_mode:
+        args.append("--json")
+    assert main(args) == 0
+    result = output.read_text()
+    assert main(args) == 0 and output.read_text() == result
+    assert unknown.read_bytes() == raw
+    if json_mode:
+        a, b = json.loads(result)
+        assert a["file"] == str(unknown)
+        assert a["format"] == "Fate/Z" and a["file_size"] == len(raw)
+        assert b["version"] == "5.5" and b["length"] == len(binary)
+    else:
+        assert len(result.splitlines()) == 2
+        assert "status=unsupported format=Fate/Z" in result
+
+
+@pytest.mark.parametrize("args", [[], ["-d"], ["--scan", "--offset", "0"], ["--info", "--luau"]])
+def test_signature_inventory_requires_metadata(args: list[str]) -> None:
+    with pytest.raises(SystemExit):
+        main([*args, "--include-unsupported", "input"])

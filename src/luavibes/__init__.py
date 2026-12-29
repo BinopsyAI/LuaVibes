@@ -1,7 +1,7 @@
 """Static PUC Lua, LuaJIT and Luau bytecode tools."""
 
 from .assembly import assemble, assembly
-from .binary.extractor import Embedded, scan
+from .binary.extractor import Embedded, UnsupportedFormat, scan, unsupported_format
 from .chunk import Chunk, Limits, load, load_luau
 from .decompiler import decompile, reconstruct
 from .decompiler.result import Diagnostic, Reconstruction
@@ -30,6 +30,7 @@ __all__ = [
     "OpcodeTable",
     "Reconstruction",
     "ReconstructionError",
+    "UnsupportedFormat",
     "Verification",
     "apply_symbols",
     "assemble",
@@ -55,6 +56,7 @@ __all__ = [
     "references",
     "scan",
     "symbol_map",
+    "unsupported_format",
     "verify",
 ]
 __version__ = "0.6.3"

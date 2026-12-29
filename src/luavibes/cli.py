@@ -15,7 +15,7 @@ from typing import Any
 from . import __version__, apply_symbols, disassemble, reconstruct, scan, verify
 from .assembly import assemble, has_assembly_header
 from .assembly import render as render_assembly
-from .binary.extractor import Embedded, identify
+from .binary.extractor import Embedded, identify, unsupported_format
 from .binary.reader import Buffer, mapped
 from .chunk import load, parse
 from .chunk.header import MAGIC, version_name
@@ -142,6 +142,11 @@ def parser() -> argparse.ArgumentParser:
     )
     action = p.add_mutually_exclusive_group()
     action.add_argument("--scan", action="store_true", help="list chunks, including in raw files")
+    p.add_argument(
+        "--include-unsupported",
+        action="store_true",
+        help="also report known unsupported file signatures with --scan or --info",
+    )
     action.add_argument(
         "--extract",
         action="store_true",
@@ -232,15 +237,6 @@ def parser() -> argparse.ArgumentParser:
     return p
 
 
-def _unsupported_format(data: Buffer) -> str | None:
-    """Identify a known unsupported file even after an interpreter line."""
-    start = data.find(b"\n") + 1 if data[:2] == b"#!" else 0
-    signature = b"\x1bFate/Z\x1b"
-    if data[start : start + len(signature)] == signature:
-        return "Fate/Z"
-    return None
-
-
 def _chunks(
     data: Buffer, args: argparse.Namespace, table: OpcodeTable | None, path: Path
 ) -> list[Embedded]:
@@ -276,8 +272,8 @@ def _chunks(
         if all(data.find(sig, first.offset + first.length) < 0 for sig in (MAGIC, JIT_MAGIC)):
             return [Embedded(kind, None, first)]
     if kind == "raw" and not (args.scan or args.recursive):
-        if unsupported := _unsupported_format(data):
-            raise LuaError(f"unsupported Lua bytecode format: {unsupported}")
+        if unsupported := unsupported_format(data):
+            raise LuaError(f"unsupported Lua bytecode format: {unsupported.format}")
     if kind == "raw" and not (args.scan or args.extract):
         if args.recursive:
             return []
@@ -368,7 +364,13 @@ def _prior_report(path: Path, verify_mode: bool) -> bool:
             not verify_mode
             and bool(text.strip())
             and all(
-                " offset=0x" in line and " length=" in line and " stripped=" in line
+                " offset=0x" in line
+                and (
+                    (" length=" in line and " stripped=" in line)
+                    or (
+                        " file_size=" in line and line.endswith(" status=unsupported format=Fate/Z")
+                    )
+                )
                 for line in text.splitlines()
             )
         )
@@ -660,6 +662,13 @@ def _process(
             run.check(path, dest, None, batch, None)
             _output(dest, assemble(bytes(data)), path)
             return 1
+        if args.include_unsupported and (unsupported := unsupported_format(data)):
+            text = (
+                f"raw offset={unsupported.offset:#x} file_size={unsupported.file_size} "
+                f"status=unsupported format={unsupported.format}"
+            )
+            records.append(dict(file=str(path), **unsupported.metadata(), text=text))
+            return 1
         items = _chunks(data, args, table, path)
         if args.debug:
             print(f"{path}: {len(data)} bytes, {len(items)} chunks", file=sys.stderr)
@@ -942,6 +951,10 @@ def main(argv: list[str] | None = None) -> int:
                 else "dis"
             )
     metadata = args.scan or args.mode == "info"
+    if args.include_unsupported and (
+        not metadata or args.luau or args.extract or args.offset is not None
+    ):
+        cli.error("--include-unsupported requires --scan or --info with automatic detection")
     args.verify = bool(args.verify or args.verify_report)
     dec = not metadata and (args.mode == "dec" or (args.mode is None and not args.extract))
     if args.function is not None and (

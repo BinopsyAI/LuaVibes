@@ -15,6 +15,41 @@ from . import elf, macho, pe
 from .reader import Buffer, Source, mapped
 
 
+@dataclass(frozen=True, slots=True)
+class UnsupportedFormat:
+    """A known leading signature with no verified bytecode layout."""
+
+    format: str
+    offset: int
+    file_size: int
+
+    def metadata(self) -> dict[str, object]:
+        return {
+            "status": "unsupported",
+            "format": self.format,
+            "container": "raw",
+            "offset": self.offset,
+            "file_size": self.file_size,
+            "length": None,
+            "version": None,
+        }
+
+
+def unsupported_format(source: Source) -> UnsupportedFormat | None:
+    """Identify a leading marker without assigning the content a chunk boundary."""
+    with mapped(source) as data:
+        start = 0
+        if data[:2] == b"#!":
+            end = data.find(b"\n", 0, 4096)
+            if end < 0:
+                return None
+            start = end + 1
+        signature = b"\x1bFate/Z\x1b"
+        if data[start : start + len(signature)] == signature:
+            return UnsupportedFormat("Fate/Z", start, len(data))
+    return None
+
+
 @dataclass(frozen=True)
 class Embedded:
     container: str
