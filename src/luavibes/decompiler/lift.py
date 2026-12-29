@@ -364,6 +364,10 @@ class Lifter:
             guidance=self.guidance,
             infer_order=compiler_profile is not None,
         )
+        if self.folder.register_windows:
+            # Formal slots remain bound for the entire function even
+            # without debug symbols. Copies back to them are assignments.
+            self.folder.local_names.update(names.params[: p.params])
         self.nil_slots: set[str] = set()
         self.entry_slots: list[str] = []
         if self.folder.paired_tests and not self.folder.jit:
@@ -378,7 +382,9 @@ class Lifter:
                         # A declaration such as "local x,y = nil,0" can
                         # start both debug scopes after y's initializer.
                         # Use the name of the incoming nil version either way.
-                        name = names.params[slot]
+                        # A proposed display name may have replaced
+                        # the scratch register after Names was built.
+                        name = names.values.get((slot, 0), names.regs[slot])
                         self.nil_slots.add(name)
                         if first_write:
                             self.entry_slots.append(name)

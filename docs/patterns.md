@@ -77,6 +77,38 @@ luavibes --pattern-catalog lt.number-call --pattern-profile 'Lua 5.1' --json
 
 For `F() > 3` and `3 < F()`, the pinned 5.1.1 compiler can place the global name and numeric constant in the same order. The 5.1.5 compiler distinguishes them. The shared 5.1 header does not identify which patch release was used. A conflicting allocation rule is withheld. On supported profiles where the pool evidence is consistent, the rule requires first use at function entry. A previously interned constant is insufficient.
 
+## How registers guide recovery
+
+Consider two functions with similar return values.
+
+```lua
+local function direct(a)
+  return lookup(a) * 10
+end
+
+local function bound(a)
+  local x = lookup(a)
+  return x * 10
+end
+```
+
+In a typical Lua 5.1 build, `direct` multiplies in the register that held the call result. In `bound`, the compiler keeps that register for `x` and writes the product into a higher slot. LuaVibes checks which instruction defined each value, which paths read it and whether a closure can observe it. When the evidence supports a binding, the decompiler keeps a local even if it has just one reader. Stripping can erase the name `x`.
+
+The same checks help recover expressions that span several basic blocks. In `consume(a:m(b == c))`, the receiver and method lookup must stay ahead of the comparison. In `x, y = read()`, reverse copies from two consecutive result slots can represent a single assignment. If either result has another reader, the copies may be significant.
+
+Different compilers leave different clues.
+
+| Evidence | How it affects recovery |
+|---|---|
+| Lua 5.1 skips some initial nil loads | An unused slot below the first write can still affect every subsequent register number. |
+| Lua 5.4 and 5.5 encode the first free slot in the final empty return | A temporary can disappear from the output when its value is returned directly. A local may instead need a shorter `do ... end` scope. |
+| LuaJIT retains a live register count on jumps | A released temporary can show where a group of negated tests ended. A remaining `LOOP` marker can identify a single-pass `repeat` even after the compiler eliminated its final test. |
+| PUC-Lua writes keyed fields immediately and flushes list items in batches | A computed key can refer to a pending numeric position. LuaVibes checks the allocation, write order and list offsets before rebuilding the constructor. Lua 5.5 varies the batch width with the available registers. |
+
+In the tested PUC-Lua builds, `{first(), [key()] = value(), tail()}` evaluates the four calls in order. The first call supplies one value and the final call may supply many. The compiler can defer storing the first value until after the keyed write. Replacing these operations with separate assignments can change which value survives a collision or which length Lua reports for a table with holes.
+
+The pattern report lists decisions supported by the packaged compiler examples. Other checks use the current function's instructions and control flow directly. The source map links recovered expressions to their instruction ranges. Even an exact match leaves comments, missing names and equivalent spellings unresolved.
+
 ## Use from Python
 
 ```python

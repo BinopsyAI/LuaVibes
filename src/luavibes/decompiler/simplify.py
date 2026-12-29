@@ -554,8 +554,55 @@ def _logical_value(expr: Expr, outer: str = "") -> Expr:
     return expr
 
 
+def _literal_alternative(stmt: Statement, folder: Folder) -> Statement:
+    """Recover an explicit 'or false' or 'and true' after a comparison."""
+    if (
+        folder.jit
+        or not _assignment(stmt)
+        or stmt.rhs[0].kind != "bin"
+        or stmt.rhs[0].text not in ("==", "~=", "<", ">", "<=", ">=")
+        or stmt.pc < 0
+        or stmt.pc + 5 >= len(folder.ssa.cfg.code)
+    ):
+        return stmt
+    cfg = folder.ssa.cfg
+    branch, alternative, skip, no, yes = cfg.code[stmt.pc + 1 : stmt.pc + 6]
+    if (
+        branch.name != "JMP"
+        or skip.name != "JMP"
+        or skip.target != yes.pc + 1
+        or (skip.version in ("5.2", "5.3") and (skip.a or branch.a))
+        or not (alternative.a == no.a == yes.a == stmt.lhs[0].reg)
+    ):
+        return stmt
+    if alternative.modern:
+        if alternative.name not in ("LOADTRUE", "LOADFALSE") or (no.name, yes.name) != (
+            "LFALSESKIP",
+            "LOADTRUE",
+        ):
+            return stmt
+        positive = alternative.name == "LOADTRUE"
+    else:
+        if (
+            alternative.name != "LOADBOOL"
+            or alternative.c
+            or (no.name, no.b, no.c) != ("LOADBOOL", 0, 1)
+            or (yes.name, yes.b, yes.c) != ("LOADBOOL", 1, 0)
+        ):
+            return stmt
+        positive = bool(alternative.b)
+    live, dead = (no, yes) if positive else (yes, no)
+    if branch.target != live.pc or stmt.last != live.pc or cfg.owner[dead.pc] in cfg.idom:
+        return stmt
+    literal = Expr("literal", "true" if positive else "false", pc=alternative.pc)
+    expr = Expr("bin", "and" if positive else "or", (stmt.rhs[0], literal))
+    return replace(stmt, last=yes.pc, rhs=(expr,))
+
+
 def _logical_result(arm: Statement, folder: Folder) -> Statement:
     """Recognize a skipped Boolean materializer at the end of a value expression."""
+    if arm.kind == "assign":
+        return _literal_alternative(arm, folder)
     if arm.kind != "if" or not arm.body or not arm.other:
         return arm
     value, other = arm.body[0], arm.other[0]

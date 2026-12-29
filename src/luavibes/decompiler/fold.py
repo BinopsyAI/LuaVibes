@@ -226,19 +226,33 @@ class Folder:
         elif op.name not in ("SETGLOBAL", "SETUPVAL") or op.a != target.reg:
             return False
         if op.name == "SETUPVAL" and prev.rhs[0].kind == "table" and self.jit:
-            # A local holding the replacement table can be reused. Accept
-            # a direct write only for an immediate reload and truth test
-            # of this very upvalue in the now-vacant register.
+            # A local can hold the replacement table. Require evidence
+            # that the same register is already serving a new purpose.
             after = store.pc + 1
             if after + 1 >= len(code) or after in self.targets or after + 1 in self.targets:
                 return False
             read, test = code[after : after + 2]
+            if read.a != op.a:
+                return False
+            if read.name == "NEWTABLE":
+                return test.name == "SETUPVAL" and test.a == op.a and test.b != op.b
+            if read.name != "GETUPVAL":
+                return False
+            if read.b == op.b and test.name == "TEST" and test.a == op.a:
+                return True
+            # Another upvalue can be the table for an immediately
+            # following store. Its address must be used only once.
+            version = self.ssa.writes[after].get(op.a)
+            users = self.ssa.uses.get(version, []) if version else []
             return (
-                read.name == "GETUPVAL"
-                and read.b == op.b
-                and read.a == op.a
-                and test.name == "TEST"
-                and test.a == op.a
+                len(users) == 1
+                and users[0] > after
+                and code[users[0]].name == "SETTABLE"
+                and code[users[0]].a == op.a
+                and self.ssa.cfg.owner[after] == self.ssa.cfg.owner[users[0]]
+                and users[0] + 1 < len(code)
+                and op.a in self.ssa.writes[users[0] + 1]
+                and op.a not in self.ssa.reads[users[0] + 1]
             )
         if not self.jit and op.name in ("SETGLOBAL", "SETTABUP"):
             # PUC interns the name on the left before parsing the RHS.
@@ -305,10 +319,10 @@ class Folder:
             # A call above a previously reserved local was copied down.
             # Substituting through that local drops the assignment itself.
             if (
-                op.name in ("SETTABLE", "SETFIELD", "SETI")
-                and op.a == reg
-                and prev.rhs[0].kind in ("call", "method")
-            ):
+                (op.name in ("SETTABLE", "SETFIELD", "SETI") and op.a == reg)
+                or op.name in ("MOVE", "TEST")
+                or op.semantic in COMPARE
+            ) and prev.rhs[0].kind in ("call", "method"):
                 return True
         if op.name == "MOVE":
             # A copy into a higher slot can establish a new binding.
@@ -382,6 +396,43 @@ class Folder:
             "NEWTABLE",
             "MOVE",
             "SELF",
+        )
+
+    def _upvalue_store(self, prev: Statement, store: Statement, ref: Expr) -> bool:
+        """Know when the compiler snapshots an upvalue before a field assignment."""
+        if (
+            not self.paired_tests
+            or store.kind != "store"
+            or len(store.lhs) != 1
+            or len(store.rhs) != 1
+            or store.lhs[0].kind not in ("field", "index")
+            or store.lhs[0].args[0] is not ref
+            or self.ssa.cfg.code[prev.pc].name != "GETUPVAL"
+        ):
+            return False
+        # PUC 5.1 and LuaJIT fetch the table before either the key or
+        # the RHS. Even if a call replaces the upvalue, the register
+        # still holds the original table. Require immediate slot reuse.
+        op = self.ssa.cfg.code[store.pc]
+        after = store.pc + 1
+        if (
+            op.name != "SETTABLE"
+            or op.a != ref.reg
+            or after >= len(self.ssa.writes)
+            or after in self.targets
+            or ref.reg not in self.ssa.writes[after]
+            or ref.reg in self.ssa.reads[after]
+        ):
+            return False
+        left, right = store.lhs[0], store.rhs[0]
+        if left.kind == "index" and left.args[1].kind != "literal":
+            if not ref.reg < op.b < op.rk_base:
+                return False
+        return (
+            right.kind == "literal"
+            or (right.kind == "reg" and "[" not in right.text)
+            or (right.kind == "table" and not right.args)
+            or (right.kind in ("name", "field", "index", "call", "method") and op.c > ref.reg)
         )
 
     def _fold(self, prev: Statement, s: Statement) -> bool:
@@ -567,6 +618,7 @@ class Folder:
         # Preserve provenance when the compiler database has a matching
         # lookup. Slot-based rules below are specific to the consumer.
         eager_global = False
+        upvalue_prefix = value.kind == "name" and self._upvalue_store(prev, s, target)
         if mutable:
             # Compilers can use an existing slot for the left operand of a
             # binary operator, table access or constructor pair. A call or
@@ -579,6 +631,8 @@ class Folder:
                         and part.args[0] is target
                         and part.args[1].kind not in ("literal", "reg")
                     ):
+                        if upvalue_prefix and part is s.lhs[0]:
+                            continue
                         if (
                             part.kind in ("bin", "index")
                             and value.kind == "name"
@@ -735,7 +789,7 @@ class Folder:
                     and (write := self.ssa.cfg.code[target.pc]).name == "SETTABLE"
                     and write.a < reg == write.b
                 )
-                if mutable and not (direct_method or global_prefix or eager_key):
+                if mutable and not (direct_method or global_prefix or upvalue_prefix or eager_key):
                     return False
             s.lhs = tuple(e.substitute(target, value) for e in s.lhs)
         if self.jit and value.kind == "table":
@@ -964,7 +1018,10 @@ class Folder:
             if pending := self.reserved_keys.get(pc):
                 nil = Expr("literal", "nil")
                 fields = []
+                present = {_key(item) for item in table.args if item.kind == "pair" and item.pc < 0}
                 for text, key in pending.items():
+                    if text in present:
+                        continue
                     if name := identifier(key):
                         fields.append(Expr("pair", name, (nil,)))
                     else:
@@ -1028,7 +1085,17 @@ class Folder:
                 return False
             # A nil field followed by non-nil fields can vanish completely
             # when LuaJIT 2.0 compiles the resulting template.
-            if len(s.rhs) == 1 and s.rhs[0].kind == "literal" and s.rhs[0].text == "nil":
+            if (
+                len(s.rhs) == 1
+                and s.rhs[0].kind == "literal"
+                and s.rhs[0].text == "nil"
+                and (
+                    self.jit
+                    or not self.register_windows
+                    or base.kind != "field"
+                    or self.ssa.cfg.code[prev.pc].name != "NEWTABLE"
+                )
+            ):
                 return False
             if base.kind not in ("field", "index") or base.args[0].reg != reg:
                 return False
@@ -1713,6 +1780,7 @@ class Folder:
         # A TDUP can contain a nil reservation with no later initializer.
         # Replace only this specific key, keeping all other placeholders.
         fields = []
+        placeholders = []
         writes = set()
         removed = False
         for f in table.args:
@@ -1729,6 +1797,11 @@ class Folder:
                     continue
                 if f.pc >= 0:
                     writes.add(f.pc)
+                elif current in self.reserved_keys[start] and f.args[-1] == Expr("literal", "nil"):
+                    # LuaJIT 2.0 can discard a nil reservation on a
+                    # later hash resize. Emit these after dynamic fields.
+                    placeholders.append(f)
+                    continue
             fields.append(f)
         if not removed or any(pc < store.pc and pc not in writes for pc in self.ssa.uses[owner]):
             return False
@@ -1741,7 +1814,8 @@ class Folder:
             pc=store.pc,
             span=(tmp.start if tmp else store.start, store.last),
         )
-        init.rhs = (replace(table, args=(*fields, pair)),)
+        self.reserved_keys[start].pop(key)
+        init.rhs = (replace(table, args=(*fields, pair, *placeholders)),)
         init.last = store.last
         self.consumed.add((store.pc, reg))
         if tmp:
@@ -2259,7 +2333,60 @@ class Folder:
         del self.output[-2:]
         return True
 
+    def _single_iterator(self, loop: Statement) -> bool:
+        """Recognize a lone generator followed by implicit nil control slots."""
+        if (
+            self.stack_version
+            or self.delayed_method
+            or len(self.output) < 2
+            or loop.dest is None
+            or len(loop.rhs) not in (3, 4)
+        ):
+            return False
+        generator, padding = self.output[-2:]
+        code = self.ssa.cfg.code
+        if (
+            code[loop.pc].version == "5.0"
+            or len(loop.rhs) != (4 if code[loop.pc].modern else 3)
+            or generator.kind != "assign"
+            or len(generator.lhs) != 1
+            or len(generator.rhs) != 1
+            or generator.rhs[0].kind not in ("reg", "name", "field", "index")
+            or padding.kind != "assign"
+            or len(padding.lhs) != len(loop.rhs) - 1
+            or code[padding.pc].name != "LOADNIL"
+            or generator.last + 1 != padding.start
+            or padding.last + 1 != loop.start
+            or padding.start in self.targets
+            or loop.start in self.targets
+        ):
+            return False
+        # The state is read by the iterator call. The changing control
+        # value feeds its loop phi. 5.4+ also reads the closing value.
+        for i, slot in enumerate((generator.lhs[0], *padding.lhs)):
+            ref = loop.rhs[i]
+            pc = padding.pc if i else generator.pc
+            version = self.ssa.writes[pc].get(slot.reg)
+            if (
+                slot.kind != "reg"
+                or ref.kind != "reg"
+                or (slot.reg, slot.text) != (ref.reg, ref.text)
+                or slot.text in self.local_names
+                or self.observed(slot, loop.pc)
+                or (pc, loop.pc) in self.guidance.retain
+                or version is None
+                or self.ssa.uses.get(version) not in ([loop.pc], [loop.dest])
+            ):
+                return False
+        loop.rhs = (_single_value(generator),)
+        loop.start = generator.start
+        del self.output[-2:]
+        return True
+
     def add(self, stmt: Statement) -> None:
+        if stmt.kind == "forin" and self._single_iterator(stmt):
+            self.output.append(stmt)
+            return
         depth = 0
         # Wide returns and calls have many siblings but need not be deeply
         # nested. Leaving half their constants as locals exhausts the frame.

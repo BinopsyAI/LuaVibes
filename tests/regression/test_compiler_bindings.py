@@ -49,6 +49,9 @@ def _exact(compiler: Compiler, text: str) -> str:
         "if a then local x,y=f(); observe(x,y,x) end return f()",
         "if f(a) then local x=g(); observe(x,x) else local y=h(); observe(y,y) end return f()",
         "for k,x in pairs(a) do local u,v=f(x); g(k,u,v,u) end return a",
+        "local t={}; if a then for k in a do t[#t+1]=k end end return t",
+        "for k in a.stream do mark(k) end",
+        "for k in a,nil do mark(k) end",
         "local x,y; x=f(a); y=g(x); return x,y",
         "local x,y=nil,0; print(y); return x,y",
         "local x,y=1,2; x,y=f(x,y); return x,y",
@@ -65,6 +68,8 @@ def _exact(compiler: Compiler, text: str) -> str:
         "local x=a.b or {}; b=#x; return a.c,b",
         "local x=a<b; return x and 1 or 0",
         "a=b<c; a=a and 1 or 0; return a",
+        "a=f(a); if a<=b then return false end; return true",
+        "a=f(a); b=a; return b",
         "a = tonumber(a) or 0; return a*1000",
         "return parent(child(a==b and 20 or 30))",
         "return f(a), a==b and 3 or 4",
@@ -83,6 +88,7 @@ def _exact(compiler: Compiler, text: str) -> str:
         "return {[keys.a]=id(a),[keys.b]=id(b)}",
         'return {[key1]="x",[key2]={a,b}}',
         "a[b.x]=a[b.x] or {}; use(a); return a",
+        "a.list={type=b,f=child(a or c),key=nil,more=nil}; return a",
         "local t={handler={call=function() return a end}}; return function() return t end",
         "local t; t=f(); t.key=true",
         "if store[b:f()] then return store[b:f()] end",
@@ -98,6 +104,9 @@ def _exact(compiler: Compiler, text: str) -> str:
         'return {tag="entry", visible=a==b, data=a or b}',
         "return a==1 or not b.c",
         "return a==1 and b.c",
+        "return a==b or false",
+        "return a==b and true",
+        'if (#a<=8)==false then return false,"one".."two" end; return true',
         "return not (a and b)",
         "return not (a or b)",
         "local v=a<b and c; mark(v); return v",
@@ -134,6 +143,23 @@ def test_upvalue_store_releases_the_fallback_slot(compiler: Compiler) -> None:
         compiler,
         "local n=0; return function(a,b) n=n+1; local x=(b or 0)+1; if x<=3 then return x end end",
     )
+
+
+@pytest.mark.parametrize(
+    "compiler",
+    [c for c in COMPILERS if c.version == "5.1" and c.mode == "strip"],
+    indirect=True,
+    ids=lambda c: c.name,
+)
+def test_inferred_name_reuses_the_implicit_nil_slot(compiler: Compiler) -> None:
+    chunk = compiler.compile(
+        "return function(x) local value; if x==nil then return nil end; "
+        "value=x.size; mark(value); return value end"
+    )
+    named = reconstruct(chunk, infer_names=True)
+    assert [hint.name for hint in named.inferred_names] == ["size"]
+    assert named.source.count("local size") == 1
+    assert compare_chunks(chunk, compiler.compile(named.source)).status == "exact"
 
 
 def test_returned_boolean_keeps_the_entire_native_range(compiler: Compiler) -> None:
@@ -374,6 +400,48 @@ def test_conditional_fields_between_list_batches(compiler: Compiler) -> None:
         t[keys.name]=t[keys.name] or {}
         print(t[1],t[2],n)
         """,
+        """
+        local old={}; local current=old
+        local function change() current={}; return 7 end
+        local function write()
+          current["fixed-key"]=change()
+          current.next=42
+          return current
+        end
+        local t=write()
+        print(old["fixed-key"],old.next,t["fixed-key"],t.next)
+        """,
+        """
+        local old={}; local current=old; local next_value
+        local function change() current={}; return "name" end
+        local function write()
+          next_value={}
+          current["saved-"..change()]=next_value
+          current.result=9
+          return current
+        end
+        local t=write()
+        print(old["saved-name"]==next_value,old.result,t["saved-name"]==next_value,t.result)
+        """,
+        """
+        local function walk(next_item)
+          for item in next_item do print(item) end
+        end
+        walk(function(state,last)
+          print(state,last)
+          if last==nil then return 1 end
+          if last==1 then return 2 end
+        end)
+        """,
+        """
+        local function compare(a,b)
+          local first=a==b or false
+          local second=a<b and true
+          if (a<=b)==false then print("larger") end
+          print(first,second)
+        end
+        compare(1,2); compare(2,1); compare(3,3); compare(0/0,3)
+        """,
     ],
     ids=[
         "upvalue-base",
@@ -391,6 +459,10 @@ def test_conditional_fields_between_list_batches(compiler: Compiler) -> None:
         "negated-groups",
         "reversed-operands",
         "repeated-lookup",
+        "saved-upvalue-write",
+        "saved-upvalue-key",
+        "single-iterator",
+        "explicit-boolean-results",
     ],
 )
 def test_binding_behavior(compiler: Compiler, source: str) -> None:

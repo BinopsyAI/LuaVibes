@@ -83,6 +83,8 @@ Source recovery uses the packaged rules by default. Compare `luavibes --no-patte
 
 ## Recovery checks
 
+For Lua 5.1 through 5.5 and LuaJIT, LuaVibes uses register lifetimes, branch targets and the order of constant references to recover expressions and local bindings. An **exact** result means a matching compiler reproduced the executable fields. Several source expressions can produce that same bytecode. The [pattern guide](docs/patterns.md#how-registers-guide-recovery) shows how LuaVibes handles those cases.
+
 Use a matching debug build to suggest names, generate a source map and ask a trusted compiler to check the reconstructed text.
 
 ```sh

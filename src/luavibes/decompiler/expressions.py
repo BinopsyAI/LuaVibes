@@ -215,6 +215,40 @@ def _upvalue_key(folder: Folder, out: list[Statement], stmt: Statement) -> None:
     stmt.start = out.pop().start
 
 
+def _tested_comparison(folder: Folder, out: list[Statement], stmt: Statement) -> None:
+    """Retain both compares when a private Boolean is itself tested for equality."""
+    if (
+        stmt.kind != "if"
+        or stmt.pc != stmt.start
+        or stmt.last != stmt.pc + 1
+        or not out
+        or not _binding(out[-1])
+        or stmt.rhs[0].kind != "bin"
+        or stmt.rhs[0].text not in ("==", "~=")
+    ):
+        return
+    ref, literal = stmt.rhs[0].args
+    part = out[-1]
+    value = part.rhs[0]
+    if (
+        literal.kind != "literal"
+        or literal.text not in ("true", "false")
+        or value.kind != "bin"
+        or value.text not in ("==", "~=", "<", ">", "<=", ">=")
+        or not _private_value(folder, part, ref, stmt.start)
+    ):
+        return
+    after = stmt.last + 1
+    if folder.jit:
+        jump = folder.jit.native_pcs[stmt.last]
+        if folder.jit.jit_jump_bases.get(jump) != ref.reg:
+            return
+    elif after >= len(folder.ssa.writes) or ref.reg not in folder.ssa.writes[after]:
+        return
+    stmt.rhs = (stmt.rhs[0].substitute(ref, _single_value(part)),)
+    stmt.start = out.pop().start
+
+
 def _method_call(folder: Folder, out: list[Statement], stmt: Statement) -> None:
     """Retry the receiver lookup after folding a branch inside its arguments."""
     prev = out[-1]
@@ -477,8 +511,7 @@ def _field_expression(folder: Folder, out: list[Statement], store: Statement) ->
 def _record(folder: Folder, out: list[Statement], store: Statement) -> None:
     """A comparison or short circuit can finish a named constructor field."""
     if (
-        folder.jit
-        or not out
+        not out
         or not _binding(out[-1])
         or store.kind != "assign"
         or len(store.lhs) != 1
@@ -491,6 +524,25 @@ def _record(folder: Folder, out: list[Statement], store: Statement) -> None:
     cfg = folder.ssa.cfg
     alloc = cfg.code[init.pc]
     if alloc.name != "NEWTABLE":
+        return
+    if (
+        init.rhs[0].kind == "table"
+        and store.rhs[0].kind == "reg"
+        and store.rhs[0].reg == init.lhs[0].reg
+        and base.kind == "reg"
+        and base.reg < init.lhs[0].reg
+        and init.last + 1 == store.start
+        and store.start not in folder.targets
+        and folder._field_order(init, store) == "key"
+    ):
+        # A finished child table can be the value of another field.
+        # Its key must have been interned before the child's constants.
+        candidate = replace(store, kind="store")
+        if folder._fold(init, candidate):
+            store.start = out.pop().start
+            store.rhs = candidate.rhs
+        return
+    if folder.jit:
         return
     _, capacity = _table_sizes(alloc)
     if (
@@ -736,6 +788,7 @@ def recover_values(folder: Folder, items: list[Statement], helper: str | None) -
                         stmt.start = out.pop().start
                         stmt.rhs = (joined_value,)
                 _upvalue_key(folder, out, stmt)
+                _tested_comparison(folder, out, stmt)
                 _operands(folder, out, stmt)
                 if (
                     folder.final_slots is not None
