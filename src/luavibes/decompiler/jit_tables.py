@@ -141,7 +141,7 @@ def template_layout(p: Prototype, pc: int, table: Expr, *, complete: bool) -> Ex
 
 
 def empty_arguments(p: Prototype, ssa: SSA) -> set[int]:
-    """Find empty TDUPs used solely for straight-line named argument fields.
+    """Find unreserved TDUPs in private arguments and nested list entries.
 
     A dump can omit the placeholder hash slots of dynamic fields. A single
     fixed call must consume the fresh table after those writes. Do not
@@ -150,7 +150,7 @@ def empty_arguments(p: Prototype, ssa: SSA) -> set[int]:
     result = set()
     code = ssa.cfg.code
     for pc, template in p.templates.items():
-        if template:
+        if any(not isinstance(k, bytes) or v is None for k, v in template):
             continue
         reg = code[pc].a
         value = ssa.writes[pc].get(reg)
@@ -159,12 +159,38 @@ def empty_arguments(p: Prototype, ssa: SSA) -> set[int]:
         uses = ssa.uses.get(value, [])
         if len(uses) < 2 or any(ssa.cfg.owner[k] != ssa.cfg.owner[pc] or k <= pc for k in uses):
             continue
-        call = code[uses[-1]]
-        start = call.a + 1 + p.call_gap
-        if (
-            call.name not in ("CALL", "TAILCALL")
-            or not start <= reg < start + call.b - 1
-            or any(t >= uses[-1] for t in uses[:-1])
+        last = code[uses[-1]]
+        first = last.a + 1 + p.call_gap
+        if any(t >= uses[-1] for t in uses[:-1]):
+            continue
+        if last.name == "SETTABLE" and last.a + 1 == reg == last.c:
+            # A child may also be consumed by a previously established
+            # argument, or as the next entry in a fresh positional list.
+            parent = ssa.reads[last.pc].get(last.a)
+            if not parent or not parent[1] or last.b < last.rk_base:
+                continue
+            at = ssa.lifetimes[parent][0]
+            hint = p.jit_tables.get(at)
+            key = p.constants[last.b - last.rk_base]
+            if (
+                not hint
+                or not at < pc
+                or ssa.cfg.owner[at] != ssa.cfg.owner[pc]
+                or not (
+                    (at in result and isinstance(key, bytes))
+                    or (
+                        at not in p.templates
+                        and not hint.hash_bits
+                        and type(key) is int
+                        and 0 < key < hint.capacity
+                    )
+                )
+            ):
+                continue
+        elif (
+            template
+            or last.name not in ("CALL", "TAILCALL")
+            or not first <= reg < first + last.b - 1
         ):
             continue
         if all(
@@ -211,12 +237,19 @@ def place_constants(p: Prototype, pc: int, table: Expr, offset: int | None = Non
             # Move only literal fields of the unobserved template. Every
             # computed field keeps its position relative to every other one.
             before, constants = [], []
+            # A named runtime field does not advance the list position.
+            # If its producer precedes TDUP in the pool, leading list
+            # constants can follow it without crossing another list read.
+            move_list = bool(item.text) and all(
+                f.kind == "pair" or (f.kind == "literal" and f.pc == pc) for f in fields[:i]
+            )
             for field in fields[:i]:
-                if (
+                if (move_list and field.kind == "literal" and field.pc == pc) or (
                     field.kind == "pair"
                     and field.pc < 0
                     and (
                         field.text
+                        or move_list
                         or (field.args[0].kind == "literal" and field.args[0].text == "0")
                     )
                 ):

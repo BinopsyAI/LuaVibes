@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from .ast import Expr, Statement
 from .fold import Folder, _single_value
 
@@ -169,12 +171,110 @@ def _parallel(
     del out[first:]
 
 
+def _field_stores(
+    folder: Folder, out: list[Statement], stmt: Statement, first_write: dict[int, int]
+) -> None:
+    """Recover two stores committed right to left after saving their addresses."""
+    if (
+        not folder.infer_order
+        or len(out) < 3
+        or stmt.pc < 0
+        or len(stmt.lhs) != 1
+        or len(stmt.rhs) != 1
+        or stmt.lhs[0].kind != "field"
+        or stmt.start != stmt.pc
+        or stmt.rhs[0].kind != "reg"
+    ):
+        return
+    left, ref = stmt.lhs[0], stmt.rhs[0]
+    base = left.args[0]
+    other = out[-1]
+    cfg = folder.ssa.cfg
+    if (
+        base.kind != "reg"
+        or not 0 <= base.reg < ref.reg
+        or cfg.code[stmt.pc].name not in ("SETFIELD", "SETTABLE")
+        or other.kind not in ("assign", "definition")
+        or other.local
+        or len(other.lhs) != 1
+        or len(other.rhs) != 1
+        or other.pc != stmt.pc - 1
+        or other.last != other.pc
+    ):
+        return
+    right = other.lhs[0]
+    addresses = [base]
+    if right.kind == "field" and cfg.code[other.pc].name in ("SETTABLE", "SETFIELD"):
+        addresses.append(right.args[0])
+    elif right.kind != "name" or cfg.code[other.pc].name not in ("SETGLOBAL", "SETTABUP"):
+        return
+    if base.reg + len(addresses) != ref.reg:
+        return
+    refs = [*addresses, ref]
+    last = other.rhs[0]
+    if last.kind == "reg":
+        if last.reg != ref.reg + 1:
+            return
+        refs.append(last)
+    first = len(out) - len(refs) - 1
+    if first < 0 or first_write.get(base.reg) != first:
+        return
+    parts = out[first:-1]
+    start = cursor = parts[0].start
+    if start < 0 or cfg.owner[start] != cfg.owner[stmt.pc]:
+        return
+    for i, (part, use) in enumerate(zip(parts, refs, strict=True)):
+        if (
+            part.kind != "assign"
+            or part.local
+            or len(part.lhs) != 1
+            or len(part.rhs) != 1
+            or part.start != cursor
+            or part.lhs[0].kind != "reg"
+            or use.kind != "reg"
+            or use.reg != base.reg + i
+            or not _private(folder, part, part.lhs[0], use)
+            or (
+                i < len(addresses)
+                and part.rhs[0].kind not in ("name", "field", "index", "call", "method")
+            )
+        ):
+            return
+        cursor = part.last + 1
+    if cursor != other.start:
+        return
+    # The first key must have been interned before the next address
+    # or one of the RHS constants, despite its store being the last.
+    rhs = parts[len(addresses)]
+    segment = replace(parts[1], last=other.pc)
+    if (
+        folder._field_order(segment, stmt) != "key"
+        and folder._field_order(replace(segment, last=segment.start), stmt) != "key"
+    ):
+        return
+    tail = _single_value(parts[-1]) if last.kind == "reg" else _single_value(other)
+    if any(node.reg >= base.reg for x in [*(p.rhs[0] for p in parts), tail] for node in x.walk()):
+        return
+    left = replace(left, args=(_single_value(parts[0]),))
+    if len(addresses) == 2:
+        right = replace(right, args=(_single_value(parts[1]),))
+    stmt.lhs = (left, right)
+    stmt.rhs = (_single_value(rhs), tail)
+    stmt.start = start
+    for part in parts:
+        reg = part.lhs[0].reg
+        if first_write.get(reg, -1) >= first:
+            del first_write[reg]
+    del out[first:]
+
+
 def assignments(folder: Folder, items: list[Statement]) -> None:
     """Track bindings in this lexical block while consuming private copies."""
     first_write: dict[int, int] = {}
     out: list[Statement] = []
     for stmt in items:
         if stmt.kind == "assign":
+            _field_stores(folder, out, stmt, first_write)
             _parallel(folder, out, stmt, first_write)
             for slot in stmt.lhs:
                 if slot.kind == "reg":

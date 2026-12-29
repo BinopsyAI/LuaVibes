@@ -255,6 +255,33 @@ def test_conditional_operands_and_results(compiler: Compiler, body: str) -> None
 
 
 @pytest.mark.parametrize(
+    "body",
+    [
+        "local t={}; t.key=f(); return t",
+        "local t={}; local x=f(); t.key=x; return t",
+        "local t={id=1}; local cb=function(x) return x end; t.slot=cb; return t",
+        "local t={id=1}; local cb=function() return 4 end; t.slot=cb; use(t); return t",
+        "local t={}; t.slot=function(x) return x end; return t",
+        "local t={}; local function h(v) t=v end; keep(h); t.value=f(); t.key=t.x; return true,t",
+        'local saved=obj; local value="new"; saved.slot=value',
+        "local saved=obj; local value=step(); saved.slot=value",
+        "local t={1}; target=t",
+        "local a=function() end; target=a",
+        "target={a=f(),1,b=g(),2}",
+        "target={a=f(),[1]=1}",
+        "target={1,a=f()}",
+        "obj.slot, target = 31,32",
+        'obj.slot, target = step("slot",31),step("target",32)',
+        "obj.slot, other.key = f(),g()",
+        "obj.slot, obj = f(a),obj.nested",
+        "obj.nested.slot,target={tag=1},function(x) return x+1 end",
+    ],
+)
+def test_constant_pool_order(compiler: Compiler, body: str) -> None:
+    _exact(compiler, f"return function(a,b,c,...) {body} end")
+
+
+@pytest.mark.parametrize(
     "compiler", [c for c in COMPILERS if c.family != "luajit"], indirect=True, ids=lambda c: c.name
 )
 def test_ordered_nested_records(compiler: Compiler) -> None:
@@ -691,6 +718,31 @@ def test_conditional_fields_between_list_batches(compiler: Compiler) -> None:
         local t={field={key=value()},field={key=value()},last=value()}
         print(n,t.field.key,t.last)
         """,
+        """
+        local function traced(tag)
+          return setmetatable({}, {__newindex=function(_,k,v) print(tag,k,v) end})
+        end
+        obj,other=traced("object"),traced("other")
+        local function swap()
+          print("swap")
+          obj,other=traced("new"),traced("next")
+          return 11,12
+        end
+        local function pair() print("pair"); return 21,22 end
+        obj.slot,other.key=swap(),pair()
+        obj.slot,obj=pair(),other
+        obj.after=33
+        """,
+        """
+        local t={}; local old=t
+        local function replace() t={}; return "new" end
+        t.value=replace()
+        print(old.value,t.value)
+        local saved=t
+        local value=replace()
+        saved.other=value
+        print(t.other,saved.other)
+        """,
     ],
     ids=[
         "upvalue-base",
@@ -721,6 +773,8 @@ def test_conditional_fields_between_list_batches(compiler: Compiler) -> None:
         "late-read-and-snapshot",
         "guarded-receiver-and-nil-results",
         "repeated-name-order",
+        "parallel-global-addresses",
+        "captured-field-and-saved-base",
     ],
 )
 def test_binding_behavior(compiler: Compiler, source: str) -> None:

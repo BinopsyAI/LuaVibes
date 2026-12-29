@@ -106,8 +106,12 @@ def test_open_tail_at_byte_key_limit(compiler: Compiler, index: int) -> None:
     )
 
 
-def test_unreserved_field_and_later_mutation(compiler: Compiler) -> None:
-    chunk = compiler.compile("return {id=3, description=lookup('item')}")
+@pytest.mark.parametrize("value_first", [True, False])
+def test_unreserved_field_and_later_mutation(compiler: Compiler, value_first: bool) -> None:
+    fields = ["id=3", "description=lookup('item')"]
+    if value_first:
+        fields.reverse()
+    chunk = compiler.compile("return {" + ", ".join(fields) + "}")
     p = chunk.main
     assert isinstance(p, JitPrototype)
     # Simulate a writer that omitted the uninitialized hash slot. Its
@@ -121,9 +125,17 @@ def test_unreserved_field_and_later_mutation(compiler: Compiler) -> None:
     older = replace(chunk, main=replace(p, objects=objects))
     result = reconstruct(older)
     result.require_strict()
-    assert 'description = lookup("item")' in result.source
-    assert ".description =" not in result.source
-    assert compare_chunks(chunk, compiler.compile(result.source)).status == "exact"
+    rebuilt = compiler.compile(result.source)
+    if value_first:
+        # The value entered the pool before the template itself.
+        assert 'description = lookup("item")' in result.source
+        assert ".description =" not in result.source
+        assert compare_chunks(chunk, rebuilt).status == "exact"
+    else:
+        # An existing template can take a saved value without recreating
+        # the missing reservation. This also preserves the older dump.
+        assert ".description =" in result.source and 'lookup("item")' in result.source
+        assert compare_chunks(older, rebuilt).status == "exact"
     later = compiler.compile("local t={id=3};t.description=lookup('item');return t")
     emitted = reconstruct(later).source
     assert ".description =" in emitted

@@ -573,8 +573,28 @@ class Folder:
             or (right.kind in ("name", "field", "index", "call", "method") and op.c > ref.reg)
         )
 
-    def _late_local_read(self, exprs: tuple[Expr, ...], target: Expr) -> bool:
+    def _late_local_read(self, exprs: tuple[Expr, ...], target: Expr, producer: Statement) -> bool:
         """Is the captured left operand still read in place by this instruction?"""
+        if self.register_windows and len(exprs) == 2 and exprs[1] is target:
+            base = exprs[0]
+            op = self.ssa.cfg.code[target.pc]
+            # With a constant field name the VM reads the table directly
+            # from its slot after the RHS. An earlier snapshot would use
+            # a separate register, which must remain a separate binding.
+            return (
+                base.kind == "reg"
+                and base.pc == op.pc
+                and 0 <= base.reg == op.a < target.reg == op.c
+                and base.text in self.captured
+                and "[" not in base.text
+                and self.ssa.cfg.code[producer.pc].name != "MOVE"
+                and self.reclaimed(target.reg, target.pc + 1)
+                and target.reg not in self.first_capture
+                and (
+                    (op.name == "SETTABLE" and not op.modern and op.b >= op.rk_base)
+                    or (op.name == "SETFIELD" and not op.k)
+                )
+            )
         if self.jit and len(exprs) == 3 and exprs[-1] is target:
             base, key, _ = exprs
             op = self.ssa.cfg.code[target.pc]
@@ -614,6 +634,79 @@ class Folder:
         if op.name in ("EQ", "LT", "LE"):
             return _comparison_inputs(op) == (left.reg, target.reg)
         return op.name in BINARY and (op.b, op.c) == (left.reg, target.reg)
+
+    def _saved_rhs(self, prev: Statement, store: Statement, ref: Expr) -> bool:
+        """Look for a value bound before the compiler saw its assignment target."""
+        if (
+            store.kind != "store"
+            or len(store.lhs) != 1
+            or store.rhs != (ref,)
+            or prev.last + 1 != store.start
+            or store.pc != ref.pc
+        ):
+            return False
+        code = self.ssa.cfg.code
+        op, left = code[store.pc], store.lhs[0]
+        if left.kind == "name":
+            if op.name not in ("SETGLOBAL", "SETTABUP"):
+                return False
+        elif left.kind == "field" or (left.kind == "index" and left.args[1].kind == "literal"):
+            if op.name not in ("SETTABLE", "SETFIELD") or op.c != ref.reg or (op.modern and op.k):
+                return False
+            base = left.args[0]
+            if base.kind != "reg" or not 0 <= base.reg == op.a < ref.reg:
+                return False
+            owner = self.ssa.reads[op.pc].get(base.reg)
+            if owner and owner[1]:
+                at = self.ssa.lifetimes[owner][0]
+                if self.jit and at in self.jit.templates:
+                    # A reserved key, or a template that only entered
+                    # the pool during value setup, belongs to the
+                    # constructor. A previously created record may
+                    # instead be receiving an independently saved RHS.
+                    hint = self.jit.jit_tables[at]
+                    if (
+                        _key(left) in self.reserved_keys.get(at, {})
+                        or hint.previous_object_pc > self.jit.native_pcs[at]
+                        or not self.jit.templates[at]
+                        or at in self.empty_arguments
+                        or (
+                            prev.rhs[0].kind not in ("call", "method")
+                            and store.pc + 1 < len(code)
+                            and code[store.pc + 1].semantic != "RETURN"
+                            and not self.starts_above(ref.reg, store.pc + 1)
+                        )
+                    ):
+                        return False
+                if not self.jit and code[at].name == "NEWTABLE":
+                    # A name in a surrounding record can be read first
+                    # by a nested value. Stay inside an unfilled record.
+                    _, capacity = _table_sizes(code[at])
+                    if capacity and len(self.table_keys.get(at, ())) < capacity:
+                        return False
+        else:
+            return False
+        if self.final_slots == ref.reg + 1 and (
+            store.pc == len(code) - 2
+            or (store.pc == len(code) - 3 and code[store.pc + 1].semantic == "RETURN")
+        ):
+            return True
+        if (
+            not self.jit
+            and prev.rhs[0].kind == "function"
+            and store.pc + 1 < len(code)
+            and (following := code[store.pc + 1]).name
+            in ("GETGLOBAL", "GETTABUP", "GETUPVAL", "NEWTABLE", "CLOSURE")
+            and following.a == ref.reg + 1
+            and following.pc not in self.targets
+        ):
+            # A closure has its own constant pool. The enclosing
+            # function can still reveal the binding at its next fetch.
+            return True
+        if self.jit and left.kind == "name":
+            # GSET interns its own name at the store.
+            return False
+        return self._field_order(prev, store) == "value"
 
     def _fold(self, prev: Statement, s: Statement) -> bool:
         if prev.kind == "self" and s.rhs:
@@ -668,6 +761,9 @@ class Folder:
             return False
         target = matches[0]
         edge = (prev.pc, target.pc)
+        if self.register_windows and self.infer_order and self._saved_rhs(prev, s, target):
+            self.retained_slots.add(edge)
+            return False
         if value.kind == "function" and s.kind == "store" and s.lhs[0].kind == "name":
             # A global store ends the folding window. Only earlier
             # assignments still present here can reserve a local slot.
@@ -931,7 +1027,7 @@ class Folder:
             sequence = Expr("list", args=exprs)
             if not _before(
                 sequence, target, self.captured, self.delayed_method
-            ) and not self._late_local_read(exprs, target):
+            ) and not self._late_local_read(exprs, target, prev):
                 # An eventual capture does not make the current callee or
                 # the address of a private table write observable yet.
                 if (
@@ -1835,24 +1931,24 @@ class Folder:
                 return False
         return True
 
-    @staticmethod
-    def _literal_argument(arm: Statement) -> Statement | None:
+    def _literal_argument(self, arm: Statement) -> Statement | None:
         """Recognize condition and a or b only when the first literal is truthy."""
         if arm.kind != "if" or len(arm.body) != 1 or len(arm.other) != 1:
             return None
         yes, no = arm.body[0], arm.other[0]
         if (
             any(
-                s.kind != "assign"
-                or len(s.lhs) != 1
-                or len(s.rhs) != 1
-                or s.lhs[0].kind != "reg"
-                or s.rhs[0].kind != "literal"
+                s.kind != "assign" or len(s.lhs) != 1 or len(s.rhs) != 1 or s.lhs[0].kind != "reg"
                 for s in (yes, no)
             )
             or yes.lhs[0].text != no.lhs[0].text
             or yes.lhs[0].reg != no.lhs[0].reg
+            or yes.rhs[0].kind != "literal"
             or yes.rhs[0].text in ("nil", "false")
+            or (
+                no.rhs[0].kind != "literal"
+                and (no.rhs[0].kind not in ("call", "method") or not self._choice_slot(arm))
+            )
         ):
             return None
         first = Expr("bin", "and", (arm.rhs[0], _single_value(yes)))
@@ -2011,12 +2107,23 @@ class Folder:
         ):
             return False
         base = store.lhs[0].args[0]
-        # The assignment may evaluate its address before the RHS. A lookup,
-        # captured receiver or a reused slot could observe a different value.
+        # The assignment may evaluate its address before the RHS. A
+        # native TSETS using the captured slot directly still reads it
+        # at the store. A saved address would require a separate MOVE.
+        op = self.ssa.cfg.code[store.pc]
         if (
             base.kind != "reg"
             or base.reg == store.rhs[0].reg
-            or base.text in self.captured
+            or (
+                base.text in self.captured
+                and not (
+                    self.jit
+                    and op.name == "SETTABLE"
+                    and op.b >= op.rk_base
+                    and op.a == base.reg < op.c == store.rhs[0].reg
+                    and base.pc == store.pc
+                )
+            )
             or "[" in base.text
         ):
             return False
