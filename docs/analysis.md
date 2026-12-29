@@ -96,6 +96,8 @@ table = OpcodeTable.read("tests/fixtures/idle_heroes.txt")
 
 The analysis API exposes `luavibes.analysis.analyze(prototype, version)` and `luavibes.analysis.dump_ssa(chunk)`. No analysis step uses a platform Lua interpreter.
 
+The source emitter can also analyze skipped register code with `analyze(..., inactive=True)`. It gives each disconnected region an entry, solves register liveness within the region and keeps its values separate from the live program. The original control-flow graph still determines reachability. A skipped write cannot become an incoming value of a live join or change a propagated constant. LuaJIT can express remaining transfers with native `goto` labels.
+
 ## Reconstruction details
 
 - The listing reports possible register writes, including conversion of the initial index, limit and step by a numeric loop. Lua 5.4 also initializes a separate control variable. In 5.5 the loop step stays in `A+1` during the latch.

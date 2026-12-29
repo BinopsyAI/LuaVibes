@@ -101,6 +101,11 @@ Different compilers leave different clues.
 | Evidence | How it affects recovery |
 |---|---|
 | Lua 5.1 skips some initial nil loads | An unused slot below the first write can still affect every subsequent register number. |
+| A conditional can test a register or copy it along just one edge | LuaVibes checks the destination before recovering `and` and `or`. This keeps a selected `nil` or `false` value distinct from a Boolean comparison. |
+| The VM closes a captured slot before the next declaration reuses it | The earlier local can end inside a `do` block while its closure retains the old binding. Iterator variables can need a fresh binding on each iteration. |
+| A closure moves into the next slot before a call | If the call is the copy's only use, the move is evidence of a separate local binding. Reusing a loop's old register can otherwise hide the distinction. |
+| A zero load and `UNM` use the same slot | LuaJIT and modern PUC-Lua can leave the negation of floating zero until runtime. LuaVibes keeps that negation in the expression. The sign is observable through division. |
+| LuaJIT uses `ISNEXT` and `ITERN` for specialized iteration | LuaVibes follows copies and captures back to the global iterator. The `iterator-alias` diagnostic records when the specialization suggests a local spelling that a stripped dump no longer contains. |
 | Lua 5.4 and 5.5 encode the first free slot in the final empty return | A temporary can disappear from the output when its value is returned directly. A local may instead need a shorter `do ... end` scope. |
 | LuaJIT retains a live register count on jumps | A released temporary can show where a group of negated tests ended. A remaining `LOOP` marker can identify a single-pass `repeat` even after the compiler eliminated its final test. |
 | PUC-Lua writes keyed fields immediately and flushes list items in batches | A computed key can refer to a pending numeric position. LuaVibes checks the allocation, write order and list offsets before rebuilding the constructor. Lua 5.5 varies the batch width with the available registers. |

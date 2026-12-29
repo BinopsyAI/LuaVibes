@@ -1,6 +1,6 @@
 # Source recovery and verification
 
-LuaVibes supports symbol import, strict reconstruction, source maps and an optional compiler comparison. Normal analysis runs in Python. Only `--verify` and `--verify-report` start a compiler. They send it a small text probe and the generated source. They never send the original dump, run a reconstructed function or run a firmware program.
+LuaVibes supports symbol import, strict reconstruction, source maps and optional compiler comparisons. Normal analysis runs in Python. The CLI starts a compiler for `--verify`, `--verify-report` or `--verify-jit-history`. Each compiler receives a small text probe and the generated source. The CLI never sends the original dump, runs a reconstructed function or runs a firmware program.
 
 ## Try a complete example
 
@@ -98,6 +98,12 @@ Lua treats `_` as an ordinary variable. If a debug table identifies several unus
 
 One register can hold several locals at different times. The decompiler can give a captured value its own local if all paths preserve that binding. When a loop or a wide call reuses a closed slot, the output may use a wrapper and an indexed cell to keep a previous closure bound to its own value. Those extra functions count toward the structural comparison.
 
+### Skipped code
+
+After an unconditional jump or return, a compiler can retain a block that the program cannot enter. LuaVibes keeps its expressions, local bindings and nested functions available for inspection. A line with `kind` set to `unreachable` anchors the comment to the first retained instruction in the block. An orphaned Boolean load with no reader can belong to a compiler-generated test. Use the native listing to see every word, including those that have no independent source line.
+
+Restoring a skipped declaration must preserve the lifetime of live locals on either side. This matters when a closure can still access a slot, a weak table can lose its last strong reference or a jump closes a resource. A Lua 5.5 transfer can cover both the `CLOSE` and its following `JMP` in the source map.
+
 ## Strict mode and errors
 
 `--strict` refuses reconstructions with known semantic risks. These include unbound top-level upvalues, anomalous legacy iterator slots, incomplete symbol line tables and helpers that require a standard global at chunk entry. An ordinary stripped input can still be reconstructed with generated names. Missing debug metadata alone is informational. Unknown opcodes and invalid references remain errors in ordinary mode.
@@ -125,6 +131,23 @@ Use `--compiler PATH` for a trusted, matching `luac`, `luau-compile` or LuaJIT e
 The probe checks the Lua version, integer and number representation, and LuaJIT call frame. The chunk header generally identifies a minor release. If patch-level behavior matters, select the exact patch release yourself. A compact Lua 5.4 header can be checked with a stock 5.4 writer. LNUM32 and LNUM64 need their matching builds. LuaJIT needs the corresponding dump revision and FR1 or FR2 call layout. See [dialect builds](dialects.md).
 
 Each invocation uses a temporary working directory and a minimal environment. The default timeout is 10 seconds per invocation. `--verify-timeout SECONDS` accepts a positive value up to 600. On Linux with `/usr/bin/prlimit`, CPU time, address space, output file size and core dumps are also bounded. The compiler inherits any stricter soft or hard limits. If a parent process sets a tighter budget, the compiler may stop before the requested timeout or output size. The executable itself must be trusted.
+
+### Comparing several LuaJIT writers
+
+`--verify-jit-history` enables verification. For LuaJIT 2.1 the CLI compiles the same recovered text with the default compiler and each installed [historical reference](dialects.md#historical-luajit-writers) for the input's call frame. A single writer must reproduce the complete executable tree for an exact grade. Partial matches across different writers never combine. Other Lua versions use their ordinary verification path. Choose either this option or an explicit `--compiler`.
+
+```python
+from luavibes import load, reconstruct, verify
+
+original = load("tests/fixtures/dialects/luajit-fr1-debug.luac")
+source = reconstruct(original)
+result = verify(original, source, jit_history=True)
+print(result.status)
+for writer in result.details["jit_history"]["writers"]:
+    print(writer["profile"], writer["status"])
+```
+
+The first entry in `details.jit_history.writers` is the default result. Later entries include the pinned source revision and archive digest, along with the executable digest for verified builds. `details.jit_history.selected` identifies the writer behind the reported grade. An unavailable reference leaves the other results intact. Only an exact result can replace the default grade. A match identifies a compatible compiler for this source, without proving which one built the input.
 
 ## Comparison results
 

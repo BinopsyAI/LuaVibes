@@ -59,4 +59,4 @@ __all__ = [
     "unsupported_format",
     "verify",
 ]
-__version__ = "0.6.3"
+__version__ = "0.6.4"

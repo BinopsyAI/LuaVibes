@@ -96,6 +96,8 @@ luavibes tests/fixtures/chunks/ppc64-5.5-strip.luac \
 
 The compiler is optional. Build it as described in the [build guide](docs/build.md) or select your own trusted executable. Only generated text is compiled. LuaVibes never runs that text. `--strict` refuses known reconstruction risks. Combined with `--verify` it also requires matching executable fields. The [recovery guide](docs/recovery.md) explains candidate symbols, source positions, compiler selection, comparison levels and error handling.
 
+For older LuaJIT 2.1 dumps, the instructions can match even when the compiler writes table fields in a different order. With [historical reference writers](docs/dialects.md#historical-luajit-writers) installed, `--verify-jit-history` checks the same recovered text with each writer. The report keeps the default result and shows which compiler, if any, reproduced the complete program.
+
 ## Command line
 
 | Task | Command |
@@ -106,6 +108,7 @@ The compiler is optional. Build it as described in the [build guide](docs/build.
 | Map output lines to bytecode | `luavibes script.luac --source-map -o recovered.lua` |
 | Decline known reconstruction risks | `luavibes script.luac --strict` |
 | Verify with a compiler | `luavibes script.luac --verify --compiler /path/to/luac` |
+| Check LuaJIT writer differences | `luavibes script.luac --verify-jit-history --json` |
 | Compare two existing chunks | `luavibes --compare other.luac script.luac` |
 | Export a matching symbol map | `luavibes script.luac --export-symbols debug.luac -o map.json` |
 | Suggest names for stripped slots | `luavibes --infer-names script.luac` |
@@ -151,6 +154,8 @@ luavibes --disasm --offset 0x860 tests/fixtures/containers/sample.so
 
 Scanning reports the container CPU, absolute file offset, parsed length, Lua version, representation and available source metadata. The sample ELF has two valid chunks and a deliberately false signature. Its first chunk is big-endian even though its container is x86-64.
 
+Use `luavibes --recursive --scan --include-unsupported --json rootfs` to include files with a known [unsupported signature](docs/versions.md#unsupported-signatures). These entries carry `status: "unsupported"` and have no decoded instructions.
+
 Use `--offset` for one chunk or `-o DIR` for multiple chunks. Plain `--extract` writes exact `.luac` byte ranges. Combining it with `--dec` writes source instead. Raw files require an explicit `--scan`, `--extract` or `--offset`. The scanner does not decompress, decrypt or emulate the container.
 
 ### Python API
@@ -171,7 +176,7 @@ for item in scan("tests/fixtures/containers/sample.so"):
 
 `load` accepts a path or bytes and an optional absolute `offset`. Strings in the chunk model are bytes so embedded NULs and non-UTF-8 strings survive. Use `listing` for a Python dictionary, or `disassemble(chunk, as_json=True)` for serialized JSON. Catch `LuaError` for malformed chunks and unsupported reconstruction. See [the library and format guide](docs/analysis.md) for indexes, analysis passes and custom mappings.
 
-## Additional formats in 0.2
+## Firmware formats
 
 The analyzer recognizes Lua 5.1 LNUM32 and LNUM64 integers, a compact little-endian Lua 5.4 header, and LuaJIT dump revisions 1 and 2. A leading shebang works with `load`, direct CLI input and recursive processing. The file offset is the start of the binary signature.
 

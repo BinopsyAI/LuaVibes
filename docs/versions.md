@@ -19,7 +19,16 @@ For a PUC-Lua or LuaJIT file, start with `luavibes --info file.luac`. For a file
 
 The Lua versions in this table describe formats read by the program. Every individual instruction sequence still needs to be representable by the requested output. The [official distribution archive](https://www.lua.org/ftp/) includes several early releases without a `luac` tool. The first inspected release with a writer was 2.4. It labels the format `0x23`. Lua 2.5 and 3.0 share a version marker, so LuaVibes reports `2.5-3.0` unless a version was explicitly supplied. It does not infer a unique patch release from a shared header.
 
-A direct input with a Fate/Z signature, including one after an interpreter line, reports an unsupported bytecode format. LuaVibes cannot recover source or disassemble instructions in this format. The scanner lists only recognized chunks.
+## Unsupported signatures
+
+An input starting with the Fate/Z marker, including one after an interpreter line ending within the first 4,096 bytes, has no supported instruction decoder. Decompilation, extraction and disassembly remain unavailable. The default scan lists parsed chunks only.
+
+```sh
+luavibes --info --include-unsupported --json script.lua
+luavibes --scan --recursive --include-unsupported --json rootfs -o inventory.json
+```
+
+With this option a matching file gets one metadata entry based on its leading signature. The entry has `status` set to `unsupported`, `format` set to `Fate/Z`, the marker's absolute `offset` and the total `file_size` in bytes. The chunk `length` and Lua `version` remain null. This mode makes no assumptions about the payload. In Python, `luavibes.unsupported_format(path_or_bytes)` returns the same identification or `None`.
 
 ## Stack programs
 

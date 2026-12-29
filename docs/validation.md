@@ -20,6 +20,7 @@ python tools/stress.py --seeds 1000
 python tools/check_upstream.py
 python tools/check_releases.py
 python tools/build_dialects.py --cross
+python tools/build_dialects.py --jit-history
 python tools/check_dialects.py --cross --seeds 150
 python tools/check_recovery.py --dialects --matrix
 python tools/build_legacy.py --all
@@ -108,6 +109,10 @@ The [version guide](versions.md) describes the separate reference toolchains and
 
 ## Additional compiler checks
 
+The optional [historical LuaJIT writers](dialects.md#historical-luajit-writers) exercise both frame layouts on Linux x86-64. `tests/regression/test_jit_history.py` checks repeated dynamic names, byte strings, ordinary and nested constructors, selected compiler receipts and failure paths. Each exact comparison uses one complete native dump. The runtime tests use the current pinned VM and authored fixtures.
+
+`tests/regression/test_unreachable.py` compares code skipped by `break`, `return` and `goto`. It checks the surviving expressions and their native instruction ranges, then forces garbage collection on live paths to check when weak references disappear.
+
 - `tools/check_upstream.py` downloads five [official Lua test archives](https://www.lua.org/tests/) and checks their published SHA-256 hashes. It compiles all 146 Lua source files with and without debugging information, compares the decoded instruction sequences and recompiles the output. It never runs the downloaded programs. The suites used are 5.1, 5.2.2, 5.3.4, 5.4.9 and 5.5.1.
 - `tools/check_releases.py` builds the 30 [official releases](https://www.lua.org/ftp/) from 5.1 through 5.5.1 listed in `toolchains/official.json`. It checks each release against its own compiler and interpreter. Lua 5.4.0 through 5.4.3 omit the k suffix for RETURN and TAILCALL in their listings. The comparison adapts the displayed suffix only. Runtime errors are compared explicitly and recorded separately from normal execution. In both debug modes 5.4.3 and 5.4.4 report the same iterator-close error on the original and recovered `iteration_close_54` program.
 - The [dialect checks](dialects.md) include real LNUM and LuaJIT dumps and a synthetic compact Lua 5.4 preamble. The ordinary PUC-Lua grid remains a separate release requirement.
@@ -127,7 +132,7 @@ These checks cannot recover original names from stripped programs or prove seman
 
 The [edge-case walkthrough](edge-cases.md) identifies individual instruction sequences, expected outputs and failure modes.
 
-After running the build and release checks above, `python tools/make_edge_pack.py` assembles `dist/luavibes-0.6.3-edge-cases.zip`. It pairs each compiled input with a source fixture, an instruction listing, recovered Lua and the output of the original program. It verifies those outputs against the recompiled source before packaging. Its TSV index maps each case name to its directory and records compiler configuration, byte order, format, size and SHA-256.
+After running the build and release checks above, `python tools/make_edge_pack.py` assembles `dist/luavibes-0.6.4-edge-cases.zip`. It pairs each compiled input with a source fixture, an instruction listing, recovered Lua and the output of the original program. It verifies those outputs against the recompiled source before packaging. Its TSV index maps each case name to its directory and records compiler configuration, byte order, format, size and SHA-256.
 
 The collection uses 30 x86-64 Lua releases, 30 additional PUC-Lua architecture/version combinations, seven LuaJIT configurations, two LNUM layouts and one synthetic compact header. The count is per producer and debug setting. Multiple compilers can emit identical bytes. The source comes from reviewed fixtures and fixed generators. No external firmware is included.
 

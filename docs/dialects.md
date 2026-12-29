@@ -57,6 +57,30 @@ When a table has holes, several boundaries may be valid for `#t`. A LuaJIT dump 
 
 PUC-Lua custom opcode tables and `--lua-version` overrides do not apply to LuaJIT. Unknown instructions retain diagnostic words in listings. Runtime-only trace operations, private dump revisions, non-literal complex cdata and some unusual control flow can be unavailable for source recovery. Recovered FFI literals or newer bitwise syntax require a compatible LuaJIT compiler. The bytecode cannot recreate external environment or upvalue contents.
 
+## Historical LuaJIT writers
+
+LuaJIT 2.1 dumps share a version marker across several table encodings. A constructor such as `{a=1, zz=f(2), foo=3}` can place the constants in a `TDUP` template and write `zz` with `TSETS`. A [change to the LuaJIT writer](https://github.com/LuaJIT/LuaJIT/commit/9cdd5a9479d2265f42dfefc17d068174969bbcff) retained nil-valued key reservations that earlier writers could omit. An otherwise identical program can therefore get a structural grade.
+
+On Linux x86-64, run these commands from a trusted checkout.
+
+```sh
+python tools/build_dialects.py --jit-history
+luavibes --verify-jit-history --verify-report comparison.json \
+  tests/fixtures/dialects/luajit-fr1-debug.luac -o recovered.lua
+```
+
+The builder checks the source archive digests and builds both FR1 and FR2 for each optional writer. Add `--offline` to use cached archives. The references stay in `.cache/dialects`. The [pinned revisions and flags](../src/luavibes/jit/profiles.py) are part of the source distribution.
+
+| Reference | What the comparison checks |
+|---|---|
+| Default compiler | The normal `--verify` result, including exact template storage and pair order |
+| [January 2024](https://github.com/LuaJIT/LuaJIT/tree/5e5d542c9970c4e55235930e7f9b7b9b4e022531/src) | Deterministically sorted output from before the reservation change |
+| [2.1.0-beta3](https://github.com/LuaJIT/LuaJIT/tree/8271c643c21d1b2f344e339f559f2de6f3663191/src) | Earlier output in physical table order |
+
+For a little-endian 2.1 dump with unsorted string keys and no reserved nil keys, LuaVibes models the older table's growth and collision handling. It checks complete key sequences before moving literal pairs. Repeated writes to a named field share a reservation and keep each expression in evaluation order. A `template-order` diagnostic identifies inferred placement. This evidence cannot identify the original writer or uniquely recover source field order.
+
+This model covers string records of up to 256 fields. Mixed numeric keys, erased nil fields, unknown runtime keys and other writer versions can remain ambiguous. The [verification report](recovery.md#compiler-selection) lists every compiler attempt, including unavailable builds.
+
 ## Numeric values and global names
 
 LNUM distinguishes integer `2` from floating-point `2.0`. The text listing and reconstructed source retain that distinction. The JSON constant type is `integer` or `number` respectively. The difference can affect arithmetic at large magnitudes.
@@ -83,7 +107,7 @@ python tools/make_dialect_corpus.py
 
 The 32-bit builds use a static i686 build helper. The Linux x86-64 build host must be able to run it. `--offline` on the build command reuses verified archives. `make_dialect_corpus.py` rebuilds the small synthetic fixtures used by pytest. It needs the optional cross builds as well as the standard x86-64 Lua 5.4 build.
 
-The LNUM variants use the published Lua 5.1.5 source plus [OpenWrt's 24.10.0 Lua patches](https://github.com/openwrt/openwrt/tree/v24.10.0/package/utils/lua/patches). The compact 5.4 test uses a deliberately shortened header on a stock compiler output. No claim is made about the identity of its original vendor compiler. The [LuaJIT 2.0](https://github.com/LuaJIT/LuaJIT/tree/d7b8df8edd962bd5acb800c86be5ad88d407bd37/src) and [LuaJIT 2.1](https://github.com/LuaJIT/LuaJIT/tree/b82d612fe6d4d9901e63cb9fb9d7ddd201b03180/src) builds use pinned commits. `toolchains/dialects.json` records every download and SHA-256 digest. `check_dialects.py` compares native opcode names, fields and compiler listings before comparing behavior on trusted and generated cases.
+The LNUM variants use the published Lua 5.1.5 source plus [OpenWrt's 24.10.0 Lua patches](https://github.com/openwrt/openwrt/tree/v24.10.0/package/utils/lua/patches). The compact 5.4 test uses a deliberately shortened header on a stock compiler output. No claim is made about the identity of its original vendor compiler. The [LuaJIT 2.0](https://github.com/LuaJIT/LuaJIT/tree/d7b8df8edd962bd5acb800c86be5ad88d407bd37/src) and [LuaJIT 2.1](https://github.com/LuaJIT/LuaJIT/tree/b82d612fe6d4d9901e63cb9fb9d7ddd201b03180/src) builds use pinned commits. `toolchains/dialects.json` records the standard downloads and SHA-256 digests. `check_dialects.py` compares native opcode names, fields and compiler listings before comparing behavior on trusted and generated cases.
 
 ## Repeated compiler comparisons
 
