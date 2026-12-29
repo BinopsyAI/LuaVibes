@@ -131,12 +131,58 @@ def _historical_program(writer: Writer, fr2: bool) -> tuple[Path, str]:
     return program.resolve(), digest
 
 
+def _lnum_float_program(c: Chunk) -> Path:
+    h = c.header
+    if (
+        h.version,
+        h.variant,
+        h.endian,
+        h.int_size,
+        h.size_t,
+        h.instruction_size,
+        h.integer_size,
+    ) != ("5.1", "lnum32", "little", 4, 4, 4, 4) or h.integral:
+        raise _Failure(
+            "incompatible", f"unsupported compiler layout for {_profile(c)}, use --compiler PATH"
+        )
+    root = _compiler_root()
+    if root is None or os.uname().machine != "x86_64":
+        raise _Failure("unavailable", "no local x86-64 LNUM32 float compiler, use --compiler PATH")
+    directory = root / ".cache/runtime7/engines/lnum32-float"
+    program = directory / "luac"
+    receipt = directory / "build.json"
+    if not receipt.is_file() or not program.is_file() or not os.access(program, os.X_OK):
+        raise _Failure(
+            "unavailable",
+            "missing LNUM32 float compiler or build record, "
+            "prepare with tools/runtime_engines.py lnum32-float or use --compiler PATH",
+        )
+    try:
+        record = json.loads(receipt.read_text())
+        if (
+            record["profile"] != "lnum32-float"
+            or record["target"]["name"] != "x86_64"
+            or record["flags"]
+            != "-O2 -std=gnu99 -DLUA_USE_POSIX -DLNUM_INT32 -DLNUM_FLOAT -march=x86-64"
+        ):
+            raise _Failure("incompatible", "unexpected LNUM32 float compiler build metadata")
+        with program.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if record["luac_sha256"] != digest:
+            raise _Failure("unavailable", "compiler checksum differs from its build record")
+    except (KeyError, TypeError, json.JSONDecodeError) as exc:
+        raise _Failure("unavailable", "invalid LNUM32 float compiler build record") from exc
+    return program.resolve()
+
+
 def _program(c: Chunk, explicit: str | Path | None) -> Path:
     if explicit is not None:
         p = Path(explicit).resolve()
         if not p.is_file() or not os.access(p, os.X_OK):
             raise _Failure("unavailable", f"compiler is missing or not executable: {p}")
         return p
+    if c.header.variant.startswith("lnum") and c.header.number_size == 4:
+        return _lnum_float_program(c)
     # Only consider the project's own checksummed native build or tools
     # on an absolute PATH entry. Never search next to an input by default.
     root = _compiler_root()

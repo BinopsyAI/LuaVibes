@@ -15,6 +15,7 @@ import check_releases
 from check_legacy import compile_source, modes
 from check_luau import compile_program
 from pattern_probes import Probe, probes
+from runtime_engines import compiler_path
 from targets import ARTIFACTS, RELEASES, TARGETS, TOOLS, digest
 from validate import execute
 
@@ -46,6 +47,10 @@ class Compiler:
 
     def examples(self) -> Iterator[Probe]:
         return probes(self.version, jit=self.family == "luajit", luau=self.revision)
+
+    @property
+    def is_lnum32_float(self) -> bool:
+        return self.family == "lnum" and self.release == "lnum32-float"
 
     def provenance(self) -> dict[str, Any]:
         """Check the local executable before use. Record portable source pins."""
@@ -103,6 +108,20 @@ class Compiler:
                 feedback=self.feedback,
                 driver=digest(build_luau.DRIVER),
             )
+        if self.is_lnum32_float:
+            if self.arch != "x86_64":
+                raise ValueError(f"unsupported target for {self.name}")
+            path = compiler_path(self.release)
+            stamp = json.loads(path.with_name("build.json").read_text())
+            return record | dict(
+                source=stamp["inputs"]["lua"],
+                patches={
+                    name: sha for name, sha in stamp["inputs"].items() if name.endswith(".patch")
+                },
+                flags=stamp["flags"],
+                number_bits=32,
+                integer_bits=32,
+            )
         base = build_dialects.OUT / self.release
         exe = "luajit" if self.family == "luajit" else "luac"
         stamp = json.loads((base / "build.json").read_text())
@@ -143,15 +162,19 @@ class Compiler:
             )
             data = execute([*abi.runner, str(exe), "-joff", "-e", driver], src)[0]
         else:
-            if self.family == "lnum":
-                base = build_dialects.OUT / self.release
+            if self.is_lnum32_float:
+                if self.arch != "x86_64":
+                    raise ValueError(f"unsupported target for {self.name}")
+                program = compiler_path(self.release)
+            elif self.family == "lnum":
+                program = build_dialects.OUT / self.release / "luac"
             elif self.family == "float32":
-                base = build_numeric.directory(self.release, abi)
+                program = build_numeric.directory(self.release, abi) / "luac"
             elif self.family == "puc":
-                base = check_releases.OUT / self.release
+                program = check_releases.OUT / self.release / "luac"
             else:
-                base = ARTIFACTS / self.arch / self.version
-            cmd = [*abi.runner, str(base / "luac"), *(["-s"] if stripped else []), "-o", "-", "-"]
+                program = ARTIFACTS / self.arch / self.version / "luac"
+            cmd = [*abi.runner, str(program), *(["-s"] if stripped else []), "-o", "-", "-"]
             data = execute(cmd, src)[0]
             if self.family == "compact":
                 data = data[:15] + b"\0" + data[31:]
@@ -175,7 +198,7 @@ def native_compilers() -> Iterator[Compiler]:
         for release in json.loads((TOOLS / "official.json").read_text()):
             yield Compiler("puc", release, mode)
             yield Compiler("float32", release, mode)
-        for name in build_dialects.LNUM:
+        for name in (*build_dialects.LNUM, "lnum32-float"):
             yield Compiler("lnum", name, mode)
         yield Compiler("compact", RELEASES["5.4"][0], mode)
         for name in build_dialects.NATIVE_JIT:

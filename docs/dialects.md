@@ -85,6 +85,16 @@ This model covers string records of up to 256 fields. Mixed numeric keys, erased
 
 LNUM distinguishes integer `2` from floating-point `2.0`. The text listing and reconstructed source retain that distinction. The JSON constant type is `integer` or `number` respectively. The difference can affect arithmetic at large magnitudes.
 
+Check `header.number_size` to distinguish single-precision numbers from doubles in an `lnum32` dump. On Linux x86-64, prepare the optional compiler for the little-endian Lua 5.1 layout with 4-byte integers, string lengths, instructions, and numbers.
+
+```sh
+python tools/runtime_engines.py lnum32-float
+```
+
+The helper builds from checksum-verified local archives. `--verify` checks the compiler's local build receipt before compiling recovered text. If the compiler is unavailable or the single-precision layout differs from the supported layout, supply a matching executable with `--compiler PATH`. Double-precision LNUM continues to use the existing dialect compiler lookup.
+
+Compiler-pattern reports identify this layout as `Lua 5.1 lnum32 float32/i32`. The pattern builder and independent checks use the same verified single-precision build for debug and stripped output. They keep its evidence separate from the double-precision LNUM profiles.
+
 Lua 5.1 and LuaJIT accept `goto` as a global identifier. LuaJIT also accepts high bytes in identifiers. The emitter can reproduce valid UTF-8 identifiers directly. If a byte sequence cannot round-trip through UTF-8, the recovered code indexes the current function's environment using an escaped byte string. It captures `getfenv` when the chunk begins, so assigning to that global later does not change the lookup. The `byte_global` diagnostic program intentionally contains Latin-1 bytes.
 
 ## Reproduction

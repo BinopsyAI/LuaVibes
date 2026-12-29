@@ -141,7 +141,7 @@ The source map and verification JSON include applied decisions under `pattern_ev
 
 ## Profiles and limits
 
-- Compiler configurations span the [supported wire formats](versions.md), including early stack programs, Lua 5.0, the pinned 5.1 through 5.5 patch releases, 32-bit numeric builds of Lua 5.1 through 5.5, both LNUM widths, LuaJIT FR1 and FR2, and Luau revisions 1 through 14 and experimental 100. Debug, stripped, optimization, coverage, and feedback variants are included where the compiler supports them.
+- Compiler configurations span the [supported wire formats](versions.md), including early stack programs, Lua 5.0, the pinned 5.1 through 5.5 patch releases, 32-bit numeric builds of Lua 5.1 through 5.5, both LNUM integer widths and single-precision LNUM32, LuaJIT FR1 and FR2, and Luau revisions 1 through 14 and experimental 100. Debug, stripped, optimization, coverage, and feedback variants are included where the compiler supports them.
 - Lua 2.5 and 3.0 share a wire profile. Lua 3.2 text and native numbers have separate profiles supplied by 3.2.1 and 3.2.2. The original 3.2 compiler is excluded for the reason in the [version guide](versions.md). The compact Lua 5.4 preamble is modeled using unchanged 5.4 instructions. A standalone chunk cannot uniquely determine its CPU.
 - Generated examples cover folding, instruction selection, allocation, call arity, short circuits, table initializers, branches, loops, captures and scope. Only a subset has active source rewrites. Experimental Luau 100 has observations only. Custom opcode tables and unprofiled numeric builds use the ordinary source recovery path.
 - A complete program fingerprint excludes container offsets and external debug tables. It includes function topology, signatures, frame sizes, executable capture descriptors, instruction operands, typed constants, LuaJIT object pools and extended Luau records. Stack relocations are resolved before comparison. Embedded historical line instructions remain part of the program. Pools distinguish floating-point bit patterns, signed zero, integers, booleans and byte strings.
@@ -154,6 +154,7 @@ Build the [reference toolchains](build.md) first. The generator works offline us
 
 ```sh
 python tools/build_numeric.py --all --offline -j 6
+python tools/runtime_engines.py lnum32-float
 python tools/build_patterns.py --check -j 8
 python tools/check_patterns.py --all --training -j 8
 ```

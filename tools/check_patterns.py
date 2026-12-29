@@ -17,6 +17,7 @@ import build_numeric
 import check_releases
 from pattern_cases import FIXTURES, behaviors, independent, snapshots
 from pattern_compilers import Compiler, cross, native_compilers
+from runtime_engines import engine_path
 from targets import ARTIFACTS, TARGETS, digest
 from validate import execute, save_report, source_hashes
 
@@ -36,6 +37,10 @@ def runtime(c: Compiler) -> list[str]:
         return [*target.runner, str(build_legacy.DEST / c.arch / c.release / "lua"), "-"]
     if c.family == "luajit":
         return [*target.runner, str(build_dialects.OUT / c.release / "luajit"), "-joff", "-"]
+    if c.is_lnum32_float:
+        if c.arch != "x86_64":
+            raise ValueError(f"unsupported target for {c.name}")
+        return [str(engine_path(c.release)), "-"]
     if c.family == "puc":
         base = check_releases.OUT / c.release
         sha = json.loads((base / "receipt.json").read_text())["lua"]
