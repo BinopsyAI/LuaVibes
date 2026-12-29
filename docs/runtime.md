@@ -59,7 +59,7 @@ The input file is a JSON array of 1 to 4,096 test vectors. A vector can be an ar
 
 The chunk and JSON files each have a 16 MiB limit. A vector allows 64 arguments, 255 captures, 8,192 bytes per string and 256 entries per input table. The encoded program and arguments must fit in 1 MiB per side. The paired plan can use 64 MiB before replay. Split a larger plan across files. The runner sizes each batch so even full 256 KiB replies plus framing fit its output budget.
 
-To specify sparse keys, mixed types or an exact assignment order, use `{"$table":[[key,value],...]}`. Each key must be an integer, Boolean, string or `$bytes` value. Duplicate encoded keys are rejected. If two distinct keys round to the same number on the selected interpreter, the vector is unsupported. Assignment order does not determine the traversal order of `pairs`. This also lets you represent a table that contains a literal member named `$input`.
+To specify sparse keys, mixed types or an exact assignment order, use `{"$table":[[key,value],...]}`. Each key must be an integer, Boolean, string, `$bytes` value or `$ref` to a table already entered in this vector. Duplicate encoded keys are rejected. If two distinct keys round to the same number on the selected interpreter, the vector is unsupported. Assignment order does not determine the traversal order of `pairs`. This also lets you represent a table that contains a literal member named `$input`.
 
 Use `{"$ref":1}` to pass the same table again. Tables are numbered from 1 in depth-first order as the runner reads arguments, then captures. An ordinary array, an ordinary object or a `$table` value gets its number before its children. A callback's return list does not count as a table, but tables inside it do. References cannot point forward or into another vector.
 
@@ -75,6 +75,8 @@ In this example the two arguments are the same table. Its `self` field points ba
   }
 ]
 ```
+
+The guest can also track a table used as a key. For example, `[{}, {"$table": [[{"$ref": 1}, "seen"]]}]` passes a table and a map keyed by that same table. A callback can observe mutations to the key's contents. The driver checks those contents when it records the call, even if the program later undoes the mutation. Keys tied to synthetic objects, input callbacks and the restricted environment retain their assigned identities. If the encoder encounters a fresh, unrecognized key object in an observed table or a recorded write, it reports an unsupported result.
 
 For a function with one captured value, the following input calls it twice in the same Lua state. A separate process starts each new vector and each side of the comparison.
 

@@ -134,7 +134,7 @@ def value(v: Any, depth: int = 0, seen: dict[int, int] | None = None) -> bytes:
             else enumerate(v, 1)
         )
         for k, item in entries:
-            if not isinstance(k, (bytes, str, int, bool)):
+            if not isinstance(k, (bytes, str, int, bool, TableRef)):
                 raise ValueError("unsupported input key")
             key = value(k, depth + 1, seen)
             if key in keys:

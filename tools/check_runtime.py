@@ -97,11 +97,13 @@ def _object(fields: list[tuple[str, Any]]) -> Any:
             or not all(
                 isinstance(item, list)
                 and len(item) == 2
-                and isinstance(item[0], (str, bytes, int, bool))
+                and isinstance(item[0], (str, bytes, int, bool, TableRef))
                 for item in entries
             )
         ):
-            raise ValueError("expected up to 256 pairs of a scalar key and a value")
+            raise ValueError(
+                "expected up to 256 pairs of a scalar or table reference key and a value"
+            )
         return KeyedTable(tuple((k, v) for k, v in entries))
     if set(obj) == {"$returns"}:
         values = obj["$returns"]

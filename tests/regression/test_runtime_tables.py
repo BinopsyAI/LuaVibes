@@ -67,7 +67,7 @@ def test_reference_ordinals_are_local_to_a_single_vector() -> None:
         {"$table": [[1, 2, 3]]},
         {"$table": [[[], 1]]},
         {"$table": [[None, 1]]},
-        {"$table": [[{"$ref": 1}, 2]]},
+        {"$table": [[{"$ref": 2}, 2]]},
         {"$table": [[i, True] for i in range(257)]},
         {"$table": [["k", 1], [{"$bytes": "6b"}, 2]]},
         {"$table": [[2, {"$ref": 2}]]},
@@ -148,3 +148,62 @@ if os.environ.get("LUAVIBES_TEST_KVM") == "1":
         task = packet("S", b"return function(t) return 1 end", [keys])
         assert compare(*execute_pairs("lnum32-float", [(task, task)])[0]) == "unsupported"
         assert compare(*execute_pairs("lua54", [(task, task)])[0]) == "behavior-match"
+
+
+def test_reference_keys_preserve_input_identity_and_refuse_repeated_keys() -> None:
+    ordered = _args(b'[[{},{"$table":[[{"$ref":1},4],[{"$ref":2},true]]}]]')
+    assert ordered.endswith(b"m0\nm2\nr1\nd4\nr2\nt\n")
+    with pytest.raises(ValueError, match="duplicate encoded table key"):
+        _args(b'[[{"$table":[[{"$ref":1},null],[{"$ref":1},1]]}]]')
+
+
+if os.environ.get("LUAVIBES_TEST_KVM") == "1":
+
+    @pytest.mark.parametrize("profile", ["lua51", "lua54", "luajit-fr1"])
+    def test_guest_tracks_keys_with_known_identities(profile: str) -> None:
+        def packet_for(code: bytes, args: list[object]) -> bytes:
+            return packet("S", b"return function(a,b,f,m) " + code + b" end", args)
+
+        args: list[object] = [{}, {}, Input.RETURN_NIL, Input.OBJECT]
+
+        def side(code: bytes) -> bytes:
+            return packet_for(code, args)
+
+        same = (side(b"return {[a]=b,[b]=a}"), side(b"return {[b]=a,[a]=b}"))
+        swapped = (side(b"return {[a]=1}"), side(b"return {[b]=1}"))
+
+        def transient(field: bytes) -> bytes:
+            return side(b"a.n=" + field + b";f({[a]=true});a.n=nil")
+
+        after = (transient(b"1"), transient(b"2"))
+        # Both keys finish empty. At callback time only the first one
+        # links to the value associated with that same key.
+        links = (
+            side(b"a.x=b; f({[a]=b}); a.x=nil"),
+            side(b"a.x={}; f({[a]=b}); a.x=nil"),
+        )
+        unknown = side(b"return {[{}]=1}")
+        mock = (side(b"return {[f]=1,[m]=2}"), side(b"return {[m]=2,[f]=1}"))
+        writes = (side(b"m[a]=1"), side(b"m[b]=1"))
+        env: list[object] = [Input.ENVIRONMENT, Input.OBJECT]
+        environment = (packet_for(b"return {[a]=2}", env), packet_for(b"return {[a]=3}", env))
+        (row,) = read_vectors(b'[[{},{"$table":[[{"$ref":1},4],[{"$ref":2},7]]}]]')
+        keys = (
+            packet_for(b"return b[a],b[b]", row["args"]),
+            packet_for(b"return 4,7", row["args"]),
+        )
+        results = execute_pairs(
+            profile,
+            [same, swapped, after, links, (unknown, unknown), mock, writes, environment, keys],
+        )
+        assert [compare(a, b) for a, b in results] == [
+            "behavior-match",
+            "behavior-mismatch",
+            "behavior-mismatch",
+            "behavior-mismatch",
+            "unsupported",
+            "behavior-match",
+            "behavior-mismatch",
+            "behavior-mismatch",
+            "behavior-match",
+        ]

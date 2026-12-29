@@ -55,6 +55,21 @@ local function scalar(v)
   error(unsupported, 0)
 end
 
+-- Only use table keys whose identity comes from an explicit input
+-- or a named recorder. Assigning IDs on first traversal would make
+-- insertion order part of the comparison for otherwise equal tables.
+local input_keys={}
+local function key_token(k)
+  if k==env then return "environment" end
+  if type(k)=="table" then
+    if input_keys[k] then return input_keys[k] end
+    if mocks[k] then return mocks[k] end
+  elseif type(k)=="function" and mocks[k] and mocks[k]:match("^c%d+$") then
+    return mocks[k]
+  end
+  return scalar(k)
+end
+
 -- Deterministic ordering, including shared and cyclic tables. A key of an
 -- unsupported type cannot silently disappear from a successful comparison.
 -- Local references delimit each snapshot. Persistent identities let
@@ -87,7 +102,7 @@ local function encode(nodes)
     local keys, order = {}, {}
     for k in next,v do
       if #keys >= 512 then error(unsupported,0) end
-      local s = scalar(k)
+      local s = key_token(k)
       if order[s] ~= nil then error(unsupported,0) end
       keys[#keys+1] = s
       order[s] = k
@@ -95,7 +110,12 @@ local function encode(nodes)
     table.sort(keys)
     local fields = {}
     for _,s in ipairs(keys) do
-      fields[#fields+1] = s .. "=" .. value(rawget(v, order[s]), depth + 1)
+      local key=order[s]
+      -- A callback can inspect a table-valued key as well as the field.
+      -- Bind the key to its input ordinal and snapshot its *current* graph.
+      local label=s
+      if input_keys[key] then label=s .. "~" .. value(key,depth+1) end
+      fields[#fields+1] = label .. "=" .. value(rawget(v, key), depth + 1)
     end
     -- Sparse tables with identical contents may have different borders.
     return "{" .. known[v] .. "#" .. #v .. ":" .. table.concat(fields,",") .. "}"
@@ -218,6 +238,7 @@ local function take(depth)
     local t, keys = {}, {}
     retained.n = retained.n+1
     retained[retained.n] = t
+    input_keys[t] = "input"..retained.n
     for i=1,n do
       local key = take(depth+1)
       -- Two distinct integer spellings can round to the same key on
@@ -329,7 +350,7 @@ local function snapshot(outcome)
   for _,item in ipairs(watched) do
     local keys,order={},{}
     local function changed(k)
-      local key=scalar(k)
+      local key=key_token(k)
       if #keys>=256 or order[key]~=nil then error(unsupported,0) end
       keys[#keys+1]=key
       order[key]=k
