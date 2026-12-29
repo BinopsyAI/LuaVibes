@@ -130,14 +130,22 @@ def test_jit_layout_evidence_does_not_relax_identity() -> None:
         assert isinstance(chunk.main, JitPrototype)
         return replace(chunk, main=replace(chunk.main, objects=[t, *chunk.main.objects[1:]]))
 
-    for other, kind in (
-        (Table(obj.array, obj.pairs[::-1]), "hash-order"),
-        (Table((), ((1.0, True), *obj.pairs)), "array-hash-storage"),
-        (Table(obj.array, (*obj.pairs, (b"c", None))), "nil-reservations"),
+    for other, counts in (
+        (Table(obj.array, obj.pairs[::-1]), {"hash-order": 1}),
+        (Table((), ((1.0, True), *obj.pairs)), {"array-hash-storage": 1}),
+        (Table(obj.array, (*obj.pairs, (b"c", None))), {"nil-reservations": 1}),
+        (
+            Table(obj.array, (*obj.pairs[::-1], (b"c", None))),
+            {"hash-order": 1, "nil-reservations": 1},
+        ),
+        (
+            Table((), ((1.0, True), *obj.pairs[::-1])),
+            {"array-hash-storage": 1, "hash-order": 1},
+        ),
     ):
         check = compare_chunks(with_table(obj), with_table(other))
         assert check.status == "structural"
-        assert check.details["jit_table_layout"] == {kind: 1}
+        assert check.details["jit_table_layout"] == counts
     for other in (
         Table((None, 1), obj.pairs),
         Table(obj.array, ((b"a", 1.0), (b"b", 2))),

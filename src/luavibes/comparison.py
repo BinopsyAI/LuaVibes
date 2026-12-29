@@ -70,14 +70,16 @@ def table_layout_changes(p: Prototype, q: Prototype) -> Counter[str]:
     ):
         return counts
 
+    def entry_key(key: Constant) -> tuple[type, object]:
+        # Integer array indices are doubles in the hash part.
+        if isinstance(key, float) and key.is_integer():
+            key = int(key)
+        return scalar(key)
+
     def inventory(t: Table) -> dict[tuple[type, object], tuple[type, object]] | None:
         entries = {}
         for key, value in t.entries():
-            # Integer array indices are doubles in the hash part. Keep
-            # values typed, including signed zeros and Boolean literals.
-            if isinstance(key, float) and key.is_integer():
-                key = int(key)
-            k = scalar(key)
+            k = entry_key(key)
             if k in entries:
                 return None
             entries[k] = scalar(value)
@@ -96,7 +98,13 @@ def table_layout_changes(p: Prototype, q: Prototype) -> Counter[str]:
             counts["nil-reservations"] += 1
         if tuple(map(scalar, left.array)) != tuple(map(scalar, right.array)):
             counts["array-hash-storage"] += 1
-        elif a == b and list(a) != list(b):
+        # Compare the relative order of keys that remain in both hash
+        # parts. Resizing the array or adding a reservation can coexist
+        # with a reorder and should not hide it.
+        left_keys = [entry_key(k) for k, _ in left.pairs]
+        right_keys = [entry_key(k) for k, _ in right.pairs]
+        common = set(left_keys).intersection(right_keys)
+        if [k for k in left_keys if k in common] != [k for k in right_keys if k in common]:
             counts["hash-order"] += 1
     return counts
 
