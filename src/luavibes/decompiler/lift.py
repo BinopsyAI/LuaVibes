@@ -759,7 +759,7 @@ class Lifter:
             return None
         if count == 1:
             return None if n == "VARARG" else Statement("call", pc, rhs=(expr,))
-        if count > 2 and (self.p.stack_version or self.folder.paired_tests):
+        if count > 2 and (self.p.stack_version or self.folder.register_windows):
             assigned = self._stack_results(i, expr, count - 1)
             if assigned:
                 return assigned
@@ -1277,6 +1277,7 @@ class Lifter:
                     # A fixed-length flush needs no global helper. Assignment
                     # preserves nil holes and commits from right to left.
                     base = stmt.lhs[0]
+                    self.folder.fixed_offsets[stmt.pc] = stmt.dest
                     stmt.lhs = tuple(
                         Expr("index", args=(base, Expr("literal", self.index_text(k))))
                         for k in range(stmt.dest + 1, stmt.dest + len(stmt.rhs) + 1)

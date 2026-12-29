@@ -12,7 +12,7 @@ from validate import execute
 from luavibes import compare_chunks, listing, reconstruct
 
 PRODUCERS = [
-    ("target", RELEASES["5.1"][0]),
+    *(("target", release) for release, _ in RELEASES.values()),
     ("lnum", "lnum32"),
     ("lnum", "lnum64"),
     *(("luajit", name) for name in NATIVE_JIT),
@@ -59,6 +59,9 @@ def _exact(compiler: Compiler, text: str) -> str:
         "local i=0; repeat local x=f(i); mark(x,x); i=x until x>3; return i",
         "local x=f(); observe(x,x); x=g(); observe(x,x); return x",
         "local x=f(); observe(x,x); x=g(x); return x",
+        "do local x=f(); mark(x,x) end return g()",
+        "do local x=f(); mark(x,x) end do local y=g(); mark(y,y) end",
+        "do local x,y=f(); mark(x,y,x) end; local p,q,r=g(); mark(p,q,r); return p,q,r",
         "local x=a.b or {}; b=#x; return a.c,b",
         "local x=a<b; return x and 1 or 0",
         "a=b<c; a=a and 1 or 0; return a",
@@ -139,7 +142,7 @@ def test_returned_boolean_keeps_the_entire_native_range(compiler: Compiler) -> N
     assert result.source_map
     rows = [r for r in result.source_map["lines"] if r["function"] == "main.0"]
     code = listing(raw)["functions"][1]["instructions"]
-    writes = [r["pc"] for r in code if r["name"] in ("LOADBOOL", "KPRI")]
+    writes = [r["pc"] for r in code if r["name"] in ("LOADBOOL", "KPRI", "LFALSESKIP", "LOADTRUE")]
     assert len(writes) == 2
     assert any(r["pc"] and r["start_pc"] <= writes[0] < writes[1] <= r["end_pc"] for r in rows)
 
@@ -176,6 +179,88 @@ def test_jit_retains_materialized_negations(compiler: Compiler) -> None:
     _exact(compiler, "return function(x) if not not x.a then return 7 end end")
     _exact(compiler, "return function(x) if not not not x.a then return 7 end end")
     _exact(compiler, "local a; return function() a={}; if a then return 7 end return 9 end")
+
+
+@pytest.mark.parametrize(
+    "compiler",
+    [c for c in COMPILERS if c.family == "target" and c.version >= "5.2"],
+    indirect=True,
+    ids=lambda c: c.name,
+)
+@pytest.mark.parametrize(
+    "body",
+    [
+        "local k={}; k[1]=f()<g(); return k[1]",
+        "local k={}; k[1]=f() or g(); return k[1]",
+        "local k=f()<g() and m() or h(); local alias=k; return alias",
+        "return take(nil==n())",
+        "return take(nil~=n())",
+        "return take(n()==nil)",
+        "return up[a+1]",
+        'return up[b or "default"]',
+    ],
+)
+def test_later_register_layouts(compiler: Compiler, body: str) -> None:
+    _exact(compiler, f"local up=...; return function(a,b,c,...) {body} end")
+
+
+@pytest.mark.parametrize(
+    "compiler", [c for c in COMPILERS if c.family == "target"], indirect=True, ids=lambda c: c.name
+)
+@pytest.mark.parametrize("size", [15, 16, 49, 50, 51, 255, 256, 257])
+def test_sparse_mixed_batches(compiler: Compiler, size: int) -> None:
+    items = ["nil" if i % 5 == 2 else str(i) for i in range(1, size + 1)]
+    items.insert(size // 2, "[key()]=note('record')")
+    items.append("tail()")
+    body = "return {" + ", ".join(items) + "}"
+    program = f"return function(a,b,c,...) {body} end"
+    source = _exact(compiler, program)
+    assert "append_values" not in source
+    # A sparse array can have multiple valid Lua length borders. Match
+    # this compiler's choice by retaining allocation and SETLIST batches.
+    driver = """
+        function key() print("key"); return 1 end
+        function note(x) print(x); return x end
+        function tail() print("tail"); return nil,4,nil end
+        local chunk = function() %s end
+        local t=chunk()()
+        print(#t,t[1])
+        for i=1,%d do print(i,t[i]) end
+    """
+    vm = runtime(compiler)
+    expected = execute(vm, (driver % (program, size + 3)).encode())
+    assert execute(vm, (driver % (source, size + 3)).encode()) == expected
+
+
+@pytest.mark.parametrize(
+    "compiler",
+    [c for c in COMPILERS if c.family == "target" and c.version == "5.5"],
+    indirect=True,
+    ids=lambda c: c.name,
+)
+@pytest.mark.parametrize(
+    "slot,width", [(4, 50), (5, 49), (24, 46), (94, 32), (95, 10), (174, 10), (175, 1)]
+)
+def test_adaptive_list_width(compiler: Compiler, slot: int, width: int) -> None:
+    params = ", ".join(f"p{i}" for i in range(slot))
+    entries = ["nil" if i % 5 == 2 else str(i) for i in range(1, 2 * width + 1)]
+    entries.insert(width, "[key()]=record()")
+    entries.append("tail()")
+    text = f"return function({params}) return {{{', '.join(entries)}}} end"
+    code = listing(compiler.compile(text))["functions"][1]["instructions"]
+    batches = [row["b"] for row in code if row["name"] == "SETLIST"]
+    assert batches == [width, width, 0]
+    _exact(compiler, text)
+
+
+@pytest.mark.parametrize(
+    "compiler", [c for c in COMPILERS if c.family == "target"], indirect=True, ids=lambda c: c.name
+)
+def test_conditional_fields_between_list_batches(compiler: Compiler) -> None:
+    items = [str(i) for i in range(1, 101)]
+    items[50:50] = ["[key(50)]=b and c", "[51]=g()", "x=f()", "x=h()"]
+    items.append("tail()")
+    _exact(compiler, f"return function(a,b,c,...) return {{{', '.join(items)}}} end")
 
 
 @pytest.mark.parametrize(

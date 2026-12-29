@@ -175,7 +175,21 @@ def _nested_names(items: list[Statement]) -> set[str]:
 
 def _block_locals(items: list[Statement], lift: Lifter, top: list[str]) -> list[str]:
     """Keep a scratch binding where it is initialized instead of reserving a frame slot."""
-    if not top or not lift.folder.paired_tests or lift.compact:
+    if not top or lift.compact:
+        return top
+    if not lift.folder.register_windows and not (
+        lift.v in ("5.4", "5.5")
+        and not lift.captured
+        and not lift.p.stack_version
+        and not lift.folder.delayed_method
+        and all(
+            op.name != "TBC"
+            and (op.name != "CLOSE" or (op.pc and lift.code[op.pc - 1].name == "TFORLOOP"))
+            for op in lift.code
+        )
+    ):
+        # A generic for closes its iterator after the body. A private
+        # scratch binding in the body cannot affect that fourth result.
         return top
     names = lift.names
     eligible = set(top) - lift.volatile - lift.reference_bindings
@@ -417,6 +431,8 @@ def _declarations(
         # of later expressions. Keep physical order across r9 / r10.
         initial = [n for n in lift.entry_slots if n not in declared]
         top = initial + [n for n in top if n not in initial]
+    if not jumps:
+        top = _close_reused_slots(items, lift, top)
     if top:
         if lift.folder.jit and not lift.p.locals:
             # Preserve the numeric order of hoisted stripped registers
@@ -426,6 +442,107 @@ def _declarations(
         prelude.extend(_local_lines(top))
     _restore_placeholders(items, lift)
     return prelude
+
+
+def _close_reused_slots(items: list[Statement], lift: Lifter, top: list[str]) -> list[str]:
+    """End a lexical scope where the next call reuses its first local."""
+    if (
+        not lift.folder.register_windows
+        or lift.spilled
+        or lift.compact
+        or not any(s.local for s in items)
+    ):
+        return top
+    first_use: dict[str, int] = {}
+    last: dict[str, int] = {}
+    moved: set[str] = set()
+    for i, stmt in enumerate(items):
+        for name in _nested_names([stmt]):
+            first_use.setdefault(name, i)
+            last[name] = i
+    out: list[Statement] = []
+    active: dict[int, int] = {}
+    for i, stmt in enumerate(items):
+        if (
+            active
+            and stmt.kind in ("assign", "call", "return")
+            and len(stmt.rhs) == 1
+            and stmt.rhs[0].kind in ("call", "method")
+            and stmt.rhs[0].pc >= 0
+            and (op := lift.code[stmt.rhs[0].pc]).name in ("CALL", "TAILCALL")
+            and op.a in active
+            and op.a in lift.ssa.writes[stmt.start]
+            and op.a not in lift.ssa.reads[stmt.start]
+        ):
+            # This is the first reuse of the slot. Even if the proof
+            # fails, a later call cannot close the same lifetime.
+            first = active.pop(op.a)
+            region = out[first:]
+            old = [v for part in region if part.local for v in part.lhs]
+            # With no symbols the next binding may reuse the printed
+            # name as well as the slot. Its initializer must be private.
+            replaceable = {v.text for v in old}
+            fresh = {v.text for v in stmt.lhs}
+            replacement = (
+                stmt.kind == "assign"
+                and not stmt.local
+                and op.name == "CALL"
+                and op.c == len(stmt.lhs) + 1
+                and len(fresh) == len(stmt.lhs) > 0
+                and not fresh & (_references(stmt.rhs) | lift.volatile | lift.nil_slots)
+                and all(
+                    v.kind == "reg"
+                    and v.reg == op.a + j
+                    and v.reg not in lift.captured
+                    and (v.text in replaceable or (first_use.get(v.text) == i and v.text in top))
+                    for j, v in enumerate(stmt.lhs)
+                )
+            )
+            if old and all(
+                v.kind == "reg"
+                and v.reg >= op.a
+                and v.reg not in lift.captured
+                and (last.get(v.text, -1) < i or (replacement and v.text in fresh))
+                and (v.text not in lift.names.scopes or lift.names.scopes[v.text][1] == stmt.start)
+                for v in old
+            ):
+                out[first:] = [
+                    Statement(
+                        "do", region[0].pc, body=region, start=region[0].start, last=region[-1].last
+                    )
+                ]
+                active = {k: j for k, j in active.items() if j < first}
+                if replacement:
+                    stmt.local = True
+                    moved.update(fresh)
+        if stmt.kind not in ("assign", "call") or stmt.body or stmt.other:
+            active.clear()
+        elif stmt.local and stmt.lhs and stmt.lhs[0].kind == "reg" and stmt.lhs[0].reg >= 0:
+            active[stmt.lhs[0].reg] = len(out)
+        out.append(stmt)
+    end = lift.folder.final_slots
+    if end is not None and end in active and out[-1].last == len(lift.code) - 2:
+        start = active[end]
+        region = out[start:]
+        if all(
+            v.kind == "reg"
+            and v.reg >= end
+            and v.reg not in lift.captured
+            and (
+                v.text not in lift.names.scopes
+                or lift.names.scopes[v.text][1] == len(lift.code) - 1
+            )
+            for part in region
+            if part.local
+            for v in part.lhs
+        ):
+            out[start:] = [
+                Statement(
+                    "do", region[0].pc, body=region, start=region[0].start, last=region[-1].last
+                )
+            ]
+    items[:] = out
+    return [name for name in top if name not in moved]
 
 
 def _early_sections(
@@ -832,7 +949,7 @@ def _reconstruct(
         )
         items = struct.run()
         named_slots = set(names.scopes)
-        if lift.folder.paired_tests:
+        if lift.folder.register_windows:
             # Stripping debug data cannot turn a formal parameter into
             # a temporary. Keep a final reassignment to its original slot.
             named_slots.update(names.params[: p.params])
@@ -845,7 +962,7 @@ def _reconstruct(
             jit_dead=dead if original.is_jit else frozenset(),
         )
         lift.folder.guarded_calls(items)
-        if lift.folder.paired_tests and not lift.compact:
+        if lift.folder.register_windows and not lift.compact:
             if not recover_values(lift.folder, items, lift.helper):
                 lift.helper = None
         if lift.helper:

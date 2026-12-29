@@ -616,8 +616,13 @@ def _logical_result(arm: Statement, folder: Folder) -> Statement:
     elif (
         len(arm.body) != 1
         or len(arm.other) != 1
-        or (a.name, a.b, a.c) != ("LOADBOOL", 0, 1)
-        or (b.name, b.b, b.c) != ("LOADBOOL", 1, 0)
+        or not (
+            (a.name, b.name) == ("LFALSESKIP", "LOADTRUE")
+            or (
+                (a.name, a.b, a.c) == ("LOADBOOL", 0, 1)
+                and (b.name, b.b, b.c) == ("LOADBOOL", 1, 0)
+            )
+        )
     ):
         return arm
     test = truth(_condition(invert(arm.rhs[0]) if yes else arm.rhs[0]))
@@ -764,7 +769,7 @@ def simplify(
             if follow and follow.dest is not None and body[-1] is not follow:
                 counts[follow.dest] = 0
         _diamonds(body, counts, folder, follow)
-        if folder.paired_tests:
+        if folder.register_windows:
             body[:] = [_logical_result(stmt, folder) for stmt in body]
         # A fallback can itself end in a short circuit (e.g. a and b
         # or read() or default). Folding that inner assignment exposes

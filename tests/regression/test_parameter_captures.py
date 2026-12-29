@@ -10,7 +10,7 @@ from validate import execute
 from luavibes import load, reconstruct
 
 
-def _program(limit: int, full_frame: bool, key: str) -> bytes:
+def _program(limit: int, full_frame: bool, fields: str) -> bytes:
     count = 200 if full_frame else min(125, limit)
     params = [f"p{i}" for i in range(max(limit, count))]
     direct = params[:count]
@@ -28,7 +28,7 @@ def _program(limit: int, full_frame: bool, key: str) -> bytes:
         {touch}
         observe = function() return p0,p1,p2 end
         step = function(...)
-            local t = {{1,{key}=4,...}}
+            local t = {{{fields},...}}
             local a,b,c = p0,p1,p2
             p0,p1,p2 = p0+1,p2,nil
             {direct[-1]} = {direct[-1]}+1
@@ -56,15 +56,24 @@ def _program(limit: int, full_frame: bool, key: str) -> bytes:
 
 @pytest.mark.parametrize("version", [*RELEASES, "lnum32", "lnum64"])
 @pytest.mark.parametrize("full_frame", [False, True])
-@pytest.mark.parametrize("key,helpers", [("x", 0), ("[p0]", 1)])
+@pytest.mark.parametrize(
+    "fields,helpers",
+    [
+        ("1,x=4", 0),
+        ("1,[p0]=4", 0),
+        # The positional value follows a computed key and has a branch.
+        # This still needs a helper alongside the full closure environment.
+        ("[p0]=4,p0 and p1 or 1", 1),
+    ],
+)
 def test_parameter_captures_at_limit(
-    version: str, full_frame: bool, key: str, helpers: int
+    version: str, full_frame: bool, fields: str, helpers: int
 ) -> None:
     base = OUT / version if version.startswith("lnum") else ARTIFACTS / "x86_64" / version
     if not (base / "luac").is_file():
         pytest.skip("optional compiler")
     limit = 60 if version == "5.1" or version.startswith("lnum") else 255
-    source = _program(limit, full_frame, key)
+    source = _program(limit, full_frame, fields)
     expected = (
         "6\tnil\t7\n"
         f"23\tnil\t29\t6\tnil\t7\t{limit - 2}\n"

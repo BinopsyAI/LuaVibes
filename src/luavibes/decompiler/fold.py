@@ -8,6 +8,7 @@ from typing import Literal
 from ..analysis import SSA, Value
 from ..chunk.prototype import Prototype
 from ..literals import global_identifier, identifier, literal
+from ..opcodes import Instruction
 from ..opcodes.tables import BINARY, COMPARE, UNARY
 from ..patterns.policy import Guidance
 from .ast import Expr, Statement, invert
@@ -59,6 +60,23 @@ def _key(expr: Expr) -> str | None:
     return None
 
 
+def _comparison_inputs(op: Instruction) -> tuple[int, int]:
+    """5.4 moved the test polarity to k and the operands to A and B."""
+    return (op.a, op.b) if op.modern else (op.b, op.c)
+
+
+def _table_sizes(alloc: Instruction) -> tuple[int | None, int | None]:
+    """Return proven array size and hash capacity for a PUC NEWTABLE."""
+    if alloc.modern:
+        # 5.4+ swaps the size fields, rounds the hash to a power
+        # of two and stores high array bits in an EXTRAARG.
+        return (None if alloc.k else alloc.c, 1 << (alloc.b - 1) if alloc.b else 0)
+    # The older floating-byte encoding is exact for small constructors.
+    # A larger hash records the rounded capacity, not the field count.
+    h = alloc.c
+    return (alloc.b if alloc.b < 16 else None, h if h < 16 else ((h & 7) + 8) << ((h >> 3) - 1))
+
+
 class Folder:
     def __init__(
         self,
@@ -92,8 +110,29 @@ class Folder:
             and ssa.cfg.code
             and ssa.cfg.code[0].version == "5.1"
         )
+        # The later register machines use the same consecutive argument
+        # windows. Exclude any close-bearing control flow from these joins.
+        self.register_windows = self.paired_tests or bool(
+            not stack_version
+            and not delayed_method
+            and ssa.cfg.code
+            and ssa.cfg.code[0].version in ("5.2", "5.3", "5.4", "5.5")
+            and not any(
+                op.name in ("TBC", "CLOSE")
+                or (op.name == "JMP" and op.version in ("5.2", "5.3") and op.a)
+                for op in ssa.cfg.code
+            )
+        )
+        # In 5.4+ the implicit final return starts at the first free
+        # register, even if the printer hides the operands of RETURN0.
+        end = ssa.cfg.code[-1] if self.register_windows else None
+        self.final_slots = (
+            end.a
+            if end and end.modern and end.name in ("RETURN0", "RETURN") and end.b == 1
+            else None
+        )
         self.empty_arguments = empty_arguments(jit, ssa) if jit else set()
-        self.jit_starts = {v: pc for (pc, _), v in ssa.entries.items()} if jit else {}
+        self.local_starts = {v: pc for (pc, _), v in ssa.entries.items()}
         self.reserved_keys = (
             {
                 pc: {literal(k, "5.1"): k for k, v in fields if isinstance(k, bytes) and v is None}
@@ -116,6 +155,7 @@ class Folder:
         self.table_keys: dict[int, set[str | None]] = {}
         self.delayed_tables: dict[int, tuple[int, ...]] = {}
         self.open_offsets: dict[int, int] = {}
+        self.fixed_offsets: dict[int, int] = {}
         self.retained_slots: set[tuple[int, int]] = set()
         self.list_sizes: dict[int, int] = {}
         self.falsy_tests: list[int] = []
@@ -172,7 +212,7 @@ class Folder:
     def _direct_name_write(self, prev: Statement, store: Statement, target: Expr) -> bool:
         """Recognize the scratch slot used to evaluate a bare global or upvalue RHS."""
         if (
-            not self.paired_tests
+            not self.register_windows
             or store.rhs != (target,)
             or self.observed(target, store.pc)
             or prev.last + 1 != store.pc
@@ -180,7 +220,10 @@ class Folder:
             return False
         code = self.ssa.cfg.code
         op = code[store.pc]
-        if op.name not in ("SETGLOBAL", "SETUPVAL") or op.a != target.reg:
+        if op.name == "SETTABUP":
+            if op.c != target.reg or (op.modern and op.k):
+                return False
+        elif op.name not in ("SETGLOBAL", "SETUPVAL") or op.a != target.reg:
             return False
         if op.name == "SETUPVAL" and prev.rhs[0].kind == "table" and self.jit:
             # A local holding the replacement table can be reused. Accept
@@ -197,8 +240,8 @@ class Folder:
                 and test.name == "TEST"
                 and test.a == op.a
             )
-        if not self.jit and op.name == "SETGLOBAL":
-            # Lua 5.1 interns the name on the left before parsing the RHS.
+        if not self.jit and op.name in ("SETGLOBAL", "SETTABUP"):
+            # PUC interns the name on the left before parsing the RHS.
             order = self._field_order(prev, store)
             if order is not None:
                 return order == "key"
@@ -238,15 +281,34 @@ class Folder:
         cfg = self.ssa.cfg
         op = cfg.code[target.pc]
         reg = target.reg
-        if (op.name == "RETURN1" or (op.name == "RETURN" and op.b == 2)) and any(
-            v.kind == "reg" and v.reg == reg and v.text == target.text for v in prev.rhs[0].walk()
+        if (
+            (op.name == "RETURN1" or (op.name == "RETURN" and op.b == 2))
+            and not (self.final_slots == reg and op.pc == len(cfg.code) - 2)
+            and any(
+                v.kind == "reg" and v.reg == reg and v.text == target.text
+                for v in prev.rhs[0].walk()
+            )
         ):
             return True
         producer = cfg.code[prev.pc]
+        if (
+            not self.paired_tests
+            and (op.name == "RETURN1" or (op.name == "RETURN" and op.b == 2))
+            and producer.name == "MOVE"
+            and producer.a == reg > producer.b
+            and producer.b in self.ssa.phis.get(prev.start, {})
+        ):
+            # The joined value stayed in a lower binding. A final
+            # single-value return can use it directly without a copy.
+            return True
         if producer.name == "MOVE" and producer.a < producer.b and producer.a == reg:
             # A call above a previously reserved local was copied down.
             # Substituting through that local drops the assignment itself.
-            if op.name == "SETTABLE" and op.a == reg and prev.rhs[0].kind in ("call", "method"):
+            if (
+                op.name in ("SETTABLE", "SETFIELD", "SETI")
+                and op.a == reg
+                and prev.rhs[0].kind in ("call", "method")
+            ):
                 return True
         if op.name == "MOVE":
             # A copy into a higher slot can establish a new binding.
@@ -256,9 +318,13 @@ class Folder:
                 prev.rhs[0].kind != "function"
                 or (first_value is not None and first_value[0] >= prev.start)
             )
-        if op.name in ("GETTABLE", "SELF") or op.semantic in BINARY or op.name in UNARY:
+        if (
+            op.name in ("GETTABLE", "GETFIELD", "GETI", "SELF")
+            or op.semantic in BINARY
+            or op.name in UNARY
+        ):
             return op.a > reg
-        if op.name == "SETTABLE" and reg < op.a:
+        if op.name in ("SETTABLE", "SETFIELD", "SETI") and reg < op.a:
             # A field below the table was bound before its allocation.
             # Keep callbacks and empty values with their immediate
             # field in a returned literal. The map links the store.
@@ -280,7 +346,7 @@ class Folder:
             return True
         if op.name == "TEST" or op.semantic in COMPARE:
             after = target.pc + 2
-        elif op.name == "SETTABLE" and op.a == reg:
+        elif op.name in ("SETTABLE", "SETFIELD", "SETI") and op.a == reg:
             after = target.pc + 1
         else:
             return False
@@ -304,6 +370,11 @@ class Folder:
                     return False
         return first.a == reg + 1 and first.name in (
             "GETGLOBAL",
+            "GETTABUP",
+            "GETFIELD",
+            "GETI",
+            "LOADI",
+            "LOADF",
             "GETUPVAL",
             "GETTABLE",
             "LOADK",
@@ -394,10 +465,10 @@ class Folder:
         if edge in self.guidance.retain:
             self.guidance.record(self.guidance.retain[edge], "retain-binding")
             return False
-        if self.paired_tests and self._reserved_slot(prev, target, s):
+        if self.infer_order and self.register_windows and self._reserved_slot(prev, target, s):
             self.retained_slots.add((prev.pc, s.pc))
             return False
-        if self.infer_order and self.paired_tests and s.kind == "branch":
+        if self.infer_order and self.register_windows and s.kind == "branch":
             # Check substitution against source evaluation order. Commit
             # the new spelling only if all of the usual guards pass.
             exprs = (self._ordered_test(prev, s, target),)
@@ -517,32 +588,33 @@ class Folder:
                             eager_global = True
                             continue
                         if (
-                            self.paired_tests
+                            self.register_windows
                             and part.kind == "index"
                             and value.kind == "name"
                             and (
                                 self.ssa.cfg.code[prev.pc].name == "GETUPVAL"
                                 or (
                                     self.infer_order
-                                    and self.ssa.cfg.code[prev.pc].name == "GETGLOBAL"
+                                    and self.ssa.cfg.code[prev.pc].name in ("GETGLOBAL", "GETTABUP")
                                 )
                             )
                             and self.ssa.cfg.code[target.pc].name == "GETTABLE"
                             and self.ssa.cfg.code[target.pc].a == reg
                             and self.ssa.cfg.code[target.pc].b == reg
                         ):
-                            # Both 5.1 and LuaJIT load a global or upvalue
-                            # base before evaluating its key.
+                            # The global or upvalue base is loaded into
+                            # the target before the key is evaluated.
                             # A captured local can instead be read in place.
                             continue
                         if (
-                            self.paired_tests
+                            self.register_windows
                             and self.infer_order
                             and part.kind == "bin"
                             and value.kind == "name"
-                            and self.ssa.cfg.code[prev.pc].name in ("GETUPVAL", "GETGLOBAL")
-                            and (test := self.ssa.cfg.code[target.pc]).semantic in COMPARE
-                            and {test.b, test.c} == {reg, reg + 1}
+                            and self.ssa.cfg.code[prev.pc].name
+                            in ("GETUPVAL", "GETGLOBAL", "GETTABUP")
+                            and (test := self.ssa.cfg.code[target.pc]).name in ("EQ", "LT", "LE")
+                            and set(_comparison_inputs(test)) == {reg, reg + 1}
                         ):
                             # Unlike an in-place local read, a global or
                             # upvalue takes its own slot before the right
@@ -602,7 +674,7 @@ class Folder:
                 # An eventual capture does not make the current callee or
                 # the address of a private table write observable yet.
                 if (
-                    not self.paired_tests
+                    not self.register_windows
                     or not self.first_capture
                     or not (
                         any(expr.kind == "call" for expr in s.rhs)
@@ -651,13 +723,13 @@ class Folder:
                     and s.lhs[0].kind == "field"
                     and s.lhs[0].args[0] is target
                 )
-                # A computed key is discharged before parsing the value
-                # in 5.1 and LuaJIT. Only a global/upvalue load is known
+                # A computed key is discharged before parsing the value.
+                # Only a global/upvalue load is known
                 # to be eager here. A MOVE can snapshot a mutable local.
                 eager_key = (
-                    self.paired_tests
+                    self.register_windows
                     and value.kind == "name"
-                    and self.ssa.cfg.code[prev.pc].name in ("GETUPVAL", "GETGLOBAL")
+                    and self.ssa.cfg.code[prev.pc].name in ("GETUPVAL", "GETGLOBAL", "GETTABUP")
                     and s.lhs[0].kind == "index"
                     and s.lhs[0].args[1] is target
                     and (write := self.ssa.cfg.code[target.pc]).name == "SETTABLE"
@@ -668,7 +740,7 @@ class Folder:
             s.lhs = tuple(e.substitute(target, value) for e in s.lhs)
         if self.jit and value.kind == "table":
             value = self.complete_table(prev.pc, value)
-        if s.kind == "branch" and self.paired_tests:
+        if s.kind == "branch" and self.register_windows:
             s.rhs = exprs
         s.rhs = tuple(e.substitute(target, value) for e in s.rhs)
         if literal_operation:
@@ -681,24 +753,34 @@ class Folder:
         """Recover a reversed comparison from two temporaries or the constant pool."""
         op = self.ssa.cfg.code[ref.pc]
         test = branch.rhs[0]
-        if (
-            op.name not in ("LT", "LE")
-            or ref.pc in self.guidance.reversed
-            or ref.pc in self.order_conflicts
-        ):
+        if ref.pc in self.guidance.reversed or ref.pc in self.order_conflicts:
             return test
         comparison = test.args[0] if test.kind == "un" and test.text == "not " else test
-        if comparison.kind != "bin" or comparison.text not in ("<", "<="):
+        if comparison.kind != "bin":
             return test
         left, right = comparison.args
         if (
+            op.name == "EQK"
+            and op.modern
+            and comparison.text in ("==", "~=")
+            and left is ref
+            and right.kind == "literal"
+            and self._constant_order(tmp, ref.pc, op.b) == "key"
+        ):
+            # EQK always encodes the literal on the right, even when
+            # the parser interned it before the evaluated operand.
+            return test.substitute(comparison, replace(comparison, args=(right, left)))
+        if op.name not in ("LT", "LE") or comparison.text not in ("<", "<="):
+            return test
+        first, second = _comparison_inputs(op)
+        if (
             right is ref
-            and op.c == ref.reg
-            and op.b == ref.reg + 1
-            and op.b < op.rk_base
+            and second == ref.reg
+            and first == ref.reg + 1
+            and first < op.rk_base
             and tmp.last + 1 == branch.start
             and left.kind not in ("reg", "literal")
-            and (value := self.ssa.reads[ref.pc].get(op.b)) is not None
+            and (value := self.ssa.reads[ref.pc].get(first)) is not None
             and self.ssa.lifetimes[value][0] >= branch.start
         ):
             # Both operands were computed, in increasing slot order,
@@ -712,8 +794,12 @@ class Folder:
                     after < len(self.ssa.writes)
                     and ref.reg in self.ssa.writes[after]
                     and ref.reg not in self.ssa.reads[after]
+                ) or (
+                    self.final_slots == ref.reg
+                    and after == len(self.ssa.writes) - 2
+                    and self.ssa.cfg.code[after].name in ("RETURN", "RETURN1", "RETURN0")
                 )
-        elif self.jit:
+        elif self.jit or op.modern:
             return test
         elif left.kind == "literal" and right is ref and op.b >= op.rk_base:
             swap = self._constant_order(tmp, ref.pc, op.b - op.rk_base) == "value"
@@ -911,7 +997,7 @@ class Folder:
             return False
         base = s.lhs[0]
         table = prev.rhs[0]
-        if self.paired_tests and table.pc >= 0 and table.pc != prev.pc:
+        if self.register_windows and table.pc >= 0 and table.pc != prev.pc:
             # A MOVE has already published the table to its destination.
             # Preserve separate mutations made through that binding.
             return False
@@ -947,19 +1033,23 @@ class Folder:
             if base.kind not in ("field", "index") or base.args[0].reg != reg:
                 return False
             key = _key(base)
-            if self.paired_tests and not self.jit:
-                # The C operand records the hash part of the original
-                # constructor. Further writes belong after the allocation.
+            if self.register_windows:
+                owner = self.ssa.reads[s.pc].get(reg)
+                if (owner is None and self.jit) or (
+                    owner is not None and self.local_starts.get(owner, s.pc + 1) <= s.pc
+                ):
+                    return False
+            if self.register_windows and not self.jit:
+                # No keyed field can belong to an allocation without
+                # hash storage. Additional writes remain separate.
                 alloc = self.ssa.cfg.code[prev.pc]
-                if alloc.name == "NEWTABLE" and alloc.c < 16 and len(keys) >= alloc.c:
+                _, capacity = _table_sizes(alloc)
+                if alloc.name == "NEWTABLE" and capacity is not None and len(keys) >= capacity:
                     return False
             if self.jit:
                 # Do not absorb writes after a local enters scope. Even
                 # stripped dumps distinguish reserved hash keys from later
                 # writes. Literal array entries would already be in TDUP.
-                owner = self.ssa.reads[s.pc].get(reg)
-                if owner is None or self.jit_starts.get(owner, s.pc + 1) <= s.pc:
-                    return False
                 if key is None and self.reserved_keys.get(prev.pc):
                     # Even an uninitialized reserved name can overlap an
                     # unknown index. Keep the ordered assignment explicit.
@@ -1022,7 +1112,7 @@ class Folder:
 
     def _computed_record(self, init: Statement, store: Statement) -> bool:
         """Match sequential runtime key lookups in an allocated hash part."""
-        if not self.paired_tests or init.last + 1 != store.start:
+        if not self.register_windows or init.last + 1 != store.start:
             return False
         code = self.ssa.cfg.code
         alloc = code[init.pc]
@@ -1040,8 +1130,10 @@ class Folder:
             hint = self.jit.jit_tables.get(alloc.pc)
             if not hint or not hint.hash_bits or len(table.args) >= 1 << hint.hash_bits:
                 return False
-        elif alloc.b or len(table.args) >= alloc.c:
-            return False
+        else:
+            size, capacity = _table_sizes(alloc)
+            if size != 0 or capacity is None or len(table.args) >= capacity:
+                return False
         # A dynamic key cannot be hoisted into a template. Each write
         # must stay in order, even if two lookups return the same key.
         first = table.args[0]
@@ -1052,7 +1144,7 @@ class Folder:
             and first.pc > init.pc
         )
 
-    def _mixed_list(self, flush: Statement) -> bool:
+    def _mixed_list(self, flush: Statement, output: list[Statement] | None = None) -> bool:
         """Recover list values evaluated before intervening record fields.
 
         PUC-Lua keeps unfinished list values in temporaries while it writes
@@ -1066,10 +1158,13 @@ class Folder:
         owner = self.ssa.reads[flush.pc].get(reg)
         if owner is None:
             return False
-        start = len(self.output)
+        recovered = output is not None
+        if output is None:
+            output = self.output
+        start = len(output)
         while start:
             start -= 1
-            part = self.output[start]
+            part = output[start]
             if len(part.lhs) != 1 or len(part.rhs) != 1:
                 return False
             if part.kind == "assign" and part.lhs[0].reg == reg:
@@ -1089,20 +1184,28 @@ class Folder:
         fields: list[Expr] = []
         pending = 0
         used = {(flush.pc, reg)}
-        for stmt in self.output[start + 1 :]:
+        computed = False
+        cursor = part.last + 1
+        contiguous = True
+        for stmt in output[start + 1 :]:
             left, value = stmt.lhs[0], stmt.rhs[0]
-            if any(e.reg == reg for e in value.walk()):
+            contiguous &= stmt.start == cursor
+            cursor = stmt.last + 1
+            if any(e.reg == reg for e in value.walk()) or stmt.local:
                 return False
-            if stmt.kind == "store":
-                # A named field cannot alias an implicit integer list index.
-                key = _key(left) if left.kind in ("field", "index") else None
+            if stmt.kind == "store" or (recovered and left.kind in ("field", "index")):
                 if (
-                    not key
-                    or not key.startswith('"')
+                    left.kind not in ("field", "index")
                     or left.args[0].reg != reg
                     or self.ssa.reads[stmt.pc].get(reg) != owner
+                    or (
+                        recovered
+                        and self.ssa.cfg.code[stmt.pc].name not in ("SETTABLE", "SETI", "SETFIELD")
+                    )
+                    or any(e.reg == reg for k in left.args[1:] for e in k.walk())
                 ):
                     return False
+                computed |= not (_key(left) or "").startswith('"')
                 fields.append(Expr("pair", left.text, (*left.args[1:], value), pc=stmt.pc))
                 used.add((stmt.pc, reg))
             else:
@@ -1121,6 +1224,24 @@ class Folder:
         rest = flush.rhs[pending:]
         if any(e.reg == reg for expr in rest for e in expr.walk()):
             return False
+        if computed or recovered:
+            # A computed index could equal an implicit list index. Keep
+            # each eager write in place, and the entire pending list in
+            # the same native SETLIST batch, including the open tail.
+            if (
+                not contiguous
+                or cursor != flush.start
+                or not self.register_windows
+                or len(used) < 2
+                or self.local_starts.get(owner, flush.pc + 1) <= flush.pc
+                or not self._batch_layout(part, flush)
+                or any(
+                    pc < flush.pc and (pc, reg) not in used and (pc, reg) not in self.consumed
+                    for pc in self.ssa.uses[owner]
+                )
+                or not self._private_fill(part.pc, flush.pc, reg)
+            ):
+                return False
         # Commit only after every field has been checked. Mark a list flush
         # so subsequent indexed assignments stay separate from the literal.
         self.consumed.update(used)
@@ -1129,7 +1250,94 @@ class Folder:
         flush.kind, flush.pc, flush.start, flush.dest = "assign", part.pc, part.start, None
         flush.lhs = part.lhs
         flush.rhs = (replace(table, args=(*table.args, *fields, *rest)),)
-        del self.output[start:]
+        del output[start:]
+        return True
+
+    def _batch_layout(self, init: Statement, flush: Statement) -> bool:
+        """Check the allocation against an original PUC list boundary."""
+        code = self.ssa.cfg.code
+        alloc = code[init.pc]
+        if (
+            alloc.name != "NEWTABLE"
+            or init.rhs[0].pc != init.pc
+            or code[flush.pc].name != "SETLIST"
+            or flush.dest is None
+            or not flush.rhs
+            or not (alloc.b if alloc.modern else alloc.c)
+        ):
+            return False
+        final = flush.rhs[-1].expand
+        count = flush.dest + len(flush.rhs) - int(final)
+        width = 50
+        if alloc.version == "5.5":
+            # maxtostore uses the free frame after reserving the
+            # table itself. The all-ones A operand is not a register.
+            free = 255 - (alloc.a + 1)
+            width = free // 5 if free >= 160 else 10 if free >= 80 else 1
+        if flush.dest % width or len(flush.rhs) > width:
+            return False
+        if alloc.modern:
+            size = alloc.c
+            if alloc.k:
+                size += code[init.pc + 1].ax << (10 if alloc.version == "5.5" else 8)
+        else:
+            # Compare in the same rounded domain as luaO_int2fb.
+            size = alloc.b
+            shift = 0
+            while count >= 16:
+                count = (count + 1) >> 1
+                shift += 1
+            count += shift << 3
+        return size == count if final else size >= count
+
+    def mixed_batch(self, output: list[Statement], stmt: Statement) -> bool:
+        """Restore a batch split by a branch, then continue at its native offset."""
+        if self.jit or not output:
+            return False
+        if stmt.kind == "call":
+            offset = self.open_offsets.get(stmt.pc)
+            args = stmt.rhs[0].args
+            if offset is None or len(args) < 4 or not args[-1].expand:
+                return False
+            base, values = args[1], args[3:]
+        else:
+            offset = self.fixed_offsets.get(stmt.pc)
+            if (
+                offset is None
+                or not stmt.lhs
+                or len(stmt.lhs) != len(stmt.rhs)
+                or any(v.kind != "index" for v in stmt.lhs)
+            ):
+                return False
+            base, values = stmt.lhs[0].args[0], stmt.rhs
+        if base.kind != "reg" or base.reg < 0:
+            return False
+        flush = replace(stmt, kind="setlist", lhs=(base,), rhs=values, dest=offset)
+        init = output[-1]
+        if (
+            offset > 0
+            and init.kind == "assign"
+            and len(init.lhs) == len(init.rhs) == 1
+            and init.rhs[0].kind == "table"
+            and init.lhs[0].reg == base.reg
+        ):
+            owner = self.ssa.reads[stmt.pc].get(base.reg)
+            if (
+                owner is None
+                or self.ssa.writes[init.pc].get(base.reg) != owner
+                or self.local_starts.get(owner, stmt.pc + 1) <= stmt.pc
+                or init.last + 1 != stmt.start
+                or self.list_sizes.get(init.pc) != offset
+                or not self._batch_layout(init, flush)
+                or not self._private_fill(init.last, flush.pc, base.reg)
+                or not self._table(init, flush)
+            ):
+                return False
+            flush.start = output.pop().start
+        elif not self._mixed_list(flush, output):
+            return False
+        stmt.kind, stmt.lhs, stmt.rhs = flush.kind, flush.lhs, flush.rhs
+        stmt.pc, stmt.start = flush.pc, flush.start
         return True
 
     def _private_prefix(self, init: Statement, owner: Value, stop: int) -> bool:
@@ -1329,7 +1537,7 @@ class Folder:
             if (
                 (
                     stmt.kind in ("return", "call", "assign", "forin")
-                    or (self.paired_tests and stmt.kind == "if")
+                    or (self.register_windows and stmt.kind == "if")
                 )
                 and len(stmt.rhs) == 1
                 and stmt.rhs[0].kind == "call"
@@ -1342,7 +1550,7 @@ class Folder:
                 output[-1] = arm
             if self.jit and self.reserved_keys and self._reserved_field(output, stmt):
                 continue
-            if self.paired_tests and output and self._conditional_store(output[-1], stmt):
+            if self.register_windows and output and self._conditional_store(output[-1], stmt):
                 output.pop()
             output.append(stmt)
         items[:] = output
@@ -1376,7 +1584,9 @@ class Folder:
                 key = constant
             elif op.name == "SETGLOBAL":
                 key = op.bx
-            elif op.name == "SETTABLE" and op.b >= op.rk_base:
+            elif op.modern and op.name in ("SETFIELD", "SETTABUP"):
+                key = op.b
+            elif op.name in ("SETTABLE", "SETTABUP") and op.b >= op.rk_base:
                 key = op.b - op.rk_base
             else:
                 return None
@@ -1388,7 +1598,7 @@ class Folder:
                         self._constant_first_use.setdefault(slot, pc)
             refs = (slot for pc in range(start, stop + 1) for slot in cfg.effects[pc].constants)
         first = self._constant_first_use
-        if first[key] < start:
+        if first.get(key, -1) < start:
             return None
         # A producer can run before SETTABLE even if the parser interned
         # the key first. Only compare the indices of newly referenced slots.
@@ -1403,16 +1613,27 @@ class Folder:
         return "key" if first[key] > stop else None
 
     def _conditional_store(self, tmp: Statement, store: Statement) -> bool:
-        """Inline a private conditional result into a stable, named field write."""
+        """Inline a private conditional result into a stable, fixed field write."""
         if (
             store.kind != "assign"
             or len(store.lhs) != 1
-            or store.lhs[0].kind != "field"
+            or not (
+                store.lhs[0].kind == "field"
+                or (
+                    not self.jit
+                    and store.lhs[0].kind == "index"
+                    and store.lhs[0].args[1].kind == "literal"
+                )
+            )
             or len(store.rhs) != 1
             or store.rhs[0].kind != "reg"
             or len(tmp.rhs) != 1
             or tmp.rhs[0].kind != "bin"
             or store.rhs[0].reg not in self.ssa.phis.get(store.start, {})
+            or any(
+                n.kind == "reg" and n.reg == store.rhs[0].reg and n.text == store.rhs[0].text
+                for n in tmp.rhs[0].walk()
+            )
         ):
             return False
         base = store.lhs[0].args[0]
@@ -1450,7 +1671,7 @@ class Folder:
         ):
             return False
         owner = self.ssa.reads[store.pc].get(reg)
-        if owner is None or self.jit_starts.get(owner, store.pc + 1) <= store.pc:
+        if owner is None or self.local_starts.get(owner, store.pc + 1) <= store.pc:
             return False
         start = self.ssa.lifetimes[owner][0]
         if key not in self.reserved_keys.get(start, {}):
@@ -1569,7 +1790,7 @@ class Folder:
                 or not (
                     tmp.rhs[0].text in ("and", "or")
                     or (
-                        self.ssa.cfg.code[store.pc].name == "SETTABLE"
+                        self.ssa.cfg.code[store.pc].name in ("SETTABLE", "SETFIELD", "SETI")
                         and tmp.rhs[0].text in ("==", "~=", "<", "<=", ">", ">=")
                     )
                 )
@@ -1839,7 +2060,7 @@ class Folder:
             if value.kind == "bin" and (
                 value.text in ("and", "or")
                 or (
-                    self.paired_tests
+                    self.register_windows
                     and value.text in ("==", "~=", "<", "<=", ">", ">=")
                     and arg.reg in self.ssa.phis.get(after, {})
                 )

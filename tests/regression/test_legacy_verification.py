@@ -308,14 +308,16 @@ return action, u, First() > Second()"""
 @pytest.mark.parametrize("kind", ["5.1", "lnum32", "lnum64"])
 @pytest.mark.parametrize("strip", [True, False])
 @pytest.mark.parametrize("sign", ["-", ""])
-@pytest.mark.parametrize("key,helpers", [("x", 0), ("[2]", 1)])
+@pytest.mark.parametrize(
+    "fields,helpers", [("1,x=2", 0), ("1,[2]=2", 0), ("[2]=2,take and 1 or 1", 1)]
+)
 def test_open_flush_offset_preserves_signed_zero(
-    kind: str, strip: bool, sign: str, key: str, helpers: int
+    kind: str, strip: bool, sign: str, fields: str, helpers: int
 ) -> None:
     root = ARTIFACTS / "x86_64" / kind if kind == "5.1" else OUT / kind
     if not (root / "luac").exists():
         pytest.skip("optional compiler")
-    source = f"local t={{1,{key}=2,...}}\nprint(t[1],1/{sign}0.0)".encode()
+    source = f"local t={{{fields},...}}\nprint(t[1],1/{sign}0.0)".encode()
     command = compiler(root / "luac", strip)
     c = load(execute(command, source)[0])
     result = reconstruct(c)
@@ -324,7 +326,10 @@ def test_open_flush_offset_preserves_signed_zero(
     before = execute(engine, source)
     assert before[0] == f"1\t{sign}inf\n".encode()
     assert before == execute(engine, result.source.encode())
-    assert verify(c, result, compiler=root / "luac").passed
+    verdict = verify(c, result, compiler=root / "luac")
+    assert verdict.passed
+    if not helpers:
+        assert verdict.status == "exact"
 
 
 @pytest.mark.parametrize("kind", ["lnum32", "lnum64"])

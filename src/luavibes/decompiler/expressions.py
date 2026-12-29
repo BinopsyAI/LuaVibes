@@ -7,7 +7,7 @@ from dataclasses import replace
 
 from ..opcodes.tables import BINARY, UNARY
 from .ast import Expr, Statement
-from .fold import Folder, _before, _key, _single_value
+from .fold import Folder, _before, _key, _single_value, _table_sizes
 
 
 def _binding(stmt: Statement) -> bool:
@@ -172,6 +172,49 @@ def _operands(
         _method_call(folder, out, stmt)
 
 
+def _upvalue_key(folder: Folder, out: list[Statement], stmt: Statement) -> None:
+    """Restore the key computed before a 5.2+ upvalue table read."""
+    if (
+        folder.paired_tests
+        or not out
+        or not _binding(out[-1])
+        or (stmt.kind != "return" and not _binding(stmt))
+        or len(stmt.rhs) != 1
+        or stmt.rhs[0].kind != "index"
+    ):
+        return
+    table, key = stmt.rhs[0].args
+    if table.kind != "name" or key.kind != "reg" or key.pc < 0:
+        return
+    code = folder.ssa.cfg.code
+    read = code[key.pc]
+    if read.c != key.reg:
+        return
+    if stmt.kind == "assign" and key.reg in folder.ssa.phis.get(stmt.last + 1, {}):
+        # This assignment feeds a larger conditional. Its key may
+        # already be using the result slot on only one incoming path.
+        return
+    if read.modern:
+        # GETUPVAL can follow the entire key expression, even when a
+        # call in that expression changes which table is captured.
+        if (
+            read.name != "GETTABLE"
+            or key.pc != stmt.start + 1
+            or abs(read.b - key.reg) != 1
+            or read.a != min(read.b, key.reg)
+            or code[stmt.start].name != "GETUPVAL"
+            or code[stmt.start].a != read.b
+        ):
+            return
+    elif read.name != "GETTABUP" or read.a != key.reg or key.pc != stmt.start:
+        return
+    part = out[-1]
+    if part.rhs[0].kind in ("reg", "literal") or not _private_value(folder, part, key, stmt.start):
+        return
+    stmt.rhs = (replace(stmt.rhs[0], args=(table, _single_value(part))),)
+    stmt.start = out.pop().start
+
+
 def _method_call(folder: Folder, out: list[Statement], stmt: Statement) -> None:
     """Retry the receiver lookup after folding a branch inside its arguments."""
     prev = out[-1]
@@ -214,12 +257,14 @@ def _delayed_list(folder: Folder, out: list[Statement], stmt: Statement) -> None
     start = table.pc
     cfg = folder.ssa.cfg
     reg = stmt.lhs[0].reg
+    if start < 0 or cfg.code[start].name != "NEWTABLE":
+        return
+    # Every modern NEWTABLE owns a following EXTRAARG, even when zero.
+    first_value = start + (2 if cfg.code[start].modern else 1)
     if (
-        start < 0
-        or folder.delayed_tables.get(start) != (start,)
+        folder.delayed_tables.get(start) != tuple(range(start, first_value))
         or cfg.code[stmt.pc].name != "SETLIST"
-        or cfg.code[start].name != "NEWTABLE"
-        or stmt.start <= start + 1
+        or stmt.start <= first_value
         or not table.args
         or any(e.kind == "pair" for e in table.args)
     ):
@@ -238,7 +283,7 @@ def _delayed_list(folder: Folder, out: list[Statement], stmt: Statement) -> None
     pending = out[first:]
     if not pending or len(pending) > len(table.args):
         return
-    cursor = start + 1
+    cursor = first_value
     values = []
     for i, part in enumerate(pending):
         if (
@@ -266,7 +311,7 @@ def _allocation(folder: Folder, out: list[Statement], base: Expr, pc: int) -> in
     if base.kind != "reg" or base.reg < 0 or folder.observed(base, pc):
         return None
     owner = folder.ssa.reads[pc].get(base.reg)
-    if owner is None or not owner[1]:
+    if owner is None or not owner[1] or folder.local_starts.get(owner, pc + 1) <= pc:
         return None
     start = folder.ssa.lifetimes[owner][0]
     if start >= pc or folder.ssa.cfg.code[start].name != "NEWTABLE":
@@ -317,7 +362,7 @@ def _indexed_assignment(folder: Folder, out: list[Statement], store: Statement) 
         or not base.reg < key.reg == value.reg - 1
         or not _binding(lookup)
         or not _binding(result)
-        or lookup.rhs[0].kind not in ("field", "index", "name", "concat")
+        or lookup.rhs[0].kind not in ("field", "index", "name", "concat", "call", "method")
         or result.rhs[0].kind != "bin"
         or value.reg not in folder.ssa.phis.get(store.start, {})
         or not _private_value(folder, lookup, key, result.start)
@@ -347,7 +392,7 @@ def _field_expression(folder: Folder, out: list[Statement], store: Statement) ->
         store.kind != "assign"
         or len(store.lhs) != 1
         or len(store.rhs) != 1
-        or folder.ssa.cfg.code[store.pc].name != "SETTABLE"
+        or folder.ssa.cfg.code[store.pc].name not in ("SETTABLE", "SETFIELD")
     ):
         return False
     left = store.lhs[0]
@@ -390,7 +435,7 @@ def _field_expression(folder: Folder, out: list[Statement], store: Statement) ->
             hint = folder.jit.jit_tables.get(start)
             if not hint or hint.hash_bits != 1:
                 return False
-        elif alloc.b or alloc.c != 1:
+        elif _table_sizes(alloc) != (0, 1):
             return False
         if (
             at != len(out) - 1
@@ -445,13 +490,15 @@ def _record(folder: Folder, out: list[Statement], store: Statement) -> None:
     base = store.lhs[0].args[0]
     cfg = folder.ssa.cfg
     alloc = cfg.code[init.pc]
+    if alloc.name != "NEWTABLE":
+        return
+    _, capacity = _table_sizes(alloc)
     if (
         init.rhs[0].kind != "table"
         or init.last + 1 != store.start
-        or alloc.name != "NEWTABLE"
-        or not 0 < alloc.c < 16
-        or len(init.rhs[0].args) >= alloc.c
-        or cfg.code[store.pc].name != "SETTABLE"
+        or capacity is None
+        or len(init.rhs[0].args) >= capacity
+        or cfg.code[store.pc].name not in ("SETTABLE", "SETFIELD")
         or _allocation(folder, out, base, store.pc) != len(out) - 1
         or (
             store.start < store.pc
@@ -470,7 +517,12 @@ def _record(folder: Folder, out: list[Statement], store: Statement) -> None:
 def _list(folder: Folder, out: list[Statement], stmt: Statement) -> bool:
     """Reconstruct the first private SETLIST, including its fixed prefix."""
     op = folder.ssa.cfg.code[stmt.pc]
-    if folder.jit or op.name != "SETLIST" or op.c != 1 or not stmt.rhs:
+    if (
+        folder.jit
+        or op.name != "SETLIST"
+        or (op.c or op.k if op.modern else op.c != 1)
+        or not stmt.rhs
+    ):
         return False
     if op.b:
         if (
@@ -495,10 +547,8 @@ def _list(folder: Folder, out: list[Statement], stmt: Statement) -> bool:
     init = out[at]
     alloc = folder.ssa.cfg.code[init.pc]
     table = init.rhs[0]
-    if (
-        alloc.b != len(fixed)
-        or len(table.args) != alloc.c
-        or not all(x.kind == "pair" and (_key(x) or "").startswith('"') for x in table.args)
+    if _table_sizes(alloc) != (len(fixed), len(table.args)) or not all(
+        x.kind == "pair" and (_key(x) or "").startswith('"') for x in table.args
     ):
         return False
     pending = out[at + 1 :]
@@ -654,7 +704,11 @@ def recover_values(folder: Folder, items: list[Statement], helper: str | None) -
             and stmt.rhs[0].kind == "call"
             and stmt.rhs[0].args[0] == Expr("name", helper)
         ):
-            success = _list(folder, out, stmt) or folder._open_table(out, stmt)
+            success = (
+                _list(folder, out, stmt)
+                or folder.mixed_batch(out, stmt)
+                or (folder.paired_tests and folder._open_table(out, stmt))
+            )
             joined = stmt.lhs[0] if success else None
             keep |= not success
         else:
@@ -681,7 +735,24 @@ def recover_values(folder: Folder, items: list[Statement], helper: str | None) -
                     if joined_value is not None:
                         stmt.start = out.pop().start
                         stmt.rhs = (joined_value,)
+                _upvalue_key(folder, out, stmt)
                 _operands(folder, out, stmt)
+                if (
+                    folder.final_slots is not None
+                    and stmt.kind == "return"
+                    and stmt.pc == len(folder.ssa.cfg.code) - 2
+                    and len(stmt.rhs) == 1
+                    and stmt.rhs[0].kind == "reg"
+                    and stmt.rhs[0].reg == folder.final_slots
+                    and out
+                    and _binding(out[-1])
+                    and out[-1].last + 1 == stmt.start
+                    and stmt.start not in folder.targets
+                    and folder._fold(out[-1], stmt)
+                ):
+                    # Joining a table or expression may have made its
+                    # final temporary private only after the first pass.
+                    stmt.start = out.pop().start
                 _indexed_assignment(folder, out, stmt)
                 if _field_expression(folder, out, stmt):
                     continue
@@ -690,7 +761,8 @@ def recover_values(folder: Folder, items: list[Statement], helper: str | None) -
                     _jit_argument(folder, out, stmt)
                 else:
                     _delayed_list(folder, out, stmt)
-                    _list(folder, out, stmt)
+                    if not _list(folder, out, stmt) and stmt.pc in folder.fixed_offsets:
+                        folder.mixed_batch(out, stmt)
         out.append(stmt)
     items[:] = out
     return keep
