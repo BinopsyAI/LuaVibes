@@ -100,6 +100,8 @@ Lua treats `_` as an ordinary variable. If a debug table identifies several unus
 
 One register can hold several locals at different times. The decompiler can give a captured value its own local if all paths preserve that binding. In a `for` loop, the loop header and closing instructions can show that each iteration has its own binding. Two callbacks created in the same iteration can then share changes to that local while callbacks from earlier iterations retain their own values.
 
+Lua 5.4 and 5.5 may reuse a temporary register for a named local captured by a later closure. When debug ranges identify the new declaration, LuaVibes can close the temporary in a short `do` block. It checks that initialization overwrites the slot before reading it and that the old bindings have no surviving uses or shared cells. This keeps later captures in the original slots.
+
 When a loop or a wide call reuses a closed slot and the binding is uncertain, the output may use a wrapper and an indexed cell to preserve the capture. Those extra functions count toward the structural comparison.
 
 ### Skipped code

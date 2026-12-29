@@ -513,7 +513,7 @@ def _declarations(
 
 
 def _close_reused_slots(items: list[Statement], lift: Lifter, top: list[str]) -> list[str]:
-    """End a lexical scope where the next call reuses its first local."""
+    """End a lexical scope before the next expression reuses its first slot."""
     if (
         not lift.folder.register_windows
         or lift.spilled
@@ -545,8 +545,47 @@ def _close_reused_slots(items: list[Statement], lift: Lifter, top: list[str]) ->
             # The next live expression can reclaim a slot just before
             # the jump. The skipped block has its own private bindings.
             consumer = items[i + 4]
+        # A debug-backed declaration can reuse a scratch slot even when
+        # its initializer is a closure rather than a call.
+        closed_scratch = False
         if (
-            active
+            lift.v in ("5.4", "5.5")
+            and lift.p.locals
+            and stmt.kind == "assign"
+            and stmt.local
+            and stmt.lhs
+            and stmt.lhs[0].kind == "reg"
+            and stmt.lhs[0].reg in active
+            and stmt.lhs[0].reg not in lift.cells
+            and lift.names.starts.get((stmt.last + 1, stmt.lhs[0].reg)) == stmt.lhs[0].text
+            and 0 <= stmt.start < len(lift.code)
+            and stmt.lhs[0].reg in lift.ssa.writes[stmt.start]
+            and stmt.lhs[0].reg not in lift.ssa.reads[stmt.start]
+        ):
+            reuse = stmt.lhs[0].reg
+            first = active[reuse]
+            region = out[first:]
+            old = [v for part in region if part.local for v in part.lhs]
+            if all(
+                v.kind == "reg"
+                and v.reg >= reuse
+                and v.reg not in lift.cells
+                and v.text not in lift.names.scopes
+                and v.text not in lift.volatile
+                and v.text not in lift.reference_bindings
+                and last.get(v.text, i) < i
+                for v in old
+            ):
+                out[first:] = [
+                    Statement(
+                        "do", region[0].pc, body=region, start=region[0].start, last=region[-1].last
+                    )
+                ]
+                active = {k: j for k, j in active.items() if j < first}
+                closed_scratch = True
+        if (
+            not closed_scratch
+            and active
             and consumer.kind in ("assign", "call", "return")
             and consumer.rhs
             and (len(consumer.rhs) == 1 or consumer.kind == "return")
