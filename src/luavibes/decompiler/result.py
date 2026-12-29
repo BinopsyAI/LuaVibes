@@ -79,6 +79,11 @@ class LineMap:
 
     def _loop_marker(self, s: Statement) -> int | None:
         p = self.lift.p
+        if s.kind == "repeat" and s.latch is None:
+            # A constant-true test has no native instruction. Its body
+            # still has a LOOP marker, even for an empty repeat.
+            hints = p.loop_hints.get(s.start, ())
+            return hints[0][0] if len(hints) == 1 else None
         if not p.loop_hints or s.latch is None or not 0 <= s.latch.last < len(p.code):
             return None
         # A while test can precede its marker. An unconditional loop and

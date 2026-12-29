@@ -50,13 +50,48 @@ def _exact(compiler: Compiler, text: str) -> str:
         "if f(a) then local x=g(); observe(x,x) else local y=h(); observe(y,y) end return f()",
         "for k,x in pairs(a) do local u,v=f(x); g(k,u,v,u) end return a",
         "local x,y; x=f(a); y=g(x); return x,y",
+        "local x,y=nil,0; print(y); return x,y",
+        "local x,y=1,2; x,y=f(x,y); return x,y",
+        "a,b,c=f(a,b); return a,c,b",
+        "a,b,c=...; return a,b,c",
+        "local u,v,w; if a then f() end; return g(a)",
+        "local n1,n2,n3,n4,n5,n6,n7,n8,n9,n10,n11; f(); return n11,n2,n10,n1",
+        "local i=0; repeat local x=f(i); mark(x,x); i=x until x>3; return i",
         "local x=f(); observe(x,x); x=g(); observe(x,x); return x",
+        "local x=f(); observe(x,x); x=g(x); return x",
+        "local x=a.b or {}; b=#x; return a.c,b",
+        "local x=a<b; return x and 1 or 0",
+        "a=b<c; a=a and 1 or 0; return a",
         "a = tonumber(a) or 0; return a*1000",
         "return parent(child(a==b and 20 or 30))",
         "return f(a), a==b and 3 or 4",
         "return f() + (a and 6 or 8)",
         'return "prefix"..(a==b and "yes" or "no")',
         "return child({tag=a, ok=b==c})",
+        "return consume(a:m(b==c))",
+        "return a:m({a or b,g()})",
+        "return {foo=child({tag=a,ok=b==c})}",
+        "return wrap({first=f(a),run({key=a,a or b}),g(c)})",
+        "return f({a or b,g()})",
+        "return f({a,b or c})",
+        "return f({3,b or c})",
+        "return f({x=a,a,b or c})",
+        'return {["prefix"..(a or "no")]=true}',
+        "return {[keys.a]=id(a),[keys.b]=id(b)}",
+        'return {[key1]="x",[key2]={a,b}}',
+        "a[b.x]=a[b.x] or {}; use(a); return a",
+        "local t={handler={call=function() return a end}}; return function() return t end",
+        "local t; t=f(); t.key=true",
+        "if store[b:f()] then return store[b:f()] end",
+        "if x==b.name then return true end",
+        "if foo.bar(a)>0 then return a end",
+        "if 0>=foo.bar(a) then return a end",
+        "if #read(a)>=b.k then return a end",
+        "if f(a)>g(b) then observe(a) end",
+        "if not a or not a.x or not a.y then return 7 end",
+        "if not (a.x and a.y) or not (a.z and a.v) then return 7 end",
+        "if not a.x and not a.y and not a.z then return 7 end",
+        "if not (a.x or a.y or a.z) then return 7 end",
         'return {tag="entry", visible=a==b, data=a or b}',
         "return a==1 or not b.c",
         "return a==1 and b.c",
@@ -91,6 +126,13 @@ def test_table_allocation_precedes_its_fields(compiler: Compiler) -> None:
     assert ".name =" in separate and "{name =" in literal
 
 
+def test_upvalue_store_releases_the_fallback_slot(compiler: Compiler) -> None:
+    _exact(
+        compiler,
+        "local n=0; return function(a,b) n=n+1; local x=(b or 0)+1; if x<=3 then return x end end",
+    )
+
+
 def test_returned_boolean_keeps_the_entire_native_range(compiler: Compiler) -> None:
     raw = compiler.compile("return function(a,b) return a==1 or not b.c end")
     result = reconstruct(raw)
@@ -100,6 +142,40 @@ def test_returned_boolean_keeps_the_entire_native_range(compiler: Compiler) -> N
     writes = [r["pc"] for r in code if r["name"] in ("LOADBOOL", "KPRI")]
     assert len(writes) == 2
     assert any(r["pc"] and r["start_pc"] <= writes[0] < writes[1] <= r["end_pc"] for r in rows)
+
+
+@pytest.mark.parametrize(
+    "compiler", [c for c in COMPILERS if c.family == "luajit"], indirect=True, ids=lambda c: c.name
+)
+@pytest.mark.parametrize(
+    "body",
+    [
+        "repeat until true",
+        "repeat print(a) until true",
+        "repeat local x=f(); mark(x,x); a=x until true; print(a)",
+        "repeat a=b(); if f(a)==false then break end; a=g(); k(a) until true; done()",
+    ],
+)
+def test_jit_constant_repeat(compiler: Compiler, body: str) -> None:
+    program = f"return function(a,b,c,...) {body} end"
+    assert "until true" in _exact(compiler, program)
+    chunk = compiler.compile(program)
+    result = reconstruct(chunk)
+    assert result.source_map
+    code = listing(chunk)["functions"][1]["instructions"]
+    marker = next(row["pc"] for row in code if row["name"] == "LOOP")
+    lines = [row for row in result.source_map["lines"] if row["function"] == "main.0"]
+    assert any(row["kind"] == "repeat" and row["pc"] == marker for row in lines)
+    assert all(row["pc"] is None for row in lines if row["kind"] == "until")
+
+
+@pytest.mark.parametrize(
+    "compiler", [c for c in COMPILERS if c.family == "luajit"], indirect=True, ids=lambda c: c.name
+)
+def test_jit_retains_materialized_negations(compiler: Compiler) -> None:
+    _exact(compiler, "return function(x) if not not x.a then return 7 end end")
+    _exact(compiler, "return function(x) if not not not x.a then return 7 end end")
+    _exact(compiler, "local a; return function() a={}; if a then return 7 end return 9 end")
 
 
 @pytest.mark.parametrize(
@@ -141,8 +217,96 @@ def test_returned_boolean_keeps_the_entire_native_range(compiler: Compiler) -> N
         old.tag="before"; old={}; old.tag=observe()
         print(old.tag)
         """,
+        """
+        local keys=setmetatable({}, {__index=function(_,k) print("key",k); return "same" end})
+        local function step(k) print("value",k); return k,8 end
+        local t={[keys.a]=step("a"), [keys.b]=step(nil), [keys.c]=step("c")}
+        print(t.same)
+        """,
+        """
+        local t={label="first"}
+        function t:m(x) print(self.label,x); return 3,nil,4 end
+        local function change() t={label="later"}; return true end
+        print(t:m(false or change()))
+        print(t.label)
+        """,
+        """
+        local function value(tag,...) print(tag,select("#",...)); return ... end
+        local a,b,c=false,2,3
+        local t={first=value("head",a),value("mid",{key=a,a or b}),value("tail",c,nil,7)}
+        print(t.first,t[1].key,t[1][1],t[2],t[3],t[4])
+        """,
+        """
+        local function swap(a,b) print(a,b); return b,nil,a end
+        local a,b,c=1,2,3
+        local function read() return a,b,c end
+        c,b,a=swap(a,b)
+        print(read())
+        a,b,c=swap(c,a)
+        print(read())
+        """,
+        """
+        local i=0
+        repeat local seen=i+1; print(i,seen); i=seen until seen>2
+        repeat i=i-1; if i==2 then break end; print("unreached") until true
+        print(i)
+        """,
+        """
+        local mt={__lt=function(x,y) print(x.v,y.v); return x.v<y.v end}
+        local function box(x) return setmetatable({v=x},mt) end
+        local function id(x) print("arg"); return x end
+        print(box(1)>box(2),box(2)>box(1))
+        print(id(0/0)>0,id(0/0)<=0,not (id(0/0)>=0))
+        """,
+        """
+        local key="a"
+        local function change() print(key); key="b"; return 9 end
+        local function build() return {[key]=change(), [key]=change()} end
+        local t=build()
+        print(t.a,t.b)
+        """,
+        """
+        local n=0
+        local x=setmetatable({}, {__index=function(_,k)
+          n=n+1; print(k,n); return n%2==1
+        end})
+        if not x.a or not x.b or not x.c then print("first") end
+        if not (x.d and x.e) or not (x.f and x.g) then print("second") end
+        if not not x.h then print("last") end
+        """,
+        """
+        local function left() print("left"); return 4 end
+        local function right() print("right"); return 2 end
+        if left()>right() then print("greater") end
+        if right()>=left() then print("unreached") end
+        """,
+        """
+        local n=0
+        local keys=setmetatable({}, {__index=function(_,k)
+          n=n+1; print(k,n); return n
+        end})
+        local t={[2]="ok"}
+        t[keys.name]=t[keys.name] or {}
+        print(t[1],t[2],n)
+        """,
     ],
-    ids=["upvalue-base", "short-circuit", "carried", "captures", "published-table"],
+    ids=[
+        "upvalue-base",
+        "short-circuit",
+        "carried",
+        "captures",
+        "published-table",
+        "aliased-keys",
+        "saved-receiver",
+        "open-after-fixed",
+        "reverse-results",
+        "repeat-locals",
+        "ordering",
+        "updated-key",
+        "negated-groups",
+        "reversed-operands",
+        "repeated-lookup",
+    ],
 )
 def test_binding_behavior(compiler: Compiler, source: str) -> None:
     # Execute only the authored fixtures above, including all side effects.

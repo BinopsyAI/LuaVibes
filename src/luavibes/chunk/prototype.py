@@ -34,6 +34,7 @@ class TableHint:
     capacity: int
     previous_object_pc: int = -1
     next_object_pc: int = -1
+    hash_bits: int = 0
 
 
 @dataclass(slots=True)

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import replace
 
+from ..opcodes.tables import BINARY, UNARY
 from .ast import Expr, Statement
 from .fold import Folder, _before, _key, _single_value
 
@@ -59,7 +60,9 @@ def _private_value(
     )
 
 
-def _operands(folder: Folder, out: list[Statement], stmt: Statement) -> None:
+def _operands(
+    folder: Folder, out: list[Statement], stmt: Statement, *, minimum: int | None = None
+) -> None:
     """Rejoin a contiguous prefix in the order the compiler evaluated it."""
     if (
         not out
@@ -67,7 +70,7 @@ def _operands(folder: Folder, out: list[Statement], stmt: Statement) -> None:
         or stmt.kind not in ("assign", "call", "return")
         or not stmt.rhs
         or (stmt.kind == "assign" and not _binding(stmt))
-        or stmt.pc in folder.open_offsets
+        or (minimum is None and stmt.pc in folder.open_offsets)
     ):
         return
     root = Expr("list", args=stmt.rhs)
@@ -83,10 +86,11 @@ def _operands(folder: Folder, out: list[Statement], stmt: Statement) -> None:
     # The first result or callable sets a lower bound for this expression's
     # temporary registers. Values below that window already had bindings.
     op = folder.ssa.cfg.code[stmt.pc]
-    base = op.b if op.name == "MOVE" else op.a
-    order = {id(e): i for i, e in enumerate(root.walk())}
-    refs = {e.reg: e for e in root.walk() if e.kind == "reg"}
-    counts = Counter(e.reg for e in root.walk() if e.reg >= 0)
+    base = minimum if minimum is not None else op.b if op.name == "MOVE" else op.a
+    nodes = list(root.walk())
+    order = {id(e): i for i, e in enumerate(nodes)}
+    refs = {e.reg: e for e in nodes if e.kind == "reg"}
+    counts = Counter(e.reg for e in nodes if e.reg >= 0)
     end = stmt.start
     previous = len(order)
     args: list[tuple[Expr, Statement]] = []
@@ -97,6 +101,22 @@ def _operands(folder: Folder, out: list[Statement], stmt: Statement) -> None:
         reg = part.lhs[0].reg
         ref = refs.get(reg)
         value = part.rhs[0]
+        if (
+            args
+            and folder.jit
+            and value.kind in ("field", "index")
+            and len(out) >= len(args) + 2
+            and folder.ssa.cfg.code[part.pc].name == "GETTABLE"
+        ):
+            saved = out[-len(args) - 2]
+            if (
+                _binding(saved)
+                and saved.lhs[0].reg == reg + folder.jit.call_gap + 1
+                and folder.ssa.cfg.code[saved.pc].name == "MOVE"
+            ):
+                # Resolve this pair as a unit, after the arguments. The
+                # saved receiver precedes the lookup in the native code.
+                break
         paired = (
             op.name == "TESTSET"
             and op.b == reg
@@ -107,6 +127,25 @@ def _operands(folder: Folder, out: list[Statement], stmt: Statement) -> None:
             and stmt.last + 1 < len(folder.ssa.writes)
             and reg in folder.ssa.writes[stmt.last + 1]
         )
+        if ref is not None and ref.pc >= 0:
+            read = folder.ssa.cfg.code[ref.pc]
+            if (
+                read.name in ("TEST", "TESTSET")
+                and value.kind == "bin"
+                and value.text in ("==", "~=", "<", "<=", ">", ">=")
+            ):
+                # A comparison was first materialized as a Boolean.
+                # Inlining it as a predicate removes both LOADBOOLs.
+                break
+            if (
+                (read.name in UNARY or read.semantic in BINARY)
+                and read.a < reg
+                and stmt.last + 1 < len(folder.ssa.writes)
+                and reg + 1 in folder.ssa.writes[stmt.last + 1]
+            ):
+                # The result overwrites a lower binding, while the next
+                # expression still allocates above this operand.
+                break
         if (
             ref is None
             or reg < base
@@ -129,6 +168,265 @@ def _operands(folder: Folder, out: list[Statement], stmt: Statement) -> None:
         root = root.substitute(ref, _single_value(part))
     stmt.start, stmt.rhs = end, root.args
     del out[-len(args) :]
+    if minimum is None and out and root.args[0].kind == "call":
+        _method_call(folder, out, stmt)
+
+
+def _method_call(folder: Folder, out: list[Statement], stmt: Statement) -> None:
+    """Retry the receiver lookup after folding a branch inside its arguments."""
+    prev = out[-1]
+    if prev.last + 1 != stmt.start or stmt.start in folder.targets:
+        return
+    if folder.jit:
+        count = folder._saved_method(out, len(out), stmt)
+        if not count:
+            return
+    else:
+        if (
+            prev.kind != "assign"
+            or len(prev.lhs) != 2
+            or len(prev.rhs) != 2
+            or folder.ssa.cfg.code[prev.pc].name != "SELF"
+        ):
+            return
+        # The lifter reversed the pair for the parallel assignment.
+        lookup = replace(prev, lhs=prev.lhs[::-1], rhs=prev.rhs[::-1])
+        if not folder._method(lookup, stmt):
+            return
+        count = 1
+    stmt.start = out[-count].start
+    del out[-count:]
+    if (
+        out
+        and _binding(out[-1])
+        and out[-1].last + 1 == stmt.start
+        and stmt.start not in folder.targets
+        and folder._fold(out[-1], stmt)
+    ):
+        stmt.start = out.pop().start
+
+
+def _delayed_list(folder: Folder, out: list[Statement], stmt: Statement) -> None:
+    """Restore a delayed allocation once every intervening value has joined."""
+    if not _binding(stmt) or stmt.rhs[0].kind != "table":
+        return
+    table = stmt.rhs[0]
+    start = table.pc
+    cfg = folder.ssa.cfg
+    reg = stmt.lhs[0].reg
+    if (
+        start < 0
+        or folder.delayed_tables.get(start) != (start,)
+        or cfg.code[stmt.pc].name != "SETLIST"
+        or cfg.code[start].name != "NEWTABLE"
+        or stmt.start <= start + 1
+        or not table.args
+        or any(e.kind == "pair" for e in table.args)
+    ):
+        return
+    owner = folder.ssa.writes[start].get(reg)
+    if (
+        owner is None
+        or folder.ssa.reads[stmt.pc].get(reg) != owner
+        or any(pc < stmt.pc for pc in folder.ssa.uses[owner])
+        or not folder._private_fill(start, stmt.pc, reg)
+    ):
+        return
+    first = len(out)
+    while first and out[first - 1].start > start:
+        first -= 1
+    pending = out[first:]
+    if not pending or len(pending) > len(table.args):
+        return
+    cursor = start + 1
+    values = []
+    for i, part in enumerate(pending):
+        if (
+            not _binding(part)
+            or part.start != cursor
+            or not _private_value(folder, part, table.args[i], part.last + 1)
+        ):
+            return
+        values.append(_single_value(part))
+        cursor = part.last + 1
+    if cursor != stmt.start:
+        return
+    values.extend(table.args[len(pending) :])
+    if any(node.reg == reg for item in values for node in item.walk()):
+        return
+    folder.consumed.add((stmt.pc, reg))
+    del folder.delayed_tables[start]
+    stmt.start = stmt.pc = start
+    stmt.rhs = (replace(table, args=tuple(values)),)
+    del out[first:]
+
+
+def _allocation(folder: Folder, out: list[Statement], base: Expr, pc: int) -> int | None:
+    """Locate a fresh table separated from this store only by private values."""
+    if base.kind != "reg" or base.reg < 0 or folder.observed(base, pc):
+        return None
+    owner = folder.ssa.reads[pc].get(base.reg)
+    if owner is None or not owner[1]:
+        return None
+    start = folder.ssa.lifetimes[owner][0]
+    if start >= pc or folder.ssa.cfg.code[start].name != "NEWTABLE":
+        return None
+    at = len(out) - 1
+    while at >= 0 and out[at].pc > start:
+        if not _binding(out[at]):
+            return None
+        at -= 1
+    if at < 0 or not _binding(out[at]):
+        return None
+    init = out[at]
+    if (
+        init.pc != start
+        or init.rhs[0].kind != "table"
+        or (init.lhs[0].reg, init.lhs[0].text) != (base.reg, base.text)
+        or folder.ssa.writes[start].get(base.reg) != owner
+        or not folder._private_prefix(init, owner, pc)
+        or not folder._private_fill(start, pc, base.reg)
+    ):
+        return None
+    return at
+
+
+def _indexed_assignment(folder: Folder, out: list[Statement], store: Statement) -> None:
+    """Recover t[key()] = value or fallback without merging repeated reads."""
+    if (
+        len(out) < 2
+        or store.kind != "assign"
+        or len(store.lhs) != 1
+        or store.lhs[0].kind != "index"
+        or len(store.rhs) != 1
+        or store.rhs[0].kind != "reg"
+    ):
+        return
+    lookup, result = out[-2:]
+    base, key = store.lhs[0].args
+    value = store.rhs[0]
+    code = folder.ssa.cfg.code
+    op = code[store.pc]
+    if (
+        op.name != "SETTABLE"
+        or base.kind != "reg"
+        or base.reg < 0
+        or base.text in folder.captured
+        or "[" in base.text
+        or key.kind != "reg"
+        or not base.reg < key.reg == value.reg - 1
+        or not _binding(lookup)
+        or not _binding(result)
+        or lookup.rhs[0].kind not in ("field", "index", "name", "concat")
+        or result.rhs[0].kind != "bin"
+        or value.reg not in folder.ssa.phis.get(store.start, {})
+        or not _private_value(folder, lookup, key, result.start)
+        or not _private_value(folder, result, value, store.start)
+    ):
+        return
+    # An immediately reused address slot distinguishes a scratch key
+    # from an explicit local. Both expressions must still be evaluated
+    # once, from left to right, even if they contain identical lookups.
+    after = store.pc + 1
+    if (
+        after >= len(code)
+        or after in folder.targets
+        or key.reg not in folder.ssa.writes[after]
+        or key.reg in folder.ssa.reads[after]
+        or any(base.reg in folder.ssa.writes[i] for i in range(lookup.start, store.pc))
+    ):
+        return
+    store.lhs = (replace(store.lhs[0], args=(base, _single_value(lookup))),)
+    store.start, store.rhs = lookup.start, (_single_value(result),)
+    del out[-2:]
+
+
+def _field_expression(folder: Folder, out: list[Statement], store: Statement) -> bool:
+    """Rejoin a computed key or a call in a private constructor field."""
+    if (
+        store.kind != "assign"
+        or len(store.lhs) != 1
+        or len(store.rhs) != 1
+        or folder.ssa.cfg.code[store.pc].name != "SETTABLE"
+    ):
+        return False
+    left = store.lhs[0]
+    key = left.kind == "index" and left.args[1].kind == "concat"
+    if key:
+        if store.rhs[0].kind != "literal":
+            return False
+    elif left.kind != "field" or store.rhs[0].kind not in ("call", "concat", "method"):
+        return False
+    base = left.args[0]
+    op = folder.ssa.cfg.code[store.pc]
+    if base.kind != "reg" or base.reg < 0 or folder.observed(base, store.pc):
+        return False
+    if key:
+        # The key expression can be recovered even on an existing
+        # table. Its write must still happen after all earlier stores.
+        if not op.a < op.b < op.rk_base:
+            return False
+        part = replace(store, lhs=(base,), rhs=(left.args[1],))
+        _operands(folder, out, part, minimum=op.b)
+        if part.start == store.start:
+            return False
+        store.lhs = (replace(left, args=(base, part.rhs[0])),)
+        store.start = part.start
+        if not out:
+            return False
+    at = _allocation(folder, out, base, store.pc)
+    if at is None:
+        return False
+    init = out[at]
+    start = init.pc
+    alloc = folder.ssa.cfg.code[start]
+    table = init.rhs[0]
+    if key:
+        # A nonconstant key can shadow any sibling, including a list
+        # item. Only recover it for the sole entry of a fresh record.
+        if table.args:
+            return False
+        if folder.jit:
+            hint = folder.jit.jit_tables.get(start)
+            if not hint or hint.hash_bits != 1:
+                return False
+        elif alloc.b or alloc.c != 1:
+            return False
+        if (
+            at != len(out) - 1
+            or part.start != init.last + 1
+            or any(n.reg == base.reg for n in part.rhs[0].walk())
+        ):
+            return False
+        pair = Expr(
+            "pair", args=(part.rhs[0], store.rhs[0]), pc=store.pc, span=(part.start, store.last)
+        )
+        store.rhs = (replace(table, args=(pair,)),)
+        store.lhs = init.lhs
+        store.start, store.pc = init.start, init.pc
+        folder.consumed.add((part.pc, base.reg))
+        out[at:] = [store]
+        return True
+    pending = out[at + 1 :]
+    if not pending:
+        return False
+    part = replace(store, lhs=(base,))
+    _operands(folder, pending, part, minimum=op.c)
+    if pending or part.start != init.last + 1:
+        return False
+    if any(n.reg == base.reg for n in part.rhs[0].walk()):
+        return False
+    candidate = replace(store, start=part.start, rhs=part.rhs)
+    if folder.jit:
+        if not folder._reserved_field([init], candidate):
+            return False
+        del out[at + 1 :]
+        return True
+    if folder._field_order(replace(part, last=store.pc - 1), store) == "value":
+        return False
+    store.start, store.rhs = candidate.start, candidate.rhs
+    del out[at + 1 :]
+    return False
 
 
 def _record(folder: Folder, out: list[Statement], store: Statement) -> None:
@@ -144,11 +442,9 @@ def _record(folder: Folder, out: list[Statement], store: Statement) -> None:
     ):
         return
     init = out[-1]
-    reg = init.lhs[0].reg
     base = store.lhs[0].args[0]
     cfg = folder.ssa.cfg
     alloc = cfg.code[init.pc]
-    owner = folder.ssa.writes[init.pc].get(reg)
     if (
         init.rhs[0].kind != "table"
         or init.last + 1 != store.start
@@ -156,11 +452,7 @@ def _record(folder: Folder, out: list[Statement], store: Statement) -> None:
         or not 0 < alloc.c < 16
         or len(init.rhs[0].args) >= alloc.c
         or cfg.code[store.pc].name != "SETTABLE"
-        or (base.reg, base.text) != (reg, init.lhs[0].text)
-        or not owner
-        or folder.ssa.reads[store.pc].get(reg) != owner
-        or not folder._private_prefix(init, owner, store.pc)
-        or not folder._private_fill(init.pc, store.pc, reg)
+        or _allocation(folder, out, base, store.pc) != len(out) - 1
         or (
             store.start < store.pc
             and folder._field_order(replace(store, last=store.pc - 1), store) == "value"
@@ -195,29 +487,16 @@ def _list(folder: Folder, out: list[Statement], stmt: Statement) -> bool:
             return False
         args = stmt.rhs[0].args
         base, fixed = args[1], args[3:-1]
-    if base.kind != "reg" or base.reg != op.a or folder.observed(base, stmt.pc):
+    if base.reg != op.a or not 0 < len(fixed) < 16:
         return False
-    owner = folder.ssa.reads[stmt.pc].get(base.reg)
-    if not owner:
-        return False
-    start = folder.ssa.lifetimes[owner][0]
-    alloc = folder.ssa.cfg.code[start]
-    if alloc.name != "NEWTABLE" or alloc.b != len(fixed) or not 0 < len(fixed) < 16:
-        return False
-    at = len(out) - 1
-    while at >= 0 and out[at].pc > start:
-        at -= 1
-    if at < 0 or not _binding(out[at]):
+    at = _allocation(folder, out, base, stmt.pc)
+    if at is None:
         return False
     init = out[at]
+    alloc = folder.ssa.cfg.code[init.pc]
     table = init.rhs[0]
     if (
-        init.pc != start
-        or table.kind != "table"
-        or (init.lhs[0].reg, init.lhs[0].text) != (base.reg, base.text)
-        or folder.ssa.writes[start].get(base.reg) != owner
-        or not folder._private_prefix(init, owner, stmt.pc)
-        or not folder._private_fill(start, stmt.pc, base.reg)
+        alloc.b != len(fixed)
         or len(table.args) != alloc.c
         or not all(x.kind == "pair" and (_key(x) or "").startswith('"') for x in table.args)
     ):
@@ -228,12 +507,21 @@ def _list(folder: Folder, out: list[Statement], stmt: Statement) -> bool:
     if not op.b:
         # The final call has its own window above the fixed items. It
         # cannot absorb a prefix that originally ran before a fixed item.
-        if not all(e.kind == "reg" and e.pc == stmt.pc for e in fixed):
-            return False
         last = replace(stmt, rhs=(stmt.rhs[0].args[-1],))
-        folder._open_tail(pending, last)
-        end = last.start
-        tail = (replace(last.rhs[0], span=(end, stmt.last)),)
+        if all(e.kind == "reg" and e.pc == stmt.pc for e in fixed):
+            folder._open_tail(pending, last)
+            end = last.start
+            tail = (replace(last.rhs[0], span=(end, stmt.last)),)
+        else:
+            # An earlier call may have folded into the fixed prefix
+            # before its own constructor argument was reassembled.
+            # Keep that call closed and never consume the open tail.
+            prefix = replace(stmt, rhs=fixed)
+            _operands(folder, pending, prefix, minimum=base.reg + 1)
+            if prefix.start == stmt.start:
+                return False
+            fixed, end = prefix.rhs, prefix.start
+            tail = last.rhs
     fields = list(table.args)
     cursor = init.last + 1
     for i, part in enumerate(pending):
@@ -260,7 +548,7 @@ def _list(folder: Folder, out: list[Statement], stmt: Statement) -> bool:
 
 
 def _jit_argument(folder: Folder, out: list[Statement], store: Statement) -> None:
-    """A TDUP followed by a fixed list store in the argument window of a call."""
+    """Finish a dense, fixed prefix in the argument window of a call."""
     pc = store.pc
     code = folder.ssa.cfg.code
     if (
@@ -271,9 +559,12 @@ def _jit_argument(folder: Folder, out: list[Statement], store: Statement) -> Non
         or len(store.lhs) != 1
         or len(store.rhs) != 1
         or store.lhs[0].kind != "index"
-        or _key(store.lhs[0]) != "1"
     ):
         return
+    key = _key(store.lhs[0])
+    if not key or len(key) > 3 or not key.isdecimal() or int(key) == 0:
+        return
+    slot = int(key)
     base = store.lhs[0].args[0]
     reg = base.reg
     call = code[pc + 1]
@@ -290,25 +581,41 @@ def _jit_argument(folder: Folder, out: list[Statement], store: Statement) -> Non
     owner = folder.ssa.reads[pc].get(reg)
     if owner is None or folder.ssa.reads[pc + 1].get(reg) != owner:
         return
-    start = folder.ssa.lifetimes[owner][0]
-    index = len(out) - 1
-    if out[index].pc != start:
-        index -= 1
-    if index < 0 or not _binding(out[index]):
+    index = _allocation(folder, out, base, pc)
+    if index is None or index < len(out) - 2:
         return
     init = out[index]
+    start = init.pc
     table = init.rhs[0]
-    if (
-        init.pc != start
-        or table.kind != "table"
-        or start not in folder.jit.templates
-        or (init.lhs[0].reg, init.lhs[0].text) != (reg, base.text)
-        or folder.ssa.writes[start].get(reg) != owner
-        or not folder._private_prefix(init, owner, pc)
-        or not folder._private_fill(start, pc, reg)
-        or any(u > pc + 1 for u in folder.ssa.uses[owner])
-        or not all(x.kind == "pair" and (_key(x) or "").startswith('"') for x in table.args)
-    ):
+    hint = folder.jit.jit_tables.get(start)
+    template = start in folder.jit.templates
+    if not template and (not hint or hint.hash_bits or hint.capacity != max(3, slot + 1)):
+        return
+    if any(u > pc + 1 for u in folder.ssa.uses[owner]):
+        return
+    # A numeric key must be new. Explicit and implicit indices may not
+    # be mixed unless all earlier array positions are accounted for.
+    prefix: list[Expr] = []
+    position = implicit = 0
+    for item in table.args:
+        if item.expand:
+            return
+        if item.kind == "pair":
+            prior = _key(item)
+            if prior and prior.startswith('"'):
+                prefix.append(item)
+                continue
+            if prior != str(position + 1):
+                return
+            if not template:
+                item = item.args[1].single()
+        if item.kind != "pair":
+            if position != implicit:
+                return
+            implicit += 1
+        prefix.append(item)
+        position += 1
+    if position + 1 != slot:
         return
     value = store.rhs[0]
     next_stmt = out[index + 1] if index + 1 < len(out) else store
@@ -323,12 +630,11 @@ def _jit_argument(folder: Folder, out: list[Statement], store: Statement) -> Non
     # A dumped TDUP may have lost its trailing nil slots. Keep the
     # explicit key unless the preserved template proves array storage.
     field = replace(value, expand=False, span=(init.last + 1, pc))
-    hint = folder.jit.jit_tables.get(start)
-    if not hint or hint.capacity < 2:
+    if not hint or hint.capacity <= slot or implicit != position:
         field = Expr("pair", args=(store.lhs[0].args[1], field), pc=pc)
     folder.consumed.add((pc, reg))
     store.lhs = init.lhs
-    store.rhs = (replace(table, args=(*table.args, field)),)
+    store.rhs = (replace(table, args=(*prefix, field)),)
     store.pc, store.start = init.pc, init.start
     del out[index:]
 
@@ -376,10 +682,14 @@ def recover_values(folder: Folder, items: list[Statement], helper: str | None) -
                         stmt.start = out.pop().start
                         stmt.rhs = (joined_value,)
                 _operands(folder, out, stmt)
+                _indexed_assignment(folder, out, stmt)
+                if _field_expression(folder, out, stmt):
+                    continue
                 _record(folder, out, stmt)
                 if folder.jit:
                     _jit_argument(folder, out, stmt)
                 else:
+                    _delayed_list(folder, out, stmt)
                     _list(folder, out, stmt)
         out.append(stmt)
     items[:] = out

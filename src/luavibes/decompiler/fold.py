@@ -69,6 +69,7 @@ class Folder:
         targets: set[int],
         *,
         guidance: Guidance,
+        infer_order: bool,
         stack_version: str | None = None,
         jit: Prototype | None = None,
         delayed_method: bool = False,
@@ -79,6 +80,8 @@ class Folder:
         # look up the method before the arguments, potentially invoking Lua.
         self.delayed_method = delayed_method
         self.guidance = guidance
+        self.infer_order = infer_order
+        self.order_conflicts = {match.span.pc for match in guidance.conflicts}
         self.stack_version = stack_version
         self.jit = jit
         # Lua 5.1 and normalized LuaJIT use a paired JMP for TESTSET,
@@ -180,9 +183,20 @@ class Folder:
         if op.name not in ("SETGLOBAL", "SETUPVAL") or op.a != target.reg:
             return False
         if op.name == "SETUPVAL" and prev.rhs[0].kind == "table" and self.jit:
-            # A local holding the replacement table can be reused for
-            # subsequent reads of this upvalue. There is no key-order cue.
-            return False
+            # A local holding the replacement table can be reused. Accept
+            # a direct write only for an immediate reload and truth test
+            # of this very upvalue in the now-vacant register.
+            after = store.pc + 1
+            if after + 1 >= len(code) or after in self.targets or after + 1 in self.targets:
+                return False
+            read, test = code[after : after + 2]
+            return (
+                read.name == "GETUPVAL"
+                and read.b == op.b
+                and read.a == op.a
+                and test.name == "TEST"
+                and test.a == op.a
+            )
         if not self.jit and op.name == "SETGLOBAL":
             # Lua 5.1 interns the name on the left before parsing the RHS.
             order = self._field_order(prev, store)
@@ -193,6 +207,30 @@ class Folder:
         after = store.pc + 1
         if after >= len(code) or after in self.targets:
             return False
+        if (
+            code[after].name == "TESTSET"
+            and code[after].a == target.reg
+            and code[after].b < target.reg
+            and after + 2 < len(code)
+            and code[after + 1].name == "JMP"
+            and target.reg in self.ssa.writes[after + 2]
+            and target.reg not in self.ssa.reads[after + 2]
+        ):
+            # TESTSET writes only on the taken edge. Its fallback also
+            # initializes the same slot, releasing the previous value.
+            return True
+        if (
+            self.jit
+            and code[after].name == "TEST"
+            and code[after].a < target.reg
+            and after + 1 < len(code)
+            and code[after + 1].name == "JMP"
+        ):
+            # A test of a lower local can immediately follow an update.
+            # The branch frame proves the RHS slot has been released.
+            base = self.jit.jit_jump_bases.get(self.jit.native_pcs[after + 1])
+            if base is not None and base <= target.reg:
+                return True
         return target.reg in self.ssa.writes[after] and target.reg not in self.ssa.reads[after]
 
     def _reserved_slot(self, prev: Statement, target: Expr, consumer: Statement) -> bool:
@@ -200,6 +238,16 @@ class Folder:
         cfg = self.ssa.cfg
         op = cfg.code[target.pc]
         reg = target.reg
+        if (op.name == "RETURN1" or (op.name == "RETURN" and op.b == 2)) and any(
+            v.kind == "reg" and v.reg == reg and v.text == target.text for v in prev.rhs[0].walk()
+        ):
+            return True
+        producer = cfg.code[prev.pc]
+        if producer.name == "MOVE" and producer.a < producer.b and producer.a == reg:
+            # A call above a previously reserved local was copied down.
+            # Substituting through that local drops the assignment itself.
+            if op.name == "SETTABLE" and op.a == reg and prev.rhs[0].kind in ("call", "method"):
+                return True
         if op.name == "MOVE":
             # A copy into a higher slot can establish a new binding.
             # Don't conflate a recycled slot with an earlier lifetime.
@@ -349,6 +397,10 @@ class Folder:
         if self.paired_tests and self._reserved_slot(prev, target, s):
             self.retained_slots.add((prev.pc, s.pc))
             return False
+        if self.infer_order and self.paired_tests and s.kind == "branch":
+            # Check substitution against source evaluation order. Commit
+            # the new spelling only if all of the usual guards pass.
+            exprs = (self._ordered_test(prev, s, target),)
         if self.stack_version:
             # Before 5.0 parentheses around a final call do not force a
             # single return. Preserve the assignment that fixes its arity.
@@ -441,9 +493,8 @@ class Folder:
                             continue
                         return False
         mutable = value.kind == "name" or (value.kind == "reg" and value.text in self.captured)
-        # A paired compiler example can establish eager evaluation of a
-        # global lookup. Never generalize this to a local or upvalue read,
-        # which can be deferred across a call in the right operand.
+        # Preserve provenance when the compiler database has a matching
+        # lookup. Slot-based rules below are specific to the consumer.
         eager_global = False
         if mutable:
             # Compilers can use an existing slot for the left operand of a
@@ -458,25 +509,44 @@ class Folder:
                         and part.args[1].kind not in ("literal", "reg")
                     ):
                         if (
-                            self.paired_tests
-                            and part.kind == "index"
-                            and value.kind == "name"
-                            and self.ssa.cfg.code[prev.pc].name == "GETUPVAL"
-                            and self.ssa.cfg.code[target.pc].name == "GETTABLE"
-                            and self.ssa.cfg.code[target.pc].a == reg
-                            and self.ssa.cfg.code[target.pc].b == reg
-                        ):
-                            # Both 5.1 and LuaJIT load an upvalue base into
-                            # the result register before evaluating its key.
-                            # A captured local can instead be read in place.
-                            continue
-                        if (
                             part.kind in ("bin", "index")
                             and value.kind == "name"
                             and part.args[1].kind in ("name", "call")
                             and edge in self.guidance.ordered
                         ):
                             eager_global = True
+                            continue
+                        if (
+                            self.paired_tests
+                            and part.kind == "index"
+                            and value.kind == "name"
+                            and (
+                                self.ssa.cfg.code[prev.pc].name == "GETUPVAL"
+                                or (
+                                    self.infer_order
+                                    and self.ssa.cfg.code[prev.pc].name == "GETGLOBAL"
+                                )
+                            )
+                            and self.ssa.cfg.code[target.pc].name == "GETTABLE"
+                            and self.ssa.cfg.code[target.pc].a == reg
+                            and self.ssa.cfg.code[target.pc].b == reg
+                        ):
+                            # Both 5.1 and LuaJIT load a global or upvalue
+                            # base before evaluating its key.
+                            # A captured local can instead be read in place.
+                            continue
+                        if (
+                            self.paired_tests
+                            and self.infer_order
+                            and part.kind == "bin"
+                            and value.kind == "name"
+                            and self.ssa.cfg.code[prev.pc].name in ("GETUPVAL", "GETGLOBAL")
+                            and (test := self.ssa.cfg.code[target.pc]).semantic in COMPARE
+                            and {test.b, test.c} == {reg, reg + 1}
+                        ):
+                            # Unlike an in-place local read, a global or
+                            # upvalue takes its own slot before the right
+                            # operand of this comparison is evaluated.
                             continue
                         return False
         if value.kind != "literal" and not (
@@ -540,7 +610,11 @@ class Folder:
                     )
                 ):
                     return False
-                early = {self.names.regs[r] for r, pc in self.first_capture.items() if s.last < pc}
+                early = {
+                    node.text
+                    for node in sequence.walk()
+                    if node.kind == "reg" and s.last < self.first_capture.get(node.reg, 0)
+                }
                 if not early or not _before(sequence, target, self.captured - early, False):
                     return False
         if len(prev.lhs) == 1 and value.expand:
@@ -577,17 +651,84 @@ class Folder:
                     and s.lhs[0].kind == "field"
                     and s.lhs[0].args[0] is target
                 )
-                if mutable and not (direct_method or global_prefix):
+                # A computed key is discharged before parsing the value
+                # in 5.1 and LuaJIT. Only a global/upvalue load is known
+                # to be eager here. A MOVE can snapshot a mutable local.
+                eager_key = (
+                    self.paired_tests
+                    and value.kind == "name"
+                    and self.ssa.cfg.code[prev.pc].name in ("GETUPVAL", "GETGLOBAL")
+                    and s.lhs[0].kind == "index"
+                    and s.lhs[0].args[1] is target
+                    and (write := self.ssa.cfg.code[target.pc]).name == "SETTABLE"
+                    and write.a < reg == write.b
+                )
+                if mutable and not (direct_method or global_prefix or eager_key):
                     return False
             s.lhs = tuple(e.substitute(target, value) for e in s.lhs)
         if self.jit and value.kind == "table":
             value = self.complete_table(prev.pc, value)
+        if s.kind == "branch" and self.paired_tests:
+            s.rhs = exprs
         s.rhs = tuple(e.substitute(target, value) for e in s.rhs)
         if literal_operation:
             self.guidance.record(target.pc, "literal-operation")
         if eager_global:
             self.guidance.record(target.pc, "inline-global")
         return True
+
+    def _ordered_test(self, tmp: Statement, branch: Statement, ref: Expr) -> Expr:
+        """Recover a reversed comparison from two temporaries or the constant pool."""
+        op = self.ssa.cfg.code[ref.pc]
+        test = branch.rhs[0]
+        if (
+            op.name not in ("LT", "LE")
+            or ref.pc in self.guidance.reversed
+            or ref.pc in self.order_conflicts
+        ):
+            return test
+        comparison = test.args[0] if test.kind == "un" and test.text == "not " else test
+        if comparison.kind != "bin" or comparison.text not in ("<", "<="):
+            return test
+        left, right = comparison.args
+        if (
+            right is ref
+            and op.c == ref.reg
+            and op.b == ref.reg + 1
+            and op.b < op.rk_base
+            and tmp.last + 1 == branch.start
+            and left.kind not in ("reg", "literal")
+            and (value := self.ssa.reads[ref.pc].get(op.b)) is not None
+            and self.ssa.lifetimes[value][0] >= branch.start
+        ):
+            # Both operands were computed, in increasing slot order,
+            # yet the comparison consumes them in decreasing order.
+            if self.jit:
+                jump = self.jit.native_pcs[ref.pc + 1]
+                swap = self.jit.jit_jump_bases.get(jump, ref.reg + 1) <= ref.reg
+            else:
+                after = ref.pc + 2
+                swap = (
+                    after < len(self.ssa.writes)
+                    and ref.reg in self.ssa.writes[after]
+                    and ref.reg not in self.ssa.reads[after]
+                )
+        elif self.jit:
+            return test
+        elif left.kind == "literal" and right is ref and op.b >= op.rk_base:
+            swap = self._constant_order(tmp, ref.pc, op.b - op.rk_base) == "value"
+        elif right.kind == "literal" and left is ref and op.c >= op.rk_base:
+            swap = self._constant_order(tmp, ref.pc, op.c - op.rk_base) == "key"
+        else:
+            return test
+        # luaK_infix interns the left operand before evaluating the
+        # right. codecomp then swaps the registers for > and >=.
+        # Reverse only that swap, never the boolean polarity of LT/LE.
+        if not swap:
+            return test
+        symbol = ">" if comparison.text == "<" else ">="
+        restored = replace(comparison, text=symbol, args=(right, left))
+        return test.substitute(comparison, restored)
 
     def _nil_arguments(self, prev: Statement, s: Statement) -> bool:
         """A single LOADNIL can supply many fixed slots of one argument list."""
@@ -831,11 +972,19 @@ class Folder:
                 elif key is not None and s.rhs[0].kind == "literal":
                     return False
                 elif prev.pc not in self.jit.templates and (
-                    (hint := self.jit.jit_tables.get(prev.pc)) and not hint.capacity
+                    (hint := self.jit.jit_tables.get(prev.pc))
+                    and not hint.capacity
+                    and not hint.hash_bits
                 ):
                     return False
             if keys and (key is None or None in keys or key in keys):
-                return False
+                if not (
+                    keys == {None}
+                    and key is None
+                    and not self.list_sizes[prev.pc]
+                    and self._computed_record(prev, s)
+                ):
+                    return False
             fields = (Expr("pair", base.text, (*base.args[1:], *s.rhs), pc=s.pc),)
         else:
             if base.reg != reg:
@@ -870,6 +1019,38 @@ class Folder:
         )
         s.pc = prev.pc
         return True
+
+    def _computed_record(self, init: Statement, store: Statement) -> bool:
+        """Match sequential runtime key lookups in an allocated hash part."""
+        if not self.paired_tests or init.last + 1 != store.start:
+            return False
+        code = self.ssa.cfg.code
+        alloc = code[init.pc]
+        table = init.rhs[0]
+        if (
+            alloc.name != "NEWTABLE"
+            or alloc.a != init.lhs[0].reg
+            or table.pc != alloc.pc
+            or not table.args
+            or store.lhs[0].kind != "index"
+            or store.lhs[0].args[1].kind not in ("field", "index", "name")
+        ):
+            return False
+        if self.jit:
+            hint = self.jit.jit_tables.get(alloc.pc)
+            if not hint or not hint.hash_bits or len(table.args) >= 1 << hint.hash_bits:
+                return False
+        elif alloc.b or len(table.args) >= alloc.c:
+            return False
+        # A dynamic key cannot be hoisted into a template. Each write
+        # must stay in order, even if two lookups return the same key.
+        first = table.args[0]
+        return (
+            first.kind == "pair"
+            and not first.text
+            and first.args[0].kind in ("field", "index", "name")
+            and first.pc > init.pc
+        )
 
     def _mixed_list(self, flush: Statement) -> bool:
         """Recover list values evaluated before intervening record fields.
@@ -1168,7 +1349,12 @@ class Folder:
 
     def _field_order(self, tmp: Statement, store: Statement) -> Literal["key", "value"] | None:
         """Which part of the field introduced the earlier constant?"""
-        if tmp.start < 0 or store.pc < 0:
+        return self._constant_order(tmp, store.pc)
+
+    def _constant_order(
+        self, tmp: Statement, pc: int, constant: int | None = None
+    ) -> Literal["key", "value"] | None:
+        if tmp.start < 0 or pc < 0:
             return None
         if self.jit:
             # Normalized constants reflect instruction order. LuaJIT interns
@@ -1176,7 +1362,7 @@ class Folder:
             slots = self.jit.jit_gc_slots
             start = self.jit.native_pcs[tmp.start]
             stop = self.jit.native_pcs[tmp.last]
-            target = self.jit.native_pcs[store.pc]
+            target = self.jit.native_pcs[pc]
             key = slots.get(target)
             if key is None:
                 return None
@@ -1185,8 +1371,10 @@ class Folder:
             refs = (slots[pc] for pc in range(start, stop + 1) if pc in slots)
         else:
             cfg = self.ssa.cfg
-            op = cfg.code[store.pc]
-            if op.name == "SETGLOBAL":
+            op = cfg.code[pc]
+            if constant is not None:
+                key = constant
+            elif op.name == "SETGLOBAL":
                 key = op.bx
             elif op.name == "SETTABLE" and op.b >= op.rk_base:
                 key = op.b - op.rk_base

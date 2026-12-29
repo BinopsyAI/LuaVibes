@@ -177,6 +177,7 @@ class Structurer:
     ):
         self.native_pcs = native_pcs
         self.loop_hints = loop_hints or {}
+        self.single_pass: set[int] = set()
         self.rotated_while = rotated_while
         self.allocate = allocate
         self.unreachable = unreachable
@@ -496,6 +497,46 @@ class Structurer:
                 value = Expr("bin", "and", (invert(left), value))
         return stop - 1, value, taken
 
+    def _once(self, at: int, hi: int) -> int | None:
+        """Match LuaJIT's remaining LOOP after it folds an always-true until."""
+        first = self.starts[at]
+        hints = self.loop_hints.get(first)
+        if (
+            not hints
+            or len(hints) != 1
+            or at in self.single_pass
+            or at in self.back
+            or first in self.unreachable
+        ):
+            return None
+        marker, end = hints[0]
+        if end <= marker or self.native_pcs[first] != marker + 1:
+            return None
+        # Both native boundaries must still be whole statement boundaries.
+        stop = bisect_left(self.starts, bisect_left(self.native_pcs, end))
+        if (
+            stop < at
+            or stop > hi
+            or stop == len(self.flat)
+            or self.native_pcs[self.starts[stop]] != end
+            or (stop > at and self._number(self.flat[stop - 1].last) != end)
+        ):
+            return None
+        for pos in range(at, stop):
+            item = self.flat[pos]
+            if (
+                (pos > at and item.start in self.loop_hints)
+                or item.kind in ("for", "forin", "latch", "close", "return")
+                or (pos in self.edges and not pos < self.edges[pos] <= stop)
+            ):
+                return None
+        # No external control may enter the region. A remaining back
+        # edge always belongs to the ordinary loop recovery below.
+        if stop > at and not self._closed(at + 1, stop, at):
+            return None
+        self.single_pass.add(at)
+        return stop
+
     def _body(
         self, lo: int, hi: int, follow: set[int], exit_loop: int | None = None
     ) -> list[Statement]:
@@ -508,6 +549,15 @@ class Structurer:
             s = self.flat[i]
             pc = s.pc
             dest = self.edges.get(i, -1)
+            if self.loop_hints and (stop := self._once(i, hi)) is not None:
+                body = self._body(i, stop, {stop}, stop) if stop > i else []
+                result.append(
+                    Statement(
+                        "repeat", pc, rhs=(Expr("literal", "true"),), body=body, start=s.start
+                    )
+                )
+                i = stop
+                continue
             # Recover the outermost back edge at this address first.
             tail = next((j for j in reversed(self.back.get(i, [])) if j < hi), -1)
             if tail >= i and self._closed(i + 1, tail + 1, i):
@@ -637,6 +687,27 @@ class Structurer:
                 if self._leaves_loop(dest, exit_loop):
                     body = [*s.body, Statement("break", pc, last=condition_end)]
                     node = Statement("if", pc, rhs=(cond,), body=body)
+                elif (
+                    exit_loop == hi
+                    and dest == i + 2
+                    and dest <= hi
+                    and not s.body
+                    and not self.incoming.get(i + 1)
+                    and self.flat[i + 1].kind == "jump"
+                    and not self.flat[i + 1].body
+                    and self.edges[i + 1] == hi
+                ):
+                    # A one-shot repeat has no closing back edge. Keep
+                    # the separate exit jump instead of inverting the
+                    # test and wrapping the rest of the body in an arm.
+                    i += 1
+                    leave = self.flat[i]
+                    node = Statement(
+                        "if",
+                        pc,
+                        rhs=(invert(cond),),
+                        body=[replace(leave, kind="break", dest=None)],
+                    )
                 elif (
                     i < end <= hi
                     and (end < hi or dest in follow)

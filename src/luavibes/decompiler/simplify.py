@@ -455,6 +455,83 @@ def _condition(test: Expr) -> Expr:
     return choices[id(test)][0]
 
 
+def _jit_negations(stmt: Statement, folder: Folder) -> Expr:
+    """Recover negated test groups using LuaJIT's live slot at each jump."""
+    test = stmt.rhs[0]
+    jit = folder.jit
+    code = folder.ssa.cfg.code
+    if jit is None or not 0 <= stmt.start <= stmt.pc < stmt.last < len(code):
+        return test
+    if stmt.last == stmt.pc + 1:
+        # The final NOT becomes an IST. Earlier NOT instructions still
+        # consume a slot, even when the truth-only simplifier removed them.
+        op = code[stmt.pc]
+        if op.name != "TEST" or not op.c:
+            return test
+        count = 1
+        reg = op.a
+        for pc in range(stmt.pc - 1, stmt.start - 1, -1):
+            if code[pc].name != "NOT" or code[pc].a != reg:
+                break
+            count += 1
+            reg = code[pc].b
+        if not 2 <= count <= 8:
+            return test
+        leaf = test
+        while leaf.kind == "un" and leaf.text == "not ":
+            leaf = leaf.args[0]
+            count -= 1
+        if leaf.kind in ("reg", "name", "field", "index", "call", "method") and not count % 2:
+            for _ in range(count):
+                test = Expr("un", "not ", (test,))
+        return test
+    if test.kind != "un" or test.text != "not ":
+        return test
+    root = test.args[0]
+    if root.kind != "bin" or root.text not in ("and", "or"):
+        return test
+    parts = []
+    pending = [root]
+    while pending:
+        part = pending.pop()
+        if part.kind == "bin" and part.text == root.text:
+            pending.extend(reversed(part.args))
+        elif part.kind in ("reg", "field", "index", "name", "call", "method"):
+            parts.append(part)
+        else:
+            return test
+    tests = [pc for pc in range(stmt.pc, stmt.last) if code[pc].name == "TEST"]
+    if len(tests) != len(parts) or tests[-1] + 1 != stmt.last:
+        return test
+    # An explicit NOT frees its temporary before emitting the jump.
+    # Ordinary inner operands retain the temporary until after the jump.
+    # Split only at a proven release, preserving every operand and its order.
+    groups = []
+    group = parts[0]
+    for i, pc in enumerate(tests[:-1]):
+        op = code[pc]
+        if code[pc + 1].name != "JMP" or bool(op.c) != (root.text == "or"):
+            return test
+        base = jit.jit_jump_bases.get(jit.native_pcs[pc + 1])
+        if (
+            base == op.a
+            and parts[i].kind != "reg"
+            and pc > stmt.start
+            and (v := folder.ssa.writes[pc - 1].get(op.a)) is not None
+            and folder.ssa.uses.get(v) == [pc]
+        ):
+            groups.append(invert(group))
+            group = parts[i + 1]
+        else:
+            group = Expr("bin", root.text, (group, parts[i + 1]))
+    if not groups:
+        return test
+    value = invert(group)
+    for left in reversed(groups):
+        value = Expr("bin", "or" if root.text == "and" else "and", (left, value))
+    return value
+
+
 def _logical_value(expr: Expr, outer: str = "") -> Expr:
     """Simplify boolean subexpressions while keeping the actual short-circuit value."""
     if expr.kind == "un" and expr.text == "not ":
@@ -701,6 +778,10 @@ def simplify(
         if folder.paired_tests and counts:
             _alternatives(body, counts)
             _skip_guard(body, counts, folder)
+        if folder.jit:
+            for stmt in body:
+                if stmt.kind == "if":
+                    stmt.rhs = (_jit_negations(stmt, folder),)
         if follow and follow.dest is not None:
             if body and body[-1] is follow:
                 body.pop()

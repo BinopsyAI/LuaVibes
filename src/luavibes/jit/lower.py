@@ -120,9 +120,11 @@ class Lowerer(RegisterBuilder[JitPrototype]):
                     self.first_object.get(d - 1, -1),
                     self.first_object.get(d + 1, -1),
                 )
-            elif d < 0x800:
-                # TNEW with a hash part may only reserve the array for key 0.
-                self.p.jit_tables[len(self.p.code)] = TableHint(d)
+            else:
+                # A hash constructor may reserve its array just for key 0.
+                # Do not use that reservation as proof of positional fields.
+                bits = d >> 11
+                self.p.jit_tables[len(self.p.code)] = TableHint(0 if bits else d, hash_bits=bits)
             self.emit("NEWTABLE", a)
         elif n == "TSETM":
             val = self.value(i)

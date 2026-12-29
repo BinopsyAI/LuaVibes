@@ -362,22 +362,28 @@ class Lifter:
             first_capture=first_capture,
             visible=visible,
             guidance=self.guidance,
+            infer_order=compiler_profile is not None,
         )
         self.nil_slots: set[str] = set()
-        self.entry_slots: set[str] = set()
+        self.entry_slots: list[str] = []
         if self.folder.paired_tests and not self.folder.jit:
             # PUC 5.1 omits some initial nil loads. Registers skipped
             # beneath a new allocation must not move into a nested arm.
             high = p.params + int(bool(p.flags & 1))
-            for pc, effect in enumerate(ssa.cfg.effects):
+            first_write = True
+            for effect in ssa.cfg.effects:
                 if effect.writes:
                     low = min(effect.writes)
                     for slot in range(high, low):
-                        name = names.starts.get((0, slot), names.regs[slot])
+                        # A declaration such as "local x,y = nil,0" can
+                        # start both debug scopes after y's initializer.
+                        # Use the name of the incoming nil version either way.
+                        name = names.params[slot]
                         self.nil_slots.add(name)
-                        if pc == 0:
-                            self.entry_slots.add(name)
+                        if first_write:
+                            self.entry_slots.append(name)
                     high = max(high, max(effect.writes) + 1)
+                    first_write = False
 
     def auxiliary(self, preferred: str) -> str:
         label = self.names.allocate(preferred)
@@ -753,7 +759,7 @@ class Lifter:
             return None
         if count == 1:
             return None if n == "VARARG" else Statement("call", pc, rhs=(expr,))
-        if self.p.stack_version and count > 2:
+        if count > 2 and (self.p.stack_version or self.folder.paired_tests):
             assigned = self._stack_results(i, expr, count - 1)
             if assigned:
                 return assigned
@@ -773,6 +779,23 @@ class Lifter:
             return None
         if len({op.a for op in moves}) != count:
             return None
+        if not self.p.stack_version:
+            # All returned slots must be unobserved temporaries copied
+            # exactly once. A parallel assignment commits in this same
+            # reverse order, including when a result is nil.
+            for op in moves:
+                definition = self.ssa.writes[i.pc].get(op.b)
+                if (
+                    definition is None
+                    or self.ssa.uses.get(definition) != [op.pc]
+                    or op.b in self.captured
+                    or op.b in self.spilled
+                    or op.a in self.spilled
+                    or op.a in self.cells
+                    or self.names.at(i.pc, op.b, True) in self.names.scopes
+                    or (i.pc, op.pc) in self.guidance.retain
+                ):
+                    return None
         variables = []
         for op in reversed(moves):
             self.pc = op.pc

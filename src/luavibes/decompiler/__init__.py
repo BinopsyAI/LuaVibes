@@ -200,10 +200,15 @@ def _block_locals(items: list[Statement], lift: Lifter, top: list[str]) -> list[
         return top
     groups: list[tuple[Statement, set[str]]] = []
 
-    def visit(block: list[Statement], bound: set[str]) -> set[str]:
+    def visit(block: list[Statement], bound: set[str], latch: set[str] | None = None) -> set[str]:
         free: set[str] = set()
         for stmt in block:
             reads = _references(stmt.rhs)
+            if stmt.kind == "repeat":
+                # The until condition shares the lexical scope of the
+                # body and reads its final bindings on each iteration.
+                free.update(visit(stmt.body, bound | stmt.locals, reads))
+                continue
             left = _references(stmt.lhs)
             if (
                 stmt.kind == "assign"
@@ -224,6 +229,8 @@ def _block_locals(items: list[Statement], lift: Lifter, top: list[str]) -> list[
             for arm in (stmt.body, stmt.other):
                 if arm:
                     free.update(visit(arm, bound | stmt.locals))
+        if latch:
+            free.update(latch - bound)
         return free
 
     # A register can be reused by both arms. Every read of its chosen
@@ -400,6 +407,16 @@ def _declarations(
     )
     if top and not jumps:
         top = _block_locals(items, lift, top)
+    if (
+        lift.entry_slots
+        and not prelude
+        and not lift.spilled
+        and len(lift.names.regs) + lift.names.extra_slots <= 145
+    ):
+        # Even an unused nil local contributes to the register numbers
+        # of later expressions. Keep physical order across r9 / r10.
+        initial = [n for n in lift.entry_slots if n not in declared]
+        top = initial + [n for n in top if n not in initial]
     if top:
         if lift.folder.jit and not lift.p.locals:
             # Preserve the numeric order of hoisted stripped registers
@@ -814,10 +831,15 @@ def _reconstruct(
             rotated_while=version == "5.0" or p.stack_version in ("3.1", "3.2"),
         )
         items = struct.run()
+        named_slots = set(names.scopes)
+        if lift.folder.paired_tests:
+            # Stripping debug data cannot turn a formal parameter into
+            # a temporary. Keep a final reassignment to its original slot.
+            named_slots.update(names.params[: p.params])
         struct.labels = simplify(
             items,
             lift.folder,
-            set(names.scopes),
+            named_slots,
             retained=set(lift.guidance.retain) | lift.folder.retained_slots,
             historical=bool(p.stack_version),
             jit_dead=dead if original.is_jit else frozenset(),
