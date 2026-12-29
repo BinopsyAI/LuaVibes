@@ -1305,3 +1305,32 @@ def test_binding_behavior(compiler: Compiler, source: str) -> None:
     assert verdict.passed
     cmd = runtime(compiler)
     assert execute(cmd, result.source.encode()) == execute(cmd, source.encode())
+
+
+def test_short_circuit_into_else_break(compiler: Compiler) -> None:
+    # Earlier tests jump directly to the assignment. A trailing
+    # condition must not place their destination inside its own arm.
+    source = """
+        return function(a,b,c,d)
+          local i=0
+          while i<4 do
+            i=i+1
+            if ((a or b) and c) or b then c=not c else do break end end
+            step(a)
+          end
+          return a,b,c,d
+        end
+    """
+    recovered = _exact(compiler, source)
+    driver = """
+        function step(x) print("step", x) end
+        local run=(function() %s end)()
+        for _,a in ipairs({false,0,true}) do
+          for _,b in ipairs({false,true}) do
+            print(run(a,b,false,nil))
+            print(run(a,b,true,4))
+          end
+        end
+    """
+    vm = runtime(compiler)
+    assert execute(vm, (driver % source).encode()) == execute(vm, (driver % recovered).encode())

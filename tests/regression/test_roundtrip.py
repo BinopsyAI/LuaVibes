@@ -111,3 +111,11 @@ def test_52_adjacent_label_regression() -> None:
     from stress import check
 
     assert check((596, "loop", "5.2")) == 2
+
+
+@pytest.mark.parametrize("version", RELEASES)
+@pytest.mark.parametrize("seed", [727, 826, 935])
+def test_shared_loop_arm_keeps_incoming_edges(version: str, seed: int) -> None:
+    from stress import check
+
+    assert check((seed, "loop", version)) == 2

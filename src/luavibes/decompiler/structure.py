@@ -426,7 +426,9 @@ class Structurer:
                 return None
         return groups[0][1] if groups and groups[0][2] == taken else None
 
-    def _joined_tests(self, start: int, hi: int) -> tuple[int, Expr, int] | None:
+    def _joined_tests(
+        self, start: int, hi: int, exit_loop: int | None
+    ) -> tuple[int, Expr, int] | None:
         """Join a short-circuit graph with jumps to inner tests or over an empty arm."""
         if not self.preserve_branches:
             return None
@@ -446,7 +448,12 @@ class Structurer:
         if stop - start < 3 or stop >= hi or not self._closed(start + 1, stop, start):
             return None
         taken = self.edges[stop - 1]
-        if taken <= stop or taken > hi:
+        # An earlier successful test can enter the shared arm while
+        # the last failed test jumps straight out of the loop.
+        loop_exit = taken == exit_loop and any(
+            self.edges[j] == stop for j in range(start, stop - 1)
+        )
+        if taken <= stop or (taken > hi and not loop_exit):
             return None
         # A short-circuit edge may skip the empty arm's jump altogether.
         # Route it through that jump only for the expression reduction.
@@ -457,6 +464,7 @@ class Structurer:
             return None
         if (
             (skip is None or self.edges[start] == skip)
+            and not loop_exit
             and self.jump_bases is not None
             and any(self.code[self.flat[j].pc].name == "TEST" for j in range(start, stop))
         ):
@@ -737,12 +745,22 @@ class Structurer:
                 ):
                     continue
                 block = out[index + 1 : -2]
+                stop = resume
             elif not tail:
                 continue
             else:
                 block = out[index + 1 :]
-            if not any(t.kind in ("goto", "label") for part in block for t in part.walk()):
-                test = out[index]
+                stop = latch.pc
+            test = out[index]
+            # Labels are inserted after this pass. A separate short
+            # circuit can still enter the work after this guard, so
+            # moving it inside the arm could hide a live destination.
+            lo = bisect_left(self.starts, test.last + 1)
+            hi = bisect_left(self.starts, stop)
+            parent = bisect_left(self.starts, test.start)
+            if self._closed(lo, hi, parent, lo - 1) and not any(
+                t.kind in ("goto", "label") for part in block for t in part.walk()
+            ):
                 test.rhs = (invert(test.rhs[0]),)
                 test.other, test.body = test.body, block
                 del out[index + 1 :]
@@ -955,7 +973,7 @@ class Structurer:
             if s.kind == "branch":
                 cond = s.rhs[0]
                 at = i
-                tests = self._joined_tests(i, hi)
+                tests = self._joined_tests(i, hi, exit_loop)
                 if tests:
                     i, cond, dest = tests
                 # Collapse adjacent short-circuit tests only if the second test
