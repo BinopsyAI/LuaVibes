@@ -981,12 +981,21 @@ def _group(
             # An established local can receive a value *before* a
             # separate test. Combining the two into x = t.k or value
             # would instead evaluate t.k above x and use TESTSET.
+            # A comparison can also materialize a new Boolean before the
+            # compiler emits a distinct TEST at its join.
             tested_write = (
                 assigned
                 and s.pc >= 0
                 and folder.ssa.cfg.code[s.pc].name == "TEST"
                 and result[-1].last + 1 == s.start
-                and initial.get(test.text, s.start) <= result[-1].start
+                and (
+                    initial.get(test.text, s.start) <= result[-1].start
+                    or (
+                        result[-1].rhs[0].kind == "bin"
+                        and result[-1].rhs[0].text in ("==", "~=", "<", "<=", ">", ">=")
+                        and test.reg in folder.ssa.phis.get(s.start, {})
+                    )
+                )
             )
             if (
                 test.kind == "reg"
