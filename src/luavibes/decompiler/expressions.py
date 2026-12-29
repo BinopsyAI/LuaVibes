@@ -6,6 +6,7 @@ from collections import Counter
 from dataclasses import replace
 
 from ..opcodes.tables import BINARY, UNARY
+from .assignments import assignments
 from .ast import Expr, Statement
 from .fold import Folder, _before, _key, _single_value, _table_sizes
 
@@ -69,7 +70,16 @@ def _operands(
         or not _binding(out[-1])
         or stmt.kind not in ("assign", "call", "return")
         or not stmt.rhs
-        or (stmt.kind == "assign" and not _binding(stmt))
+        or (
+            stmt.kind == "assign"
+            and not _binding(stmt)
+            and not (
+                len(stmt.lhs) > 1
+                and len(stmt.rhs) == 1
+                and stmt.rhs[0].kind in ("call", "method")
+                and folder.ssa.cfg.code[stmt.pc].name == "CALL"
+            )
+        )
         or (minimum is None and stmt.pc in folder.open_offsets)
     ):
         return
@@ -124,8 +134,10 @@ def _operands(
             and ref.pc == stmt.pc
             and reg > op.a
             and value.kind in ("name", "index", "field", "call", "method")
-            and stmt.last + 1 < len(folder.ssa.writes)
-            and reg in folder.ssa.writes[stmt.last + 1]
+            and (
+                (stmt.pc + 2 <= stmt.last and folder.reclaimed(reg, stmt.pc + 2))
+                or folder.reclaimed(reg, stmt.last + 1)
+            )
         )
         if ref is not None and ref.pc >= 0:
             read = folder.ssa.cfg.code[ref.pc]
@@ -817,5 +829,6 @@ def recover_values(folder: Folder, items: list[Statement], helper: str | None) -
                     if not _list(folder, out, stmt) and stmt.pc in folder.fixed_offsets:
                         folder.mixed_batch(out, stmt)
         out.append(stmt)
+    assignments(folder, out)
     items[:] = out
     return keep

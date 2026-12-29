@@ -288,7 +288,59 @@ class Folder:
             base = self.jit.jit_jump_bases.get(self.jit.native_pcs[after + 1])
             if base is not None and base <= target.reg:
                 return True
-        return target.reg in self.ssa.writes[after] and target.reg not in self.ssa.reads[after]
+        return self.reclaimed(target.reg, after)
+
+    def reclaimed(self, reg: int, pc: int) -> bool:
+        """Does the next expression start at this slot, even after lower-slot work?"""
+        cfg = self.ssa.cfg
+        start = pc
+        while pc < len(cfg.code):
+            if reg in self.ssa.reads[pc]:
+                return False
+            if reg in self.ssa.writes[pc]:
+                return True
+            op = cfg.code[pc]
+            if any(n >= reg for n in (*self.ssa.reads[pc], *self.ssa.writes[pc])):
+                return False
+            # Follow only the fall-through of plain tests. A copy,
+            # closure boundary or another entry ends the evidence.
+            if (
+                self.paired_tests
+                and (op.name == "TEST" or op.semantic in COMPARE)
+                and pc + 1 < len(cfg.code)
+                and cfg.code[pc + 1].name == "JMP"
+                and (cfg.code[pc + 1].target or 0) > pc + 1
+            ):
+                pc += 2
+            elif op.name in ("SETUPVAL", "SETGLOBAL", "SETTABLE", "GETTABLE", "LOADK", "MOVE"):
+                pc += 1
+            else:
+                return False
+            if pc in self.targets and (
+                pc not in cfg.blocks
+                or any(not start <= p < pc for p in cfg.blocks[pc].predecessors)
+            ):
+                return False
+        return False
+
+    def starts_above(self, reg: int, pc: int) -> bool:
+        """Does the next expression leave an earlier result window allocated?"""
+        code = self.ssa.cfg.code
+        if pc >= len(code):
+            return False
+        op = code[pc]
+        if op.modern and op.name in ("RETURN0", "RETURN"):
+            return op.a > reg
+        if self.jit and op.name == "MOVE" and pc + 1 < len(code):
+            # LuaJIT writes the saved receiver above the callee first.
+            lookup = code[pc + 1]
+            if (
+                lookup.name == "GETTABLE"
+                and lookup.b == op.b
+                and op.a == lookup.a + self.jit.call_gap + 1
+            ):
+                return lookup.a > reg
+        return min(self.ssa.writes[pc], default=reg) > reg
 
     def _reserved_slot(self, prev: Statement, target: Expr, consumer: Statement) -> bool:
         """Check whether a single-use operand occupied a local below the expression."""
@@ -321,6 +373,7 @@ class Folder:
             if (
                 (op.name in ("SETTABLE", "SETFIELD", "SETI") and op.a == reg)
                 or op.name in ("MOVE", "TEST")
+                or (op.name in ("RETURN", "RETURN1") and op.b == 2)
                 or op.semantic in COMPARE
             ) and prev.rhs[0].kind in ("call", "method"):
                 return True
@@ -367,6 +420,18 @@ class Folder:
         if after >= len(cfg.code) or after in self.targets:
             return False
         first = cfg.code[after]
+        if (
+            self.paired_tests
+            and not self.jit
+            and op.semantic in COMPARE
+            and first.name == "LOADK"
+            and first.a < reg
+            and after + 1 < len(cfg.code)
+            and after + 1 not in self.targets
+        ):
+            # An initial update of an outer local needs no scratch
+            # slot. The next expression reveals the live frame.
+            first = cfg.code[after + 1]
         if self.jit:
             if op.semantic in COMPARE:
                 jump = self.jit.native_pcs[target.pc + 1]
@@ -653,12 +718,25 @@ class Folder:
                                 )
                             )
                             and self.ssa.cfg.code[target.pc].name == "GETTABLE"
-                            and self.ssa.cfg.code[target.pc].a == reg
+                            and self.ssa.cfg.code[target.pc].a <= reg
                             and self.ssa.cfg.code[target.pc].b == reg
                         ):
                             # The global or upvalue base is loaded into
                             # the target before the key is evaluated.
                             # A captured local can instead be read in place.
+                            continue
+                        if (
+                            self.paired_tests
+                            and part.kind == "bin"
+                            and value.kind == "name"
+                            and self.ssa.cfg.code[prev.pc].name in ("GETUPVAL", "GETGLOBAL")
+                            and (binary := self.ssa.cfg.code[target.pc]).semantic in BINARY
+                            and binary.a <= reg == binary.b
+                            and binary.c == reg + 1
+                        ):
+                            # Both inputs occupy temporary slots. A 5.1
+                            # global or upvalue is read before evaluating
+                            # the right operand, even when it can call Lua.
                             continue
                         if (
                             self.register_windows
@@ -733,6 +811,7 @@ class Folder:
                     or not (
                         any(expr.kind == "call" for expr in s.rhs)
                         or (s.kind == "store" and s.lhs[0].kind in ("field", "index"))
+                        or (s.kind == "return" and len(s.rhs) > 1)
                     )
                 ):
                     return False

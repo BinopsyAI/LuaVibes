@@ -774,38 +774,78 @@ class Lifter:
     def _stack_results(self, i: Instruction, expr: Expr, count: int) -> Statement | None:
         """Avoid a second set of locals for consecutive reverse stores."""
         moves = self.code[i.pc + 1 : i.pc + 1 + count]
-        if len(moves) != count or any(
-            op.name != "MOVE"
-            or op.a >= i.a
-            or op.b != i.a + count - 1 - j
-            or op.pc in self.targets
-            or op.pc in self.skip
-            for j, op in enumerate(moves)
-        ):
+        if len(moves) != count or any(op.pc in self.targets or op.pc in self.skip for op in moves):
             return None
-        if len({op.a for op in moves}) != count:
+        if self.p.stack_version and len({op.a for op in moves}) != count:
             return None
-        if not self.p.stack_version:
-            # All returned slots must be unobserved temporaries copied
-            # exactly once. A parallel assignment commits in this same
-            # reverse order, including when a result is nil.
-            for op in moves:
-                definition = self.ssa.writes[i.pc].get(op.b)
-                if (
-                    definition is None
-                    or self.ssa.uses.get(definition) != [op.pc]
-                    or op.b in self.captured
-                    or op.b in self.spilled
-                    or op.a in self.spilled
-                    or op.a in self.cells
-                    or self.names.at(i.pc, op.b, True) in self.names.scopes
-                    or (i.pc, op.pc) in self.guidance.retain
+        after = moves[-1].pc + 1
+        if not self.p.stack_version and self.folder.starts_above(i.a, after):
+            # A later call above these slots can prove that its caller
+            # first saved the results as locals, then assigned fields.
+            return None
+        written = {op.a for op in moves if op.name == "MOVE"}
+        if not self.p.stack_version and (written & self.spilled or written & self.cells.keys()):
+            return None
+        # Only the VM's own reverse commit order is eligible. Each
+        # result must be private and read by its corresponding store.
+        for reg, op in enumerate(reversed(moves), i.a):
+            if op.name == "MOVE":
+                if op.a >= i.a or op.b != reg:
+                    return None
+            elif self.p.stack_version:
+                return None
+            elif op.name in ("SETGLOBAL", "SETUPVAL"):
+                if op.a != reg:
+                    return None
+                if op.name == "SETGLOBAL" and not global_identifier(
+                    self.p.constants[op.bx], self.variant
                 ):
                     return None
+                if op.name == "SETUPVAL" and "[" in self.up(op.b).text:
+                    return None
+            elif op.name in ("SETTABLE", "SETI", "SETFIELD", "SETTABUP"):
+                if op.c != reg or (op.modern and op.k):
+                    return None
+                # Moving an address ahead of a call can change the table
+                # or key. Accept only stable locals and literal operands.
+                if op.name == "SETTABUP":
+                    if self.up(op.a).text != "_ENV" or any(t.name == "SETUPVAL" for t in moves):
+                        return None
+                for r in self.ssa.cfg.effects[op.pc].reads:
+                    if r != reg and (
+                        r >= i.a or r in written or r in self.captured or r in self.spilled
+                    ):
+                        return None
+                if op.name != "SETTABUP" and op.a >= i.a:
+                    return None
+                if (
+                    op.name == "SETTABLE" or (op.name == "SETTABUP" and not op.modern)
+                ) and op.b == reg:
+                    return None
+            else:
+                return None
+            if self.p.stack_version:
+                continue
+            definition = self.ssa.writes[i.pc].get(reg)
+            if (
+                definition is None
+                or self.ssa.uses.get(definition) != [op.pc]
+                or reg in self.captured
+                or reg in self.spilled
+                or self.names.at(i.pc, reg, True) in self.names.scopes
+                or (i.pc, op.pc) in self.guidance.retain
+            ):
+                return None
         variables = []
         for op in reversed(moves):
             self.pc = op.pc
-            variables.append(self.reg(op.a, True))
+            if op.name == "MOVE":
+                variables.append(self.reg(op.a, True))
+            else:
+                store = self.lift(op)
+                if store is None or store.kind != "store":
+                    self.fail("invalid result store")
+                variables.append(store.lhs[0])
             self.skip.add(op.pc)
         self.pc = i.pc
         return Statement("assign", i.pc, tuple(variables), (expr,), last=moves[-1].pc)

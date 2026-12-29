@@ -466,7 +466,8 @@ def _close_reused_slots(items: list[Statement], lift: Lifter, top: list[str]) ->
         if (
             active
             and stmt.kind in ("assign", "call", "return")
-            and len(stmt.rhs) == 1
+            and stmt.rhs
+            and (len(stmt.rhs) == 1 or stmt.kind == "return")
             and stmt.rhs[0].kind in ("call", "method")
             and stmt.rhs[0].pc >= 0
             and (op := lift.code[stmt.rhs[0].pc]).name in ("CALL", "TAILCALL")
@@ -515,7 +516,7 @@ def _close_reused_slots(items: list[Statement], lift: Lifter, top: list[str]) ->
                 if replacement:
                     stmt.local = True
                     moved.update(fresh)
-        if stmt.kind not in ("assign", "call") or stmt.body or stmt.other:
+        if stmt.kind not in ("assign", "call", "return") or stmt.body or stmt.other:
             active.clear()
         elif stmt.local and stmt.lhs and stmt.lhs[0].kind == "reg" and stmt.lhs[0].reg >= 0:
             active[stmt.lhs[0].reg] = len(out)

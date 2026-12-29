@@ -55,6 +55,21 @@ def _exact(compiler: Compiler, text: str) -> str:
         "local x,y; x=f(a); y=g(x); return x,y",
         "local x,y=nil,0; print(y); return x,y",
         "local x,y=1,2; x,y=f(x,y); return x,y",
+        "local x=0; x=f(); return x",
+        "local x=a; x=use(b) or 4; mark(x); return x",
+        "local x,y,z=a,b,c; x,y,z=z,x,y; return x,y,z",
+        "local x,y,z; y,z=(g(c,z)); return x,y,z",
+        "local x,y,z; x,y,z=g(c,z),z; return z,x,y",
+        "local u,v,w,x; u,v,w,x=v,f(v); return w,x",
+        "local t={}; a,t.name,t[2]=f(); return a,t",
+        "local x,y; _,_,x,y=f(); return x,y",
+        "local x,y=f({tag=a,flag=b==c}); return x,y",
+        "a,b,a,c=f(); return a,b,c",
+        "a,b,c=(f()); return a,b,c",
+        "local first,last=f(); a.second=last; a.first=first; use(a)",
+        "local x,y,z=a,b,c; local q,r=x,y; z=g(a,b); y=r; x=q; return x,y,z",
+        "do local q,r=a,b; c=g(a,b); b=r; a=q; return a,b,c end",
+        "local x,y,z; do local n,p,q=f(a,b); y=q; z=g(p,n) end; return g(z,y),x,y,z",
         "a,b,c=f(a,b); return a,c,b",
         "a,b,c=...; return a,b,c",
         "local u,v,w; if a then f() end; return g(a)",
@@ -442,6 +457,44 @@ def test_conditional_fields_between_list_batches(compiler: Compiler) -> None:
         end
         compare(1,2); compare(2,1); compare(3,3); compare(0/0,3)
         """,
+        """
+        local function outputs() print("call"); return 11,nil,22,33 end
+        local x,y,z=1,2,3
+        x,y,x,z=outputs()
+        print(x,y,z)
+        x,y,z=z,x,y
+        print(x,y,z)
+        x,y,z=(outputs())
+        print(x,y,z)
+        x,y,z=outputs(),x
+        print(x,y,z)
+        """,
+        """
+        local t=setmetatable({}, {__newindex=function(_,k,v) print(k,v) end})
+        local function results() print("called"); return 1,nil,3,4 end
+        local value
+        t.first,value,t[3],t.first=results()
+        print(value)
+        """,
+        """
+        local u=8
+        local function change() u=100; return 7 end
+        local function sum() return u+change(),u end
+        print(sum())
+        local x,y=5,7
+        local function mutate() x=10; y=20; return x+y end
+        local q,r=x,y
+        local z=mutate()
+        y=r; x=q
+        print(x,y,z)
+        """,
+        """
+        local key="early"
+        local t={}
+        local function results() key="late"; return 5,"last" end
+        t[key],key=results()
+        print(t.early,t.late,key)
+        """,
     ],
     ids=[
         "upvalue-base",
@@ -463,6 +516,10 @@ def test_conditional_fields_between_list_batches(compiler: Compiler) -> None:
         "saved-upvalue-key",
         "single-iterator",
         "explicit-boolean-results",
+        "fixed-and-missing-results",
+        "interleaved-stores",
+        "saved-scalar-reads",
+        "address-before-results",
     ],
 )
 def test_binding_behavior(compiler: Compiler, source: str) -> None:
