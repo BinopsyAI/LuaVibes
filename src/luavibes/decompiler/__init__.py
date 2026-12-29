@@ -17,12 +17,18 @@ from ..patterns.signatures import profile
 from .ast import Expr, Statement, render
 from .expressions import recover_values
 from .hints import NameHint, suggestions, surviving_slots
-from .iterators import restore_initializers
+from .iterators import iterator_aliases, restore_initializers
 from .jit_layout import ERASED_VALUE
 from .lift import Lifter
 from .names import ChunkNames, Names
 from .result import Diagnostic, LineMap, Origin, Reconstruction, make_map, native
-from .scopes import capture_attributes, local_captures, restore_scopes
+from .scopes import (
+    capture_attributes,
+    local_captures,
+    ordered_fields,
+    private_tables,
+    restore_scopes,
+)
 from .simplify import simplify
 from .structure import Structurer, forward_skips, unreachable_guards50
 
@@ -188,12 +194,11 @@ def _block_locals(items: list[Statement], lift: Lifter, top: list[str]) -> list[
     )
     if (
         not isolated
-        and not lift.folder.saved_tables
+        and not lift.folder.published_values
         and not debug_boundary
         and not lift.folder.register_windows
         and not (
-            lift.v in ("5.4", "5.5")
-            and any(t.kind == "close" and t.rhs[0].text in top for s in items for t in s.walk())
+            lift.v in ("5.4", "5.5") and any(t.kind == "close" for s in items for t in s.walk())
         )
         and not (
             lift.v in ("5.4", "5.5")
@@ -245,8 +250,6 @@ def _block_locals(items: list[Statement], lift: Lifter, top: list[str]) -> list[
         stmt = block[i]
         if first <= stmt.last + 1:
             return stmt.start < first
-        if name not in isolated:
-            return False
         # Splitting independent initializers is safe only if the rest of
         # the list occupies adjacent slots and never reads the new name.
         while stmt.last + 1 < first and i + 1 < len(block):
@@ -460,6 +463,8 @@ def _declarations(
         )
         separate = {name for name in lift.reference_bindings if writes[name] == 1}
     separate.update(lift.entry_slots)
+    if not jumps:
+        private_tables(items, lift)
     _declare_loops(items, lift, jumps, separate)
     top = _declare(
         items,
@@ -493,6 +498,7 @@ def _declarations(
     _restore_placeholders(items, lift)
     if not jumps:
         restore_scopes(items, lift)
+        ordered_fields(items, lift)
     return prelude
 
 
@@ -809,17 +815,30 @@ def _reconstruct(
         )
     version = chunk.version
     reserved: set[str] = set()
+    iterator_globals: dict[str, dict[str, int]] = {}
+    nested_globals: dict[str, set[str]] = {}
     if original.is_luau and any(
         v.startswith("vector.") for _, p in chunk.main.walk() for v in p.extended_literals.values()
     ):
         reserved.add("vector")
     if version <= "5.1":
-        for _, proto in chunk.main.walk():
+        for path, proto in chunk.main.walk():
             for inst in instructions(proto, version, table):
                 if inst.name in ("GETGLOBAL", "SETGLOBAL") and inst.bx < len(proto.constants):
                     key = proto.constants[inst.bx]
                     if name := global_identifier(key, chunk.header.variant):
                         reserved.add(name)
+                        if original.is_jit and name in ("next", "pairs"):
+                            # Only the final bare access can safely be
+                            # hidden by a declaration in this frame.
+                            iterator_globals.setdefault(path, {})[name] = (
+                                inst.pc if inst.name == "GETGLOBAL" else -1
+                            )
+        for frame, accesses in iterator_globals.items():
+            ancestor = frame
+            while ancestor != "main":
+                ancestor = ancestor.rpartition(".")[0]
+                nested_globals.setdefault(ancestor, set()).update(accesses)
     # Suggested labels must not turn a future bare global into an
     # explicit _ENV access. That would change which expression and
     # declaration patterns apply, including inside nested functions.
@@ -924,8 +943,29 @@ def _reconstruct(
             bound_names.update(name.removeprefix("%") for name in bindings)
             bound_names.update(occupied)
         names = Names(p, ssa, scope, bound_names, depth)
+        aliases = {}
+        if iterator_globals:
+            blocked = bound_names | nested_globals.get(path, set())
+            accesses = iterator_globals.get(path, {})
+            aliases = iterator_aliases(
+                p,
+                ssa,
+                names,
+                {
+                    label: pc
+                    for label, pc in accesses.items()
+                    if pc >= 0
+                    and label not in blocked
+                    and (path, ssa.cfg.code[pc].a) not in excluded
+                },
+                blocked | accesses.keys(),
+            )
         proposals = (
-            {reg: hint for reg, hint in suggestions(p, ssa).items() if (path, reg) not in excluded}
+            {
+                reg: hint
+                for reg, hint in suggestions(p, ssa).items()
+                if (path, reg) not in excluded and reg not in aliases
+            }
             if infer_names
             else {}
         )
@@ -1007,6 +1047,7 @@ def _reconstruct(
         )
         items = struct.run()
         named_slots = set(names.scopes)
+        named_slots.update(lift.entry_slots)
         if lift.folder.register_windows:
             # Stripping debug data cannot turn a formal parameter into
             # a temporary. Keep a final reassignment to its original slot.
@@ -1115,6 +1156,32 @@ def _reconstruct(
             if flag and not lift.compact:
                 lines.append(f"local {flag}")
             lines.extend(_declarations(items, lift, bool(struct.labels)))
+        for reg, (pc, name) in aliases.items():
+            if not any(
+                s.kind == "assign"
+                and s.local
+                and s.pc == pc
+                and len(s.lhs) == len(s.rhs) == 1
+                and s.lhs[0].text == name
+                and s.rhs[0].kind == "name"
+                and s.rhs[0].text == name
+                for item in items
+                for s in item.walk()
+            ):
+                # A hoisted declaration would hide the global on the
+                # right-hand side. Rebuild the tree without this alias.
+                excluded.add((path, reg))
+            elif not p.locals:
+                issues.append(
+                    Diagnostic(
+                        "iterator-alias",
+                        f"used {name} for a local loaded from that global to preserve LuaJIT "
+                        "ISNEXT. The original identifier is unavailable",
+                        origin_path,
+                        native(p, pc) + 1,
+                        "info",
+                    )
+                )
         if mapping:
             mapping.rows.extend(
                 Origin(path, "prelude") for _ in range(len(lines) - len(mapping.rows))

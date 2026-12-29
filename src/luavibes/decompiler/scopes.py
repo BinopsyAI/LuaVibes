@@ -110,6 +110,191 @@ def _refs(values: tuple[Expr, ...]) -> set[str]:
     return {e.text for value in values for e in value.walk() if e.kind in ("reg", "capture")}
 
 
+def private_tables(items: list[Statement], lift: Lifter) -> None:
+    """End a temporary table's lifetime at its only store into another table."""
+    if not lift.folder.register_windows or lift.spilled or lift.compact:
+        return
+    code, ssa = lift.code, lift.ssa
+    out: list[Statement] = []
+    for i, stmt in enumerate(items):
+        for arm in (stmt.body, stmt.other):
+            if arm:
+                private_tables(arm, lift)
+        out.append(stmt)
+        if (
+            i + 1 == len(items)
+            or stmt.kind != "assign"
+            or len(stmt.lhs) != 1
+            or stmt.lhs[0].kind not in ("index", "field")
+            or len(stmt.rhs) != 1
+            or (ref := stmt.rhs[0]).kind != "reg"
+            or ref.reg < lift.p.params
+            or lift.folder.observed(ref, stmt.pc)
+            or ref.text in lift.nil_slots
+            or ref.text in _refs(stmt.lhs)
+            or not 0 <= stmt.pc == stmt.start == stmt.last
+            or code[stmt.pc].name not in ("SETTABLE", "SETFIELD", "SETI")
+            or code[stmt.pc].c != ref.reg
+        ):
+            continue
+        # A saved local would force the following calculation higher.
+        # An indexed write can also have a saved receiver and key below
+        # the value, all three being released by the same instruction.
+        resume = items[i + 1].start
+        owner = ssa.reads[stmt.pc].get(ref.reg)
+        if (
+            not owner
+            or not owner[1]
+            or resume != stmt.pc + 1
+            or resume >= len(code)
+            or ((scope := lift.names.scopes.get(ref.text)) and scope[1] != resume)
+        ):
+            continue
+        floor = min(ssa.writes[resume], default=-1)
+        if (
+            floor < 0
+            and lift.folder.jit
+            and resume + 1 < len(code)
+            and code[resume + 1].name == "JMP"
+        ):
+            # A comparison followed by a jump can expose the new
+            # frame even before the compiler next writes this slot.
+            floor = lift.p.jit_jump_bases.get(lift.p.native_pcs[resume + 1], -1)
+        if not max(0, ref.reg - 2) <= floor <= ref.reg or any(
+            r >= floor for r in ssa.reads[resume]
+        ):
+            continue
+        start, last = ssa.lifetimes[owner]
+        if (
+            code[start].name != "NEWTABLE"
+            or ssa.writes[start].get(ref.reg) != owner
+            or last != stmt.pc
+        ):
+            continue
+        at = len(out) - 2
+        while at >= 0 and out[at].pc > start:
+            field = out[at]
+            # A child constructor may itself have a private scope.
+            # Its last instruction stores that child into this table.
+            put = field.body[-1] if field.kind == "do" and field.locals and field.body else field
+            if (
+                put.kind != "assign"
+                or field.last + 1 != out[at + 1].start
+                or len(put.lhs) != 1
+                or put.lhs[0].kind not in ("field", "index")
+                or put.lhs[0].args[0].text != ref.text
+                or put.lhs[0].args[0].reg != ref.reg
+                or ssa.reads[put.pc].get(ref.reg) != owner
+                or ref.text in _refs((*put.lhs[0].args[1:], *put.rhs))
+            ):
+                break
+            at -= 1
+        if at < 0 or at >= len(out) - 2:
+            continue
+        init = out[at]
+        if (
+            init.kind == "assign"
+            and init.pc == start
+            and init.last + 1 == out[at + 1].start
+            and ssa.cfg.owner[init.last] == ssa.cfg.owner[resume]
+            and lift.folder._private_fill(init.pc, init.last, ref.reg)
+            and len(init.lhs) == len(init.rhs) == 1
+            and init.lhs[0].kind == "reg"
+            and init.lhs[0].text == ref.text
+            and init.rhs[0].kind == "table"
+            and ref.text not in _refs(init.rhs)
+        ):
+            labels = {ref.text}
+            for reg in reversed(range(floor, ref.reg)):
+                if not at:
+                    break
+                prev = out[at - 1]
+                if (
+                    reg < lift.p.params
+                    or reg in lift.captured
+                    or prev.kind != "assign"
+                    or len(prev.lhs) != 1
+                    or prev.lhs[0].kind != "reg"
+                    or prev.lhs[0].reg != reg
+                    or prev.lhs[0].text in lift.nil_slots
+                    or prev.last + 1 != out[at].start
+                    or ssa.cfg.owner[prev.start] != ssa.cfg.owner[start]
+                    or not any(
+                        expr.kind == "reg" and expr.reg == reg and expr.text == prev.lhs[0].text
+                        for expr in stmt.lhs[0].args
+                    )
+                    or (source := ssa.writes[prev.pc].get(reg)) is None
+                    or ssa.uses.get(source) != [stmt.pc]
+                    or prev.lhs[0].text in _refs(prev.rhs)
+                ):
+                    break
+                labels.add(prev.lhs[0].text)
+                at -= 1
+            else:
+                out[at:] = [
+                    Statement(
+                        "do",
+                        out[at].pc,
+                        body=out[at:],
+                        locals=labels,
+                        start=out[at].start,
+                        last=last,
+                    )
+                ]
+    items[:] = out
+
+
+def ordered_fields(items: list[Statement], lift: Lifter) -> None:
+    """Keep the value before the key for detached LuaJIT template stores."""
+    jit = lift.folder.jit
+    if not jit or not jit.templates or lift.compact or lift.spilled:
+        return
+    ssa = lift.ssa
+    label = ""
+    # The compiler interns an assignment's literal key before the RHS.
+    # Some dumps omit the nil fields reserved in a constructor. For a
+    # detached store with the opposite order, the recorded scratch slot
+    # can hold the value until the store without inventing a reservation.
+    pending = [items]
+    while pending:
+        body = pending.pop()
+        for i, s in enumerate(body):
+            if s.body:
+                pending.append(s.body)
+            if s.other:
+                pending.append(s.other)
+            if (
+                s.kind != "assign"
+                or not 0 <= s.start < s.pc == s.last
+                or len(s.lhs) != 1
+                or s.lhs[0].kind not in ("field", "index")
+                or (base := s.lhs[0].args[0]).kind != "reg"
+                or len(s.rhs) != 1
+                or s.rhs[0].kind in ("reg", "literal", "function", "wrapped")
+                or (op := lift.code[s.pc]).name != "SETTABLE"
+                or op.b < op.rk_base
+                or not 0 <= base.reg == op.a == op.c - 1
+                or op.c in lift.captured
+                or op.a in lift.captured
+                or not (owner := ssa.reads[s.pc].get(op.a))
+                or not owner[1]
+                or ssa.lifetimes[owner][0] not in jit.templates
+                or not (value := ssa.reads[s.pc].get(op.c))
+                or not value[1]
+                or ssa.lifetimes[value][1] != s.pc
+                or not s.start <= (at := ssa.lifetimes[value][0]) < s.pc
+                or ssa.cfg.owner[s.start] != ssa.cfg.owner[s.pc]
+                or lift.folder._field_order(replace(s, last=s.pc - 1), s) != "value"
+            ):
+                continue
+            if not label:
+                label = lift.names.allocate("field_value")
+            ref = Expr("name", label)
+            save = Statement("assign", at, (ref,), s.rhs, local=True, start=s.start, last=s.pc - 1)
+            store = replace(s, start=s.pc, rhs=(ref,))
+            body[i] = Statement("do", at, body=[save, store], start=s.start, last=s.pc)
+
+
 def _resources(items: list[Statement], lift: Lifter) -> None:
     """Attach TBC to its original private local rather than to an alias."""
     writes = Counter(v.text for s in items for t in s.walk() for v in t.lhs if v.kind == "reg")
@@ -233,8 +418,11 @@ def restore_scopes(items: list[Statement], lift: Lifter) -> None:
     if lift.v in ("5.4", "5.5") and any(op.name == "TBC" for op in lift.code):
         _resources(items, lift)
     _constants(items, lift)
-    saved = lift.folder.saved_tables
-    if not saved and (not lift.folder.visible or not lift.reset_slots):
+    saved = lift.folder.published_values
+    debug_ends = lift.p.locals and any(
+        end < len(lift.code) - 1 for _, end in lift.names.scopes.values()
+    )
+    if not saved and not debug_ends and (not lift.folder.visible or not lift.reset_slots):
         return
     code = lift.code
     ends = {
@@ -300,9 +488,9 @@ def restore_scopes(items: list[Statement], lift: Lifter) -> None:
             physical = resume - 1 in ends or reset
             end = resume - 1 if resume - 1 in ends else resume
             reg = ends[end] if physical else expires.get(end, -1)
-            # A second standalone call starting in the published
-            # table's slot shows where an inner, capture-free block
-            # stopped keeping the table alive. A scratch callee cannot
+            # A second standalone call starting in the saved value's
+            # slot shows where an inner, capture-free block stopped
+            # keeping it alive. A scratch callee cannot
             # overwrite a still active source local.
             reused = False
             if (
@@ -380,7 +568,7 @@ def restore_scopes(items: list[Statement], lift: Lifter) -> None:
                     continue
                 new = body[refs[at]]
                 if (
-                    not (physical or (reused and new.pc in saved))
+                    not (physical or reused)
                     or new.kind != "assign"
                     or new.local
                     or len(new.lhs) != 1

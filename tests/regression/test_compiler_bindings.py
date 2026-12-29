@@ -46,6 +46,99 @@ def _exact(compiler: Compiler, text: str) -> str:
 @pytest.mark.parametrize(
     "body",
     [
+        "for k,v in next,a do use(k,v) end",
+        "for k,v in next,a,b do use(k,v) end",
+        "for k,v in next,state(11) do use(k,v) end",
+        "for k,v in next,(state(11)) do use(k,v) end",
+        "for k,v in next,... do use(k,v) end",
+        "for k,v in gen(),{step(1),step(2)},key(0) do mark(k,v) end",
+        "for k,v in next,{x=f(),12,13} do use(k,v) end",
+        "for k,v in pairs(a.t[b or c]) do use(k,v) end",
+        "for i,v in ipairs(a) do b[i]=b[i] or {}; b[i][#b[i]+1]=v end",
+        "local s=0; for k,t in ipairs(a) do local x,y=t[1],t[2]; x=x or y; s=s+x end; return s",
+        "local x=f(b); return x and 0<=x and x<=65535 and b",
+        'local x=a.x; local y=a.y; return (y.k=="foo" or (x and 0<#x.k)) and b',
+        'local x=a.x; local y=a.y; return (y.k~="foo" and (x or 0<#x.k)) or b',
+        "local t={}; t[a..(b.x or b.y)]=b; return t",
+        'G[f(b.x).."!"]={}; G.reset={}',
+        "local t={}; local x,y=1,2; t={bar=x,baz=y}; return t",
+        "if a then target=mod.build({x=a.kind}) else other() end",
+        "if a then target=mod.build({x=a.kind and b or c}) else other() end",
+        "if a then target=mod.build({x=a.kind and f() or g()}) else other() end",
+        "if a then local saved=mod.build({x=a.kind and f() or g()}); target=saved else other() end",
+        "if a then local saved=mod.build({x=a.kind and f() or g()}); "
+        "target=saved; show(saved) else other() end",
+        "local t=a; t[b+0]=(b==1 and 'x' or 'y'); t[b+1]=c; return t",
+        "local x,y; x=nil; y=nil; use(x,y); return x,y",
+        "local x; x=nil; use(x); return x",
+        "a=nil; b=nil; return a,b",
+        "a=nil; b=nil; c=nil; local d; return a,b,c,d",
+        "local x=a; return x",
+        "local x=1; return x",
+        "local x=a.b or b; return x",
+        "local x=a+1; return x",
+        "local x=a==b; return x",
+        "local x=a and f() or b; return x",
+        "local x={a,b}; return x",
+        "local x=...; return x",
+        "return a and f() or b",
+        "return (f())",
+        "local x; x=a.k; if not x then x=42 end; return x",
+        "local x; x=a.k or 42; return x",
+        "local x=f().k; if x==0 then a=true else local y=g(); use(y) end; return a",
+        "local x=f(); if x=='yes' then a.ok='yes' end; b=c:m(a); return a",
+        "if f()=='yes' then a.ok='yes' end; b=c:m(a); return a",
+        "local x=a:m(); if not x then a:n(); return nil,b end; return b,c",
+        "while a do b=f(); if b==false then a=a-1; g() else break end end",
+        "while true do a=f(); if a then if a==b then break end; g(a) else break end end",
+        "while true do local n=f(); if not n then break end; local x=g(n); "
+        "if x and x.m then a=x; break end end; return a",
+        "local i=0; local w=weak(); while true do if i<3 then i=i+1; local x={}; "
+        "w[i]=x; observe(w,i) else break end; observe(w,i) end; return i",
+        "local w=weak(); if a then local x,y={},{}; w[1]=x; w[2]=y; "
+        "observe(w,1); observe(w,2) end; local n,m=value(2),value(3); "
+        "observe(w,1); observe(w,2); return n,m",
+        "local w=weak(); local keep; do local t={}; w[1]=t; if a then keep=t end; "
+        "observe(w) end; observe(w); return keep",
+        "local t={}; local s={}; do local v={x=0}; v.foo=a; v.bar={}; t[b]=v end; "
+        "s[#s+1]=t[b]; return s",
+    ],
+)
+def test_compiler_slot_choices(compiler: Compiler, body: str) -> None:
+    _exact(compiler, f"return function(a,b,c,...) {body} end")
+
+
+@pytest.mark.parametrize(
+    "compiler",
+    [c for c in COMPILERS if c.family == "target" and c.version >= "5.4"],
+    indirect=True,
+    ids=lambda c: c.name,
+)
+def test_hidden_iterator_resource(compiler: Compiler) -> None:
+    program = """
+        return function(resource)
+          local sum=0
+          for k,v in next,{12},nil,resource(7) do sum=sum+k+v end
+          return sum
+        end
+    """
+    recovered = _exact(compiler, program)
+    driver = """
+        local function resource(n)
+          return setmetatable({n=n},{__close=function(x) print("close",x.n) end})
+        end
+        local run=(function() %s end)()
+        print(run(resource))
+    """
+    vm = runtime(compiler)
+    expected = execute(vm, (driver % program).encode())
+    assert expected[0] == b"close\t7\n13\n"
+    assert execute(vm, (driver % recovered).encode()) == expected
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
         "if a then local x,y=f(); observe(x,y,x) end return f()",
         "if f(a) then local x=g(); observe(x,x) else local y=h(); observe(y,y) end return f()",
         "for k,x in pairs(a) do local u,v=f(x); g(k,u,v,u) end return a",
@@ -931,6 +1024,84 @@ def test_conditional_fields_between_list_batches(compiler: Compiler) -> None:
         counters(false)
         """,
         """
+        local function state(n) print("state",n); return {n},nil end
+        local function run()
+          local next=next
+          local function read(n)
+            for k,v in next,state(n) do print(k,v) end
+          end
+          for k,v in next,(state(3)) do print(k,v) end
+          return read
+        end
+        run()(4)
+        """,
+        """
+        local old={}
+        G=old
+        local function replace(k)
+          G={}
+          print("switched",k)
+          return 44
+        end
+        for k in ipairs({1}) do G[k]=replace(k); print(k) end
+        print(old[1],G[1])
+        """,
+        """
+        local function make() return setmetatable({}, {__mode="v"}) end
+        local function observe(w,k)
+          collectgarbage()
+          print(k,w[k]~=nil)
+        end
+        local function sample(flag)
+          local w=make()
+          local keep
+          do
+            local x={}
+            w[1]=x
+            if flag then keep=x end
+            observe(w,1)
+          end
+          observe(w,1)
+          print(type(keep))
+        end
+        sample(true)
+        sample(false)
+        """,
+        """
+        local function observe(w,k) collectgarbage(); print(k,w[k]~=nil) end
+        local function trial()
+          local i=0
+          local w=setmetatable({}, {__mode="v"})
+          while true do
+            if i<3 then
+              i=i+1
+              local x={}
+              w[i]=x
+              observe(w,i)
+            else break end
+            observe(w,i)
+          end
+        end
+        trial()
+        """,
+        """
+        local prior=getmetatable(_G)
+        local function hook(cb) setmetatable(_G,{__index=function(t,k) return cb(k) end}) end
+        local function unhook() setmetatable(_G,prior) end
+        local function sample()
+          local key="a"
+          hook(function() key="b"; return {} end)
+          local out={tag=4}
+          setmetatable(out,{__mode="v"})
+          local saved=dynamic_value
+          out[key]=saved
+          unhook()
+          collectgarbage()
+          return out.b~=nil,key
+        end
+        print(sample())
+        """,
+        """
         local function weak() return setmetatable({}, {__mode="v"}) end
         local function seen(w)
           collectgarbage()
@@ -999,6 +1170,32 @@ def test_conditional_fields_between_list_batches(compiler: Compiler) -> None:
         end
         print(sample()())
         """,
+        """
+        local function observe(x) print("observe",x); return x end
+        local function pick(x,y,z)
+          local yes=(y=="yes" or (x and 0<#observe(x))) and observe(z)
+          local no=(y~="no" and (x or observe(z))) or observe(y)
+          print(yes,no)
+        end
+        pick(false,nil,"no")
+        pick(nil,"other",false)
+        pick("","yes",nil)
+        pick("a","no",0)
+        pick("a","other",false)
+        """,
+        """
+        local function f(a,b,c)
+          local function value(x) print("read",x); return x,nil,3 end
+          local mod={build=function(t) print("build",t.x); return t.x,7 end}
+          if a then target=mod.build({x=a.kind and value(b) or value(c)})
+          else value("skip") end
+          print(target)
+        end
+        f({kind=0},false,3)
+        f({kind=false},1,nil)
+        f({kind=true},0,4)
+        f(false,1,2)
+        """,
     ],
     ids=[
         "upvalue-base",
@@ -1033,10 +1230,17 @@ def test_conditional_fields_between_list_batches(compiler: Compiler) -> None:
         "captured-field-and-saved-base",
         "close-lower-than-capture",
         "shared-closure-loop",
+        "iterator-control-arity",
+        "global-store-before-rebinding",
+        "weak-conditional-alias",
+        "weak-exit-before-next-iteration",
+        "weak-value-from-global-lookup",
         "weak-reused-slot",
         "conditional-list-and-capture",
         "computed-key-before-reserved-name",
         "close-before-repeat-test",
+        "mixed-short-circuit-operands",
+        "guarded-call-and-global-store",
     ],
 )
 def test_binding_behavior(compiler: Compiler, source: str) -> None:

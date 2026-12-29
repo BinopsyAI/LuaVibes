@@ -53,6 +53,16 @@ def _private_value(
     if phi is None:
         return end not in folder.targets and folder._single_use(part, ref.reg, ref)
     value = part.rhs[0]
+    if (
+        value.kind == "bin"
+        and value.text in ("and", "or")
+        and value.args[0].kind == "reg"
+        and value.args[0].reg == slot.reg
+        and value.args[0].text == slot.text
+    ):
+        # This join updates an existing local in place. Substitution
+        # may both delete the write and change TEST into TESTSET.
+        return False
     return (
         value.kind == "bin"
         and value.text in ("and", "or", "==", "~=", "<", "<=", ">", ">=")
@@ -69,16 +79,27 @@ def _operands(
     if (
         not out
         or not _binding(out[-1])
-        or stmt.kind not in ("assign", "call", "return")
+        or stmt.kind not in ("assign", "call", "return", "forin")
+        or (
+            stmt.kind == "forin"
+            and (len(stmt.rhs) != 1 or stmt.rhs[0].kind != "call" or stmt.rhs[0].pc < 0)
+        )
         or not stmt.rhs
         or (
             stmt.kind == "assign"
             and not _binding(stmt)
             and not (
-                len(stmt.lhs) > 1
-                and len(stmt.rhs) == 1
+                len(stmt.rhs) == 1
                 and stmt.rhs[0].kind in ("call", "method")
-                and folder.ssa.cfg.code[stmt.pc].name == "CALL"
+                and (
+                    (len(stmt.lhs) > 1 and folder.ssa.cfg.code[stmt.pc].name == "CALL")
+                    or (
+                        folder.jit
+                        and len(stmt.lhs) == 1
+                        and stmt.lhs[0].kind == "name"
+                        and folder.ssa.cfg.code[stmt.pc].name == "SETGLOBAL"
+                    )
+                )
             )
         )
         or (minimum is None and stmt.pc in folder.open_offsets)
@@ -97,6 +118,10 @@ def _operands(
     # The first result or callable sets a lower bound for this expression's
     # temporary registers. Values below that window already had bindings.
     op = folder.ssa.cfg.code[stmt.pc]
+    if stmt.kind == "forin":
+        op = folder.ssa.cfg.code[stmt.rhs[0].pc]
+        if op.name != "CALL" or op.c != (5 if op.modern else 4):
+            return
     base = minimum if minimum is not None else op.b if op.name == "MOVE" else op.a
     nodes = list(root.walk())
     order = {id(e): i for i, e in enumerate(nodes)}
@@ -250,13 +275,26 @@ def _tested_comparison(folder: Folder, out: list[Statement], stmt: Statement) ->
         or stmt.rhs[0].text not in ("==", "~=")
     ):
         return
-    ref, literal = stmt.rhs[0].args
+    ref, other = stmt.rhs[0].args
     part = out[-1]
     value = part.rhs[0]
+    if other.kind == "reg":
+        # The second compare may use a lower, stable local instead
+        # of a Boolean literal. Keep the native operand order.
+        if ref.reg != part.lhs[0].reg:
+            ref, other = other, ref
+        if (
+            other.kind != "reg"
+            or other.pc != stmt.pc
+            or not 0 <= other.reg < ref.reg
+            or other.text in folder.captured
+            or "[" in other.text
+        ):
+            return
+    elif other.kind != "literal" or other.text not in ("true", "false"):
+        return
     if (
-        literal.kind != "literal"
-        or literal.text not in ("true", "false")
-        or value.kind != "bin"
+        value.kind != "bin"
         or value.text not in ("==", "~=", "<", ">", "<=", ">=")
         or not _private_value(folder, part, ref, stmt.start)
     ):
@@ -419,7 +457,14 @@ def _indexed_assignment(folder: Folder, out: list[Statement], store: Statement) 
         or not base.reg < key.reg == value.reg - 1
         or not _binding(lookup)
         or not _binding(result)
-        or lookup.rhs[0].kind not in ("field", "index", "name", "concat", "call", "method")
+        or not (
+            lookup.rhs[0].kind in ("field", "index", "name", "concat", "call", "method")
+            or (
+                lookup.rhs[0].kind == "bin"
+                and code[lookup.pc].semantic in BINARY
+                and (op.a, op.b, op.c) == (base.reg, key.reg, value.reg)
+            )
+        )
         or result.rhs[0].kind != "bin"
         or value.reg not in folder.ssa.phis.get(store.start, {})
         or not _private_value(folder, lookup, key, result.start)
@@ -455,7 +500,7 @@ def _field_expression(folder: Folder, out: list[Statement], store: Statement) ->
     left = store.lhs[0]
     key = left.kind == "index" and left.args[1].kind == "concat"
     if key:
-        if store.rhs[0].kind != "literal":
+        if store.rhs[0].kind not in ("literal", "reg"):
             return False
     elif left.kind != "field" or store.rhs[0].kind not in ("call", "concat", "method"):
         return False
@@ -576,7 +621,27 @@ def _record(folder: Folder, out: list[Statement], store: Statement) -> None:
                 store.lhs, store.rhs = candidate.lhs, candidate.rhs
                 del out[-2:]
                 return
-    if store.lhs[0].kind != "field":
+    if store.lhs[0].kind == "index":
+        # A computed key can be read before the conditional value.
+        # Keep the write in its original position, and only attach it
+        # to an allocation that still needs a runtime hash field.
+        op = cfg.code[store.pc]
+        if (
+            not folder.jit
+            and op.name == "SETTABLE"
+            and op.a == base.reg < op.b < op.c < op.rk_base
+            and init.last + 1 == store.start
+            and store.rhs[0].kind == "bin"
+            and init.rhs[0].kind == "table"
+            and _table_sizes(alloc)[0] == 0
+            and len(init.rhs[0].args) < _record_minimum(alloc)
+            and _allocation(folder, out, base, store.pc) == len(out) - 1
+        ):
+            candidate = replace(store, kind="store")
+            if folder._table(init, candidate):
+                store.start, store.pc = init.start, candidate.pc
+                store.lhs, store.rhs = candidate.lhs, candidate.rhs
+                out.pop()
         return
     if (
         init.rhs[0].kind == "table"
@@ -699,6 +764,73 @@ def _list(folder: Folder, out: list[Statement], stmt: Statement) -> bool:
     stmt.kind, stmt.lhs, stmt.rhs = "assign", init.lhs, (replace(table, args=tuple(fields)),)
     stmt.pc, stmt.start = init.pc, init.start
     del out[at:]
+    return True
+
+
+def _jit_record(folder: Folder, out: list[Statement], store: Statement) -> bool:
+    """Retry an omitted reservation after reconstructing a short-circuit RHS."""
+    jit = folder.jit
+    if (
+        not jit
+        or not out
+        or store.kind != "assign"
+        or len(store.lhs) != 1
+        or len(store.rhs) != 1
+        or store.lhs[0].kind not in ("field", "index")
+        or (op := folder.ssa.cfg.code[store.pc]).name != "SETTABLE"
+        or op.b < op.rk_base
+        or op.c != op.a + 1
+        or store.rhs[0].kind == "literal"
+    ):
+        return False
+    base = store.lhs[0].args[0]
+    at = _allocation(folder, out, base, store.pc)
+    if at is None or at < len(out) - 2:
+        return False
+    init = out[at]
+    if (
+        init.pc not in folder.string_templates
+        or jit.jit_tables[init.pc].dump_nil_keys
+        or jit.jit_tables[init.pc].capacity
+    ):
+        return False
+    if (
+        jit.templates[init.pc]
+        and jit.jit_tables[init.pc].previous_object_pc <= jit.native_pcs[init.pc]
+        and not any(x.kind == "pair" and x.pc > init.pc for x in init.rhs[0].args)
+    ):
+        # An ordinary completed template can later receive a saved
+        # value. Require an existing runtime field or an embedded
+        # value that preceded this allocation in the object pool.
+        return False
+    candidate = replace(store, kind="store")
+    if at + 1 < len(out):
+        tmp = out[-1]
+        if not _binding(tmp) or tmp.rhs[0].kind != "bin" or store.rhs[0].kind != "reg":
+            return False
+        value = folder.inline_temporary(tmp, store, store.rhs[0])
+        if value is None:
+            return False
+        candidate.start = tmp.start
+        candidate.rhs = (value,)
+    if (
+        init.last + 1 != candidate.start
+        or folder._field_order(replace(candidate, last=store.pc - 1), store) != "value"
+    ):
+        return False
+    table = init.rhs[0]
+    if (
+        not jit.templates[init.pc]
+        and len(table.args) == 1
+        and table.args[0] == Expr("literal", "nil", pc=init.pc)
+    ):
+        # The recovered named field itself accounts for the empty
+        # TDUP. It no longer needs a synthetic array hole.
+        init = replace(init, rhs=(replace(table, args=()),))
+    if not folder._table(init, candidate):
+        return False
+    candidate.start = init.start
+    out[at:] = [candidate]
     return True
 
 
@@ -911,7 +1043,9 @@ def recover_values(folder: Folder, items: list[Statement], helper: str | None) -
                     and stmt.lhs[0].kind == "name"
                     and stmt.rhs[0].kind == "reg"
                     and _binding(out[-1])
-                    and out[-1].rhs[0].kind == "bin"
+                    # Resolving a conditional argument may have just
+                    # completed a call that feeds a direct name write.
+                    and out[-1].rhs[0].kind in ("bin", "call", "method")
                     and folder._direct_name_write(out[-1], stmt, stmt.rhs[0])
                 ):
                     joined_value = folder.inline_temporary(out[-1], stmt, stmt.rhs[0])
@@ -961,6 +1095,8 @@ def recover_values(folder: Folder, items: list[Statement], helper: str | None) -
                     # Finishing an array can expose the reservation
                     # for it in a still-private parent TDUP.
                     if folder.reserved_keys and folder._reserved_field(out, stmt):
+                        continue
+                    if _jit_record(folder, out, stmt):
                         continue
                     _jit_argument(folder, out, stmt)
                 else:

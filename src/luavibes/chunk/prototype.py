@@ -39,6 +39,16 @@ class TableHint:
     dump_nil_keys: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class IteratorInput:
+    """A local or upvalue used for the first expression of a LuaJIT generic for."""
+
+    pc: int
+    instack: bool
+    index: int
+    specialized: bool
+
+
 @dataclass(slots=True)
 class Prototype:
     source: bytes | None
@@ -94,6 +104,7 @@ class Prototype:
     # A LuaJIT trace marker has no executable instruction in the lowered IR.
     # Several nested loops may begin before the same lowered instruction.
     loop_hints: dict[int, list[tuple[int, int]]] = field(default_factory=dict)
+    jit_iterator_inputs: list[IteratorInput] = field(default_factory=list)
 
     def variadic(self, version: str) -> bool:
         # 5.3.2 and 5.3.3 split declared-but-unused (...) from a

@@ -10,7 +10,7 @@ import math
 import struct
 from dataclasses import replace
 
-from ..chunk.prototype import Chunk, Constant, Prototype, TableHint
+from ..chunk.prototype import Chunk, Constant, IteratorInput, Prototype, TableHint
 from ..errors import ReconstructionError
 from ..ir.lowering import RegisterBuilder
 from ..opcodes.tables import TABLES
@@ -81,6 +81,45 @@ class Lowerer(RegisterBuilder[JitPrototype]):
         if math.isinf(imag):
             return "-1e400i" if imag < 0 else "1e400i"
         return f"{imag!r}i"
+
+    def _iterator_input(self, gate: Op) -> None:
+        """Retain the native distinction between ISNEXT/ITERN and JMP/ITERC."""
+        target = gate.target
+        if target is None or not gate.pc < target < len(self.code):
+            return
+        step = self.code[target]
+        specialized = gate.name == "ISNEXT"
+        if (
+            step.name != ("ITERN" if specialized else "ITERC")
+            or step.a != gate.a
+            or step.a < 3
+            or step.b not in (2, 3)
+            or not gate.pc
+        ):
+            return
+        # The parser examines the first instruction of the generator
+        # expression. It may load a function before its arguments, or
+        # supply a generator followed by the state and initial key.
+        base = step.a - 3
+        stop = gate.pc
+        tail = self.code[stop - 1]
+        if tail.name in ("CALL", "CALLM") and tail.a == base and tail.b == 4:
+            stop -= 1
+        for at in range(stop - 1, max(-1, stop - 65), -1):
+            op = self.code[at]
+            if op.a == base and op.name in ("MOV", "UGET"):
+                local = op.name == "MOV"
+                if not local or op.d < base:
+                    self.p.jit_iterator_inputs.append(
+                        IteratorInput(self.pcmap[at], local, op.d, specialized)
+                    )
+                return
+            if (
+                (op.a <= base and op.modes[0] in ("dst", "base", "rbase"))
+                or (op.target is not None and not at < op.target <= gate.pc)
+                or op.name in ("CLOSE", "UCLO", "FNEW", "TSETV", "GSET")
+            ):
+                return
 
     def lower(self, i: Op) -> None:
         n, a, b, c, d = i.name, i.a, i.b, i.c, i.d
@@ -191,6 +230,8 @@ class Lowerer(RegisterBuilder[JitPrototype]):
         elif n in ("JMP", "ISNEXT", "ITERL", "IITERL"):
             if n == "JMP":
                 self.p.jit_jump_bases[i.pc] = a
+            if n in ("ISNEXT", "JMP"):
+                self._iterator_input(i)
             self.jump("JMP", i.target)
         elif n in ("ITERC", "ITERN"):
             self.emit("TFORLOOP", a - 3, 0, b - 1)

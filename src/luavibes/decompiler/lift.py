@@ -401,6 +401,17 @@ class Lifter:
             first_write = True
             for op, effect in zip(self.code, ssa.cfg.effects, strict=True):
                 if (
+                    op.name == "FORPREP"
+                    and (target := op.target) is not None
+                    and op.pc < target < len(self.code)
+                    and self.code[target].name == "FORLOOP"
+                    and self.code[target].a == op.a
+                    and op.a + 3 <= high
+                ):
+                    # The first FORLOOP assigns the visible index
+                    # before entering the body, even if it is unused.
+                    high = max(high, op.a + 4)
+                if (
                     op.name == "JMP"
                     and (target := op.target) is not None
                     and op.pc < target < len(self.code) - 1
@@ -425,6 +436,16 @@ class Lifter:
                         self.nil_slots.add(name)
                         if first_write:
                             self.entry_slots.append(name)
+                    if op.pc == 0 and op.name == "LOADNIL" and op.a >= high:
+                        # luaK_nil omits initial loads above the active
+                        # locals. A physical LOADNIL at entry therefore
+                        # clears an existing binding, even if captured
+                        # only later. Declare it before the assignment.
+                        for reg in range(op.a, op.b + 1):
+                            label = names.at(0, reg, True)
+                            self.nil_slots.add(label)
+                            self.entry_slots.append(label)
+                            self.folder.local_names.add(label)
                     high = max(high, max(effect.writes) + 1)
                     first_write = False
 
@@ -1303,7 +1324,25 @@ class Lifter:
                 if self.open_values is not None:
                     self.fail("open result list used by a fixed-arity instruction")
                 stmt.start, self.open_start = self.open_start, -1
-            if i.name == "LOADNIL" and len(stmt.lhs) > 24:
+            if (
+                i.name == "LOADNIL"
+                and len(stmt.lhs) > 1
+                and (
+                    (i.pc == 0 and self.entry_slots)
+                    or (
+                        self.v >= "5.1"
+                        and not self.p.stack_version
+                        and not self.folder.delayed_method
+                        and i.a < self.p.params
+                    )
+                )
+            ):
+                # The compiler coalesces adjacent clears, even across
+                # parameters and fresh locals. A parallel assignment
+                # would allocate extra temporaries above the locals.
+                for slot in stmt.lhs:
+                    self.folder.add(replace(stmt, lhs=(slot,)))
+            elif i.name == "LOADNIL" and len(stmt.lhs) > 24:
                 # A single assignment with 150+ destinations can exhaust Lua's
                 # register file when mixed with spill-table writes. Nil loads
                 # have no dependent RHS evaluations and can be split safely.

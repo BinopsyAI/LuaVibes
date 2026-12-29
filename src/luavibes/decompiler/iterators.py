@@ -1,9 +1,118 @@
-"""Restore Lua 5.2 generic-for declarations shifted by excess iterator expressions."""
+"""Restore generic-for declarations and compiler-specific iterator choices."""
 
 from __future__ import annotations
 
+from ..analysis import SSA, Value
+from ..analysis.ssa import local_slots
+from ..chunk.prototype import Prototype
 from .ast import Expr, Statement
 from .lift import Lifter
+from .names import Names
+
+
+def _specialized(p: Prototype, ssa: SSA, value: Value) -> bool:
+    """Trace a generator through MOV and inherited UGET capture descriptors."""
+    reg, _ = value
+    sites = [
+        site.specialized
+        for site in p.jit_iterator_inputs
+        if site.instack and site.index == reg and ssa.reads[site.pc].get(reg) == value
+    ]
+
+    def visit(child: Prototype, slots: set[int], direct: bool) -> None:
+        incoming = {
+            i for i, uv in enumerate(child.upvalues) if uv.instack == direct and uv.index in slots
+        }
+        if not incoming:
+            return
+        sites.extend(
+            site.specialized
+            for site in child.jit_iterator_inputs
+            if not site.instack and site.index in incoming
+        )
+        for nested in child.children:
+            visit(nested, incoming, False)
+
+    for pc in ssa.uses.get(value, ()):
+        op = ssa.cfg.code[pc]
+        if op.name == "CLOSURE" and ssa.reads[pc].get(reg) == value and op.a != reg:
+            visit(p.children[op.bx], {reg}, True)
+    # A generic site on the same binding can result from a runtime
+    # fallback. A spelling that forces specialization cannot match both.
+    return bool(sites) and all(sites)
+
+
+def iterator_aliases(
+    p: Prototype, ssa: SSA, names: Names, candidates: dict[str, int], blocked: set[str]
+) -> dict[int, tuple[int, str]]:
+    """Recover an unambiguous local alias such as 'local pairs = pairs'."""
+    # A parameter named pairs is harmless when *another* function
+    # reads the bare global. Keep its debug spelling if neither this
+    # function nor a nested closure needs the unshadowed name.
+    for index, var in local_slots(p):
+        if var.start != 0 or index >= p.params or var.name not in (b"pairs", b"next"):
+            continue
+        name = var.name.decode("ascii")
+        old = names.params[index]
+        if (
+            old != name
+            and old in names.scopes
+            and name not in blocked
+            and name not in names.scopes
+            and _specialized(p, ssa, (index, 0))
+        ):
+            names.params[index] = name
+            names.scopes[name] = names.scopes.pop(old)
+            names.starts[0, index] = name
+            for key, label in names.values.items():
+                if label == old:
+                    names.values[key] = name
+    result = {}
+    for name, pc in candidates.items():
+        reg = ssa.cfg.code[pc].a
+        value = ssa.writes[pc].get(reg)
+        if (
+            not value
+            or reg < p.params
+            or ssa.cfg.owner[pc] not in ssa.cfg.idom
+            or any(
+                dst <= pc < block.stop
+                for block in ssa.cfg.blocks.values()
+                for dst in block.successors
+                if dst <= block.start
+            )
+            or any(
+                reg in group and value in group[reg].incoming.values()
+                for group in ssa.phis.values()
+            )
+            or any(reg in row for row in ssa.writes[pc + 1 :])
+            or any(
+                op.name == "CLOSURE" and reg in ssa.cfg.effects[op.pc].reads
+                for op in ssa.cfg.code[:pc]
+            )
+            or not _specialized(p, ssa, value)
+        ):
+            continue
+        # The classifier sees just the spelling 'pairs' or 'next'. A
+        # matching GGET supplies a conservative spelling in stripped
+        # chunks. Never contradict a surviving debug local.
+        if p.locals and not any(
+            slot == reg
+            and local.name == name.encode("ascii")
+            and ssa.entries.get((local.start, reg)) == value
+            for slot, local in local_slots(p)
+        ):
+            continue
+        prior = names.values.get(value)
+        if prior:
+            first, end = names.scopes.pop(prior)
+            names.starts[first, reg] = name
+        else:
+            first, end = pc + 1, len(p.code)
+        names.scopes[name] = first, end
+        names.values[value] = name
+        result[reg] = pc, name
+    return result
 
 
 def _initializer(loop: Statement, first: int, lift: Lifter) -> bool:

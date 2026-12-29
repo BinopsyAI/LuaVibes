@@ -247,10 +247,13 @@ class Structurer:
             ):
                 if (
                     self.preserve_branches
-                    and edges == [last - 2, last]
-                    and head < last - 2
-                    and self.flat[last - 2].kind == "branch"
-                    and not self.flat[last - 2].body
+                    and head < edges[0]
+                    and all(
+                        self.flat[pos].kind == "branch"
+                        and not self.flat[pos].body
+                        and self._native_jump(self.flat[pos].last)
+                        for pos in edges[:-1]
+                    )
                     and self._plain_jump(last - 1)
                     and self.flat[last - 2].last + 1 == self.flat[last - 1].pc
                     and (
@@ -261,7 +264,8 @@ class Structurer:
                     # A final "if test then break end" can branch
                     # directly back to the header. The redundant jump
                     # after the break still marks a while loop.
-                    redirects[last - 2] = last
+                    for pos in edges[:-1]:
+                        redirects[pos] = last
                 else:
                     redundant.add(last)
                 continue
@@ -671,6 +675,71 @@ class Structurer:
             return False
         return self._native_jump(item.pc)
 
+    def _break_arms(self, body: list[Statement], latch: Statement) -> None:
+        """Undo exits threaded through a skipped 'else break'."""
+        if not self.preserve_branches or self.rotated_while:
+            return
+        pc = latch.pc
+        back = pc + 2
+        if pc + 3 < len(self.code) and self._break_padding(pc + 1, pc + 3):
+            back += 1
+        tail = (
+            back + 1 < len(self.code)
+            and pc + 1 in self.unreachable
+            and back in self.unreachable
+            and all(self._native_jump(i) for i in (pc, pc + 1, back))
+            and self.code[pc + 1].target == back + 1
+            and self.code[back].target == self.code[pc].target
+        )
+        exit_pc = back + 1 if tail else pc + 1
+        index = -1
+        out: list[Statement] = []
+        for i, gate in enumerate(body):
+            out.append(gate)
+            if (
+                gate.kind == "if"
+                and gate.last >= 0
+                and not gate.other
+                and len(gate.body) == 1
+                and gate.body[0].kind == "break"
+                and gate.body[0].last == gate.last
+                and self._native_jump(gate.last)
+                and self.code[gate.last].target == exit_pc
+            ):
+                index = len(out) - 1
+                continue
+            if index < 0:
+                continue
+            # An interior arm ends in a live skip over a dead break.
+            # At the tail, the skip already goes to the loop header.
+            if i + 1 < len(body):
+                resume = body[i + 1].start
+                if (
+                    gate.kind != "break"
+                    or gate.pc not in self.unreachable
+                    or len(out) <= index + 3
+                    or out[-2].kind != "goto"
+                    or out[-2].pc != gate.pc - 1
+                    or not self._native_jump(gate.pc - 1)
+                    or not self._native_jump(gate.pc)
+                    or self.code[gate.pc - 1].target != resume
+                    or self.code[gate.pc].target != exit_pc
+                    or not (gate.pc + 1 == resume or self._break_padding(gate.pc, resume))
+                ):
+                    continue
+                block = out[index + 1 : -2]
+            elif not tail:
+                continue
+            else:
+                block = out[index + 1 :]
+            if not any(t.kind in ("goto", "label") for part in block for t in part.walk()):
+                test = out[index]
+                test.rhs = (invert(test.rhs[0]),)
+                test.other, test.body = test.body, block
+                del out[index + 1 :]
+            index = -1
+        body[:] = out
+
     def _explicit_boolean(
         self, yes: list[Statement], no: list[Statement], jump: int, test_end: int
     ) -> bool:
@@ -792,6 +861,7 @@ class Structurer:
                     if tail in self.labels:
                         body.append(Statement("nop", latch.pc, start=latch.start))
                     body.extend(latch.body)
+                    self._break_arms(body, latch)
                     guard = Expr("literal", "true")
                     guard_last = pc
                     if (
@@ -918,11 +988,31 @@ class Structurer:
                     and self.edges.get(hi - 1) == dest
                     and self._closed(i + 1, hi - 1, at, i)
                 ):
-                    # The compiler threaded the false edge through a
-                    # shared break. Emit one break after the conditional.
-                    body = self._body(i + 1, hi - 1, {hi - 1}, exit_loop)
-                    node = Statement("if", pc, rhs=(invert(cond),), body=body)
-                    i = hi - 2
+                    if (
+                        hi - 2 > i + 1
+                        and self.flat[hi - 1].pc in self.unreachable
+                        and self._plain_jump(hi - 2)
+                        and self.edges.get(hi - 2) == hi
+                    ):
+                        # A skip over the dead break targets the
+                        # iterator latch. A conditional inside the arm
+                        # can go to the latch directly, bypassing both
+                        # jumps without leaving the loop.
+                        body = self._body(i + 1, hi - 2, {hi - 2, hi}, exit_loop)
+                        node = Statement(
+                            "if",
+                            pc,
+                            rhs=(invert(cond),),
+                            body=body,
+                            other=[Statement("break", pc, last=condition_end)],
+                        )
+                        i = hi - 1
+                    else:
+                        # The compiler threaded the false edge through a
+                        # shared break. Emit one break after the conditional.
+                        body = self._body(i + 1, hi - 1, {hi - 1}, exit_loop)
+                        node = Statement("if", pc, rhs=(invert(cond),), body=body)
+                        i = hi - 2
                 elif self._leaves_loop(dest, exit_loop):
                     body = [*s.body, Statement("break", pc, last=condition_end)]
                     node = Statement("if", pc, rhs=(cond,), body=body)

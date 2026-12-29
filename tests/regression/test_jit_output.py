@@ -127,6 +127,52 @@ end,hidden
     assert reconstruct(named).source == reconstruct(named, infer_names=True).source
 
 
+@pytest.mark.parametrize("mode", ["debug", "strip"])
+@pytest.mark.parametrize("key,inputs", [("pairs", "pairs(t)"), ("next", "next,t")])
+def test_specialized_alias_and_generic_copy(
+    jit: Compiler, mode: str, key: str, inputs: str
+) -> None:
+    compiler = Compiler("luajit", jit.release, mode)
+    source = f"""
+        local {key}={key}
+        for k,v in {inputs} do observe(k,v) end
+        local generic={key}
+        for k,v in {inputs.replace(key, "generic")} do observe(k,v) end
+    """
+    raw = compiler.compile(source)
+    for patterns in (True, False):
+        result = reconstruct(raw, use_patterns=patterns)
+        result.require_strict()
+        rebuilt = compiler.compile(result.source)
+        assert compare_chunks(raw, rebuilt).status == "exact"
+        code = listing(rebuilt)["functions"][0]["instructions"]
+        assert [i["name"] for i in code if i["name"] in ("ITERN", "ITERC")] == ["ITERN", "ITERC"]
+        assert any(d.code == "iterator-alias" for d in result.diagnostics) == (mode == "strip")
+
+
+def test_iterator_spelling_follows_nested_capture(jit: Compiler) -> None:
+    raw = jit.compile("""
+        local pairs=pairs
+        return function()
+          return function(t) for k,v in pairs(t) do observe(k,v) end end
+        end
+    """)
+    for names in (True, False):
+        result = reconstruct(raw, infer_names=names)
+        assert "local pairs = pairs" in result.source
+        assert compare_chunks(raw, jit.compile(result.source)).status == "exact"
+    # The alias cannot absorb a bare global read in another closure.
+    source = """
+        local t={7}
+        local function later() return pairs end
+        local pairs=pairs
+        _G.pairs=function() print("replacement"); return next,{8} end
+        for k,v in pairs(t) do print(k,v) end
+        for k,v in later()(t) do print(k,v) end
+    """
+    assert "local pairs = pairs" not in check_output(jit, source)
+
+
 @pytest.mark.parametrize(
     "body",
     [

@@ -103,6 +103,8 @@ def _diamonds(
     items: list[Statement], counts: Counter[int], folder: Folder, follow: Statement | None
 ) -> None:
     """Internal labels require all uses. A shared outer join can survive one arm."""
+    if counts and folder.register_windows:
+        _guarded_values(items, counts, folder)
     at = 1
     while at < len(items):
         label = items[at]
@@ -132,6 +134,107 @@ def _diamonds(
             at = start + 1
         else:
             at += 1
+
+
+def _guarded_values(items: list[Statement], counts: Counter[int], folder: Folder) -> None:
+    """Recognize a copied short-circuit result nested inside a Boolean choice."""
+    # In (p or (x and q)) and v the three exits carry v, the original
+    # falsy x, or false from a failed comparison. They cannot be merged
+    # by simply materializing the predicate as a Boolean.
+    cfg = folder.ssa.cfg
+    out: list[Statement] = []
+    width = 8 if folder.jit else 6
+    for join in items:
+        out.append(join)
+        if (
+            join.kind != "label"
+            or join.dest is None
+            or counts[join.dest] != (3 if folder.jit else 2)
+            or len(out) < width
+        ):
+            continue
+        outer, chosen, skip, *rest = out[-width:-1]
+        if (
+            outer.kind != "if"
+            or outer.other
+            or len(outer.body) != 2
+            or not _assignment(chosen)
+            or skip.kind != "goto"
+            or skip.dest != join.dest
+        ):
+            continue
+        gate, test = outer.body
+        if (
+            gate.kind != "if"
+            or gate.other
+            or len(gate.body) != 2
+            or test.kind != "if"
+            or test.other
+            or len(test.body) != 1
+            or test.body[0].kind != "goto"
+            or not 0 <= gate.pc < skip.pc
+            or not cfg.code[gate.pc].test_copy
+        ):
+            continue
+        copy, done = gate.body
+        ref, positive = _as_test(gate.rhs[0])
+        if folder.jit:
+            # LuaJIT keeps both Boolean loads and a jump between them.
+            if positive:
+                disabled, branch, label, fallback = rest
+            else:
+                label, fallback, branch, disabled = rest
+            if (
+                branch.kind != "goto"
+                or branch.dest != join.dest
+                or disabled.kind != "if"
+                or disabled.rhs != (Expr("literal", "false"),)
+                or disabled.other
+                or not disabled.body
+                or any(
+                    s.kind not in ("assign", "raw") or cfg.owner[s.pc] in cfg.idom
+                    for s in disabled.body
+                )
+            ):
+                continue
+        else:
+            label, fallback = rest
+        op, dst = cfg.code[gate.pc], chosen.lhs[0]
+        if (
+            label.kind != "label"
+            or label.dest is None
+            or counts[label.dest] != 1
+            or test.body[0].dest != label.dest
+            or done.kind != "goto"
+            or done.dest != join.dest
+            or not _assignment(copy)
+            or not _assignment(fallback)
+            or not _same(ref, copy.rhs[0])
+            or not _same(dst, copy.lhs[0])
+            or not _same(dst, fallback.lhs[0])
+            or (dst.reg, ref.reg) != (op.a, op.b)
+            or fallback.rhs[0].kind != "literal"
+            or fallback.rhs[0].text != ("true" if positive else "false")
+            or folder.observed(dst, skip.pc)
+            or gate.start != outer.last + 1
+            or test.start != gate.last + 1
+            or chosen.start != test.last + 1
+            or chosen.last + 1 != skip.pc
+            or join.start != skip.pc + (4 if folder.jit else 3)
+            or any(
+                close_level(cfg.code[pc]) >= 0 for pc in (outer.last, gate.last, test.last, skip.pc)
+            )
+        ):
+            continue
+        first, second = ("or", "and") if positive else ("and", "or")
+        left = outer.rhs[0] if positive else invert(outer.rhs[0])
+        comparison = test.rhs[0] if positive else invert(test.rhs[0])
+        inner = Expr("bin", first, (ref, truth(_condition(comparison))))
+        predicate = Expr("bin", second, (_condition(left), inner))
+        value = Expr("bin", first, (predicate, _single_value(chosen)))
+        out[-width:] = [replace(chosen, rhs=(value,), start=outer.start, last=join.start - 1)]
+        counts[label.dest] = counts[join.dest] = 0
+    items[:] = out
 
 
 def _opposite_bools(left: Statement, right: Statement) -> bool:
@@ -693,12 +796,50 @@ def _self_fallback(out: list[Statement], arm: Statement, folder: Folder) -> Stat
     return replace(write, start=arm.start, rhs=(replace(value, args=(joined, dst)),))
 
 
+def _copied_alternative(arm: Statement, folder: Folder) -> Statement | None:
+    """Retry a TESTSET pair after its nested alternative became one value."""
+    if (
+        arm.pc < 0
+        or len(arm.body) != 1
+        or len(arm.other) != 1
+        or not _assignment(arm.body[0])
+        or not _assignment(arm.other[0])
+    ):
+        return None
+    code = folder.ssa.cfg.code
+    test = code[arm.pc]
+    if not test.test_copy or test.a == test.b or arm.last != arm.pc + 1:
+        return None
+    yes, no = arm.body[0], arm.other[0]
+    copy, alternative = (yes, no) if yes.pc == arm.pc else (no, yes)
+    src, positive = _as_test(arm.rhs[0])
+    dest = copy.lhs[0]
+    if (
+        copy.pc != arm.pc
+        or dest.reg != test.a
+        or src.reg != test.b
+        or not _same(copy.rhs[0], src)
+        or not _same(dest, alternative.lhs[0])
+        or alternative.start != arm.last + 1
+        or code[arm.last].target != alternative.last + 1
+        or folder.observed(dest, arm.pc)
+    ):
+        return None
+    # The VM copies the operand itself on one path. Converting that
+    # operand to a Boolean would lose nil or a truthy non-Boolean.
+    op = "or" if (copy is yes) == positive else "and"
+    value = Expr("bin", op, (src, _single_value(alternative)))
+    return Statement("assign", arm.pc, copy.lhs, (value,), start=arm.start, last=alternative.last)
+
+
 def _logical_result(arm: Statement, folder: Folder) -> Statement:
     """Recognize a skipped Boolean materializer at the end of a value expression."""
     if arm.kind == "assign":
         return _literal_alternative(arm, folder)
     if arm.kind != "if" or not arm.body or not arm.other:
         return arm
+    if copied := _copied_alternative(arm, folder):
+        return copied
     value, other = arm.body[0], arm.other[0]
     # In "x = predicate and x" the successful path jumps straight
     # over both Boolean loads. Only the false store is reachable.
@@ -787,6 +928,7 @@ def _group(
     named: set[str],
     historical: bool,
     retained: set[tuple[int, int]],
+    initial: dict[str, int],
 ) -> None:
     volatile = folder.captured
     result: list[Statement] = []
@@ -794,8 +936,20 @@ def _group(
         if s.kind == "if" and not s.other and len(s.body) == 1 and _assignment(s.body[0]):
             test, positive = _as_test(s.rhs[0])
             write = s.body[0]
+            assigned = bool(result and _assignment(result[-1]) and _same(result[-1].lhs[0], test))
+            # An established local can receive a value *before* a
+            # separate test. Combining the two into x = t.k or value
+            # would instead evaluate t.k above x and use TESTSET.
+            tested_write = (
+                assigned
+                and s.pc >= 0
+                and folder.ssa.cfg.code[s.pc].name == "TEST"
+                and result[-1].last + 1 == s.start
+                and initial.get(test.text, s.start) <= result[-1].start
+            )
             if (
                 test.kind == "reg"
+                and not tested_write
                 and (
                     test.text not in volatile
                     or (
@@ -814,19 +968,11 @@ def _group(
                 separate = (
                     folder.register_windows
                     and test.reg in folder.ssa.phis.get(s.start, {})
-                    and result
-                    and _assignment(result[-1])
-                    and _same(result[-1].lhs[0], test)
+                    and assigned
                     and result[-1].rhs[0].kind == "bin"
                     and result[-1].rhs[0].text in ("and", "or")
                 )
-                if (
-                    not separate
-                    and result
-                    and _assignment(result[-1])
-                    and _same(result[-1].lhs[0], test)
-                    and result[-1].rhs[0].kind != "literal"
-                ):
+                if not separate and assigned and result[-1].rhs[0].kind != "literal":
                     start = result[-1].start
                     left = result.pop().rhs[0].single()
                 expr = Expr("bin", "and" if positive else "or", (left, value))
@@ -839,6 +985,12 @@ def _group(
             and result
             and _assignment(result[-1])
             and _same(result[-1].lhs[0], s.rhs[0])
+            and not folder.returned_local(result[-1], s)
+            and not (
+                result[-1].pc >= 0
+                and folder.ssa.cfg.code[result[-1].pc].test_copy
+                and initial.get(s.rhs[0].text, s.start) <= result[-1].start
+            )
             and not (historical and result[-1].rhs[0].kind in ("call", "method"))
             and (result[-1].pc, s.pc) not in retained
             and not (
@@ -1008,6 +1160,23 @@ def simplify(
 
     consumed: set[int] = set()
     resources = any(op.name == "TBC" for op in folder.ssa.cfg.code)
+    initial: dict[str, int] = {}
+    if folder.register_windows:
+        initial = {name: folder.names.scopes.get(name, (0, 0))[0] for name in named}
+        for stmt in items:
+            if (
+                stmt.kind == "assign"
+                and len(stmt.rhs) == 1
+                and stmt.rhs[0].kind == "literal"
+                and stmt.rhs[0].text == "nil"
+            ):
+                for slot in stmt.lhs:
+                    if (
+                        slot.kind == "reg"
+                        and stmt.pc >= 0
+                        and folder.ssa.writes[stmt.pc].get(slot.reg) == (slot.reg, 1)
+                    ):
+                        initial.setdefault(slot.text, stmt.last + 1)
 
     def visit(body: list[Statement], follow: Statement | None = None) -> None:
         if folder.jit and counts:
@@ -1061,7 +1230,7 @@ def simplify(
         # or read() or default). Folding that inner assignment exposes
         # the enclosing diamond at the next label.
         before = len(body)
-        _group(body, folder, named, historical, retained)
+        _group(body, folder, named, historical, retained, initial)
         if len(body) < before:
             _diamonds(body, counts, folder, follow)
         if folder.jit:
