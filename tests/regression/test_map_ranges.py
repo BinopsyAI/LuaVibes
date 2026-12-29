@@ -259,3 +259,34 @@ def test_field_includes_explicit_key_load(version: str, precomputed: bool) -> No
             assert ids[-2] > row["end_pc"] + 1
         else:
             assert not row["related_pcs"]
+
+
+@pytest.mark.parametrize("version", [*RELEASES, *NATIVE_JIT])
+@pytest.mark.parametrize("stripped", [False, True])
+@pytest.mark.parametrize("nested", [False, True])
+def test_table_opener_and_callback_have_distinct_origins(
+    version: str, stripped: bool, nested: bool
+) -> None:
+    table = """{
+      first = person.name,
+      callback = function(v) return v end,
+      other = function() return 2 end,
+      flag = true
+    }"""
+    expr = "{record = " + table + ", last = 1}" if nested else table
+    chunk = _compile(version, "return consume(1, " + expr + ")", stripped)
+    result = reconstruct(chunk)
+    assert result.source_map
+    assert result.source == reconstruct(chunk, source_map=False).source
+    code = listing(chunk)["functions"][0]["instructions"]
+    lines = list(zip(result.source.splitlines(), result.source_map["lines"], strict=True))
+    opener = next(r for t, r in lines if t.strip() == ("record = {" if nested else "{"))
+    field = next(r for t, r in lines if "callback = function(" in t)
+    assert opener["kind"] == ("field" if nested else "argument")
+    assert field["kind"] == "field"
+    allocations = [i for i in code if i["name"] in ("TNEW", "TDUP", "NEWTABLE")]
+    callback = next(i for i in code if i["name"] in ("FNEW", "CLOSURE"))
+    for row, op in ((opener, allocations[-1]), (field, callback)):
+        assert row["pc"] == op["pc"]
+        assert row["offset"] == op["offset"]
+    assert opener["start_pc"] <= opener["pc"] < field["pc"] <= field["end_pc"] <= opener["end_pc"]

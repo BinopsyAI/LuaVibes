@@ -1334,3 +1334,75 @@ def test_short_circuit_into_else_break(compiler: Compiler) -> None:
     """
     vm = runtime(compiler)
     assert execute(vm, (driver % source).encode()) == execute(vm, (driver % recovered).encode())
+
+
+@pytest.mark.parametrize(
+    ("body", "keys"),
+    [
+        ("for i=1,n do if t[i] then a[i]=function() return i end end end", "{1,2,3}"),
+        ("for i=1,n do local x=t[i]; a[i]=function() return x,i end end", "{1,2,3}"),
+        (
+            "for i=1,n do local x=t[i]; a[i]=function() return x end "
+            "b[i]=function(v) x=v return x end end",
+            "{1,2,3}",
+        ),
+        (
+            "for i=1,n do local x=t[i]; a[x]=function(v) x=v or x return x end end "
+            "for i=1,n do local x=b[i]; b[i]=function() return x end end",
+            "{1,2,3}",
+        ),
+        (
+            "for k,v in pairs(t) do local x=v.tag; local y=v.other; "
+            "if not y then return end a[k]=function() return x,y end end",
+            "{{tag=7,other=8},{tag=false,other=4},{tag=22,other=6}}",
+        ),
+    ],
+    ids=["index", "two-closes", "shared-write", "successive-loops", "conditional-capture"],
+)
+def test_closed_iteration_bindings(compiler: Compiler, body: str, keys: str) -> None:
+    program = "return function(t,a,b,n) " + body + " end"
+    source = _exact(compiler, program)
+    driver = """
+        local fill=(function() %s end)()
+        local a,b={},{4,5,6}
+        fill(%s,a,b,3)
+        for i=3,1,-1 do
+          print(a[i]())
+          if type(b[i])=="function" then print(b[i](i+10)) end
+          print(a[i](i+20))
+        end
+        for i=1,3 do print(a[i]()) end
+    """
+    vm = runtime(compiler)
+    assert execute(vm, (driver % (source, keys)).encode()) == execute(
+        vm, (driver % (program, keys)).encode()
+    )
+
+
+def test_copied_callees_with_loop_close(compiler: Compiler) -> None:
+    program = """
+        return function(a,n)
+          local ok=false
+          local function set() ok=true end
+          set()
+          local function factory() return function() ok=false end end
+          local reset=factory()
+          reset()
+          local out={}
+          for i=1,n do
+            local x=a[i]
+            local function inc() x=x+1 end
+            inc()
+            out[i]=x
+          end
+          return out,ok
+        end
+    """
+    source = _exact(compiler, program)
+    driver = """
+        local run=(function() %s end)()
+        local out,ok=run({4,5,6},3)
+        print(out[1], out[2], out[3], ok)
+    """
+    vm = runtime(compiler)
+    assert execute(vm, (driver % source).encode()) == execute(vm, (driver % program).encode())

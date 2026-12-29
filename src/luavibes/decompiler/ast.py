@@ -420,7 +420,22 @@ def render(stmts: list[Statement], indent: int = 0, record: Record | None = None
         fallback = (
             expression.pc if kind in ("field", "operand") and expression.pc >= 0 else stmt.start
         )
-        write(opener, stmt, role, padding)
+        opening = stmt
+        if (
+            kind == "field"
+            and role in ("argument", "field", "operand")
+            and expression.pc >= 0
+            and stmt.start <= expression.pc <= stmt.last
+            and any(
+                part.kind in ("function", "wrapped") and part.pc == stmt.pc
+                for part in expression.walk()
+            )
+        ):
+            # An inline callback normally anchors its enclosing expression.
+            # Once it has a separate field row, the opening brace can point
+            # to the allocation without losing the constructor's full span.
+            opening = replace(stmt, pc=expression.pc)
+        write(opener, opening, role, padding)
         for line, field_stmt in _field_lines(args, fallback, kind):
             emit(line, field_stmt, kind, padding + "  ")
         if continues_expression(closer):

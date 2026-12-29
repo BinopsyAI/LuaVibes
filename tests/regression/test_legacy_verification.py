@@ -261,23 +261,25 @@ def test_subtraction_by_zero_keeps_the_sign(version: str, strip: bool) -> None:
 @pytest.mark.parametrize(
     "annotated,hints", [(False, False), (True, False), (False, True), (True, True)]
 )
+@pytest.mark.parametrize("early_exit", [False, True])
 def test_string_verification_recognizes_generated_helpers(
-    kind: str, annotated: bool, hints: bool
+    kind: str, annotated: bool, hints: bool, early_exit: bool
 ) -> None:
     from luavibes import decompile
 
     exe = OUT / kind / "luajit" if kind.startswith("lua") else ARTIFACTS / "x86_64" / kind / "luac"
     if not exe.is_file():
         pytest.skip("optional compiler")
-    # A new captured binding is created and updated on each iteration.
-    # This still needs a helper in stripped bytecode.
+    # A simple latch proves the per-iteration binding. A break before
+    # the capture can bypass that close and still needs a wrapper.
+    branch = b"if Stop(k) then break end; " if early_exit else b""
     s = (
-        b"local f;for k=1,n do local x=3; f=function()return x end x=x+1 end;"
+        b"local f;for k=1,n do local x=3; " + branch + b"f=function()return x end x=x+1 end;"
         b'local y=require("example");print(f(),y,y)'
     )
     c = load(execute(compiler(exe, True), s)[0])
     r = reconstruct(c, annotate=annotated, infer_names=hints)
-    assert r.generated_functions > 0
+    assert r.generated_functions == int(early_exit)
     assert r.source == decompile(c, annotate=annotated, infer_names=hints)
     a = verify(c, r, compiler=exe)
     b = verify(c, r.source + "\n", compiler=exe)
@@ -290,8 +292,9 @@ def test_string_verification_recognizes_generated_helpers(
 @pytest.mark.parametrize("kind", ["5.1", "5.4", "luajit-v2.1"])
 @pytest.mark.parametrize("enabled", [True, False])
 @pytest.mark.parametrize("region", [True, False])
+@pytest.mark.parametrize("early_exit", [False, True])
 def test_text_verification_tracks_capture_helpers_and_comparison(
-    kind: str, enabled: bool, region: bool
+    kind: str, enabled: bool, region: bool, early_exit: bool
 ) -> None:
     exe = OUT / kind / "luajit" if kind.startswith("lua") else ARTIFACTS / "x86_64" / kind / "luac"
     if not exe.is_file():
@@ -300,11 +303,14 @@ def test_text_verification_tracks_capture_helpers_and_comparison(
 for k=1,n do local term=Value action=function() return term end term=Replacement end
 local u=Modifier
 return action, u, First() > Second()"""
+    if early_exit:
+        src = src.replace(b"term=Value ", b"term=Value if Stop(k) then break end ")
     if region:
         src = b"local ok=First()>Second()\n" + src
     c = load(execute(compiler(exe, True), src)[0])
     result = reconstruct(c, use_patterns=enabled)
-    assert result.generated_functions and bool(result.pattern_evidence) == (enabled and region)
+    assert result.generated_functions == int(early_exit)
+    assert bool(result.pattern_evidence) == (enabled and region)
     a = verify(c, result, compiler=exe)
     b = verify(c, result.source, compiler=exe)
     assert a.passed and a.status == b.status and a.details == b.details

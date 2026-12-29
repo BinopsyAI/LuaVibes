@@ -78,6 +78,8 @@ On a wrapped comparison, the operand range includes the comparison and its paire
 
 A long concatenation may continue on `operand` rows. A `continuation` row can hold an operation following a callback or a table, such as a parent method call after a closing delimiter. These rows use the enclosing function's PCs. For a lookup after a wrapped table, the closing line starts at the operation following the constructor. An empty table allocated before its siblings can link its field to the separate store with `related_pcs`. If the key needs a separate constant load, the field includes that instruction too. A LuaJIT table row can include both the template instruction and a later field write. Loop headers can refer to native `LOOP` markers, and a closing line can list multiple live back edges through `related_pcs`.
 
+When a table argument wraps across several lines, the opening brace can point to `NEWTABLE`, `TNEW` or `TDUP`. The span still covers the constructor. A callback on its own field line points to `CLOSURE` or `FNEW`.
+
 A statement can combine multiple operations. The anchor and span aid navigation. They do not assign each output token to a unique instruction. Purely generated lines have no instruction offset. LuaJIT maps refer to the native dump, including when a single native instruction expanded into several internal operations.
 
 To look up line 4 in an error report, check the file hash first.
@@ -96,7 +98,9 @@ print(doc["lines"][4 - 1])
 
 Lua treats `_` as an ordinary variable. If a debug table identifies several unused results of the same call or vararg assignment as `_`, LuaVibes can preserve their spelling. When one of those values is read, written or captured, separate names protect the binding. A missing result still occupies its original position.
 
-One register can hold several locals at different times. The decompiler can give a captured value its own local if all paths preserve that binding. When a loop or a wide call reuses a closed slot, the output may use a wrapper and an indexed cell to keep a previous closure bound to its own value. Those extra functions count toward the structural comparison.
+One register can hold several locals at different times. The decompiler can give a captured value its own local if all paths preserve that binding. In a `for` loop, the loop header and closing instructions can show that each iteration has its own binding. Two callbacks created in the same iteration can then share changes to that local while callbacks from earlier iterations retain their own values.
+
+When a loop or a wide call reuses a closed slot and the binding is uncertain, the output may use a wrapper and an indexed cell to preserve the capture. Those extra functions count toward the structural comparison.
 
 ### Skipped code
 

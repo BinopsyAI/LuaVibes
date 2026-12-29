@@ -198,6 +198,7 @@ def _block_locals(items: list[Statement], lift: Lifter, top: list[str]) -> list[
     if (
         not isolated
         and not lift.folder.published_values
+        and not lift.folder.retained_slots
         and not debug_boundary
         and not lift.folder.register_windows
         and not (

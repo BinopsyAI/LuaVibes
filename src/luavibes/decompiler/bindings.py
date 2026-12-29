@@ -75,6 +75,41 @@ def open_bindings(ssa: SSA) -> tuple[dict[int, int], list[int]]:
     return closes, visible
 
 
+def _iteration(code: list[Instruction], pc: int) -> tuple[int, int, int, int] | None:
+    """For a latch with an adjacent close, return the body, exit and visible slots."""
+    if pc < 2 or pc + 1 >= len(code):
+        return None
+    op = code[pc]
+    classic = op.version == "5.1"
+    if op.name == "FORLOOP":
+        # Through 5.3 the preheader jumps to the latch. In 5.4 and
+        # later it initializes the first iteration or skips the loop.
+        start, after = op.target, pc + 1
+        first, count = op.a + (2 if op.version == "5.5" else 3), 1
+        prep = "FORPREP"
+    elif op.name == ("TFORLOOP" if classic else "TFORCALL"):
+        back = code[pc + 1]
+        if back.name != ("JMP" if classic else "TFORLOOP"):
+            return None
+        start, after = back.target, pc + 2
+        first, count = op.a + (4 if op.version == "5.4" else 3), op.c
+        prep = "TFORPREP" if op.modern else "JMP"
+    else:
+        return None
+    close = code[pc - 1]
+    if close.name != "CLOSE" and not (close.name == "JMP" and close.target == pc):
+        return None
+    if (
+        start is None
+        or not 0 < start < pc
+        or code[start - 1].name != prep
+        or (prep == "FORPREP" and code[start - 1].a != op.a)
+        or code[start - 1].target != pc + int(prep == "FORPREP" and op.modern)
+    ):
+        return None
+    return start, after, first, count
+
+
 def iterator_captures(ssa: SSA, masks: dict[int, int], visible: list[int]) -> set[int]:
     """Recognize a captured iteration variable closed immediately at its latch."""
     cfg = ssa.cfg
@@ -84,37 +119,38 @@ def iterator_captures(ssa: SSA, masks: dict[int, int], visible: list[int]) -> se
             for reg in cfg.effects[pc].reads:
                 captured.setdefault(reg, []).append(pc)
     result = set()
-    for pc, op in enumerate(cfg.code):
-        classic = op.version == "5.1"
-        if op.name != ("TFORLOOP" if classic else "TFORCALL") or pc < 2 or pc + 1 >= len(cfg.code):
+    for pc in range(len(cfg.code)):
+        loop = _iteration(cfg.code, pc)
+        if loop is None:
             continue
-        back = cfg.code[pc + 1]
-        close = cfg.code[pc - 1]
-        if close.name != "CLOSE" and not (close.name == "JMP" and close.target == pc):
-            continue
-        if back.name != ("JMP" if classic else "TFORLOOP") or back.target is None:
-            continue
-        start = back.target
-        if (
-            not 0 < start < pc
-            or cfg.code[start - 1].name != ("TFORPREP" if op.modern else "JMP")
-            or cfg.code[start - 1].target != pc
-        ):
-            continue
-        first = op.a + (4 if op.version == "5.4" else 3)
-        for reg in range(first, first + op.c):
+        start, after, first, count = loop
+        for reg in range(first, first + count):
             sites = captured.get(reg)
-            if not sites or not masks.get(pc - 1, 0) & (1 << reg) or visible[pc] & (1 << reg):
+            if not sites or visible[pc] & (1 << reg):
                 continue
-            if pc + 2 < len(cfg.code) and reg in cfg.blocks[cfg.owner[pc + 2]].live_in:
+            if after < len(cfg.code) and reg in cfg.blocks[cfg.owner[after]].live_in:
                 continue
-            # The iterator supplied this value to every capture. A second
-            # binding, another close path, or a live-out slot needs a cell.
+            # In 5.2 and 5.3 two closing jumps can target the same latch.
+            # The earlier one can be the only reachable close.
+            ends = [at for at, mask in masks.items() if mask & (1 << reg)]
+            if not ends or any(
+                at != pc - 1
+                and not (
+                    start <= at < pc and cfg.code[at].name == "JMP" and cfg.code[at].target == pc
+                )
+                for at in ends
+            ):
+                continue
+            # Every capture must see a value supplied by this loop.
             owner = ssa.writes[pc].get(reg)
-            if (
-                owner is not None
-                and all(start <= k < pc - 1 and ssa.reads[k].get(reg) == owner for k in sites)
-                and not any(mask & (1 << reg) and k != pc - 1 for k, mask in masks.items())
+            if cfg.code[pc].name == "FORLOOP" and cfg.code[pc].modern:
+                phi = ssa.phis.get(start, {}).get(reg)
+                initial = ssa.writes[start - 1].get(reg)
+                if not phi or set(phi.incoming.values()) != {initial, owner}:
+                    continue
+                owner = phi.value
+            if owner is not None and all(
+                start <= k < pc - 1 and ssa.reads[k].get(reg) == owner for k in sites
             ):
                 result.add(reg)
     return result
@@ -487,6 +523,10 @@ def closed_intervals(
     # A loop may update the same cell on every iteration. It must not
     # repeat the declaration: that would require a fresh cell each time.
     repeating = loop_depth(ssa)
+    # A for loop gives its body a fresh lexical scope on every trip.
+    # An initialization in the first block and a close immediately before
+    # the latch can belong to that scope even in a stripped chunk.
+    loop_locals: dict[int, tuple[int, int]] = {}
     captures: dict[int, list[int]] = {}
     closes: list[tuple[int, int]] = []
     for op in cfg.code:
@@ -497,6 +537,18 @@ def closed_intervals(
         level = close_level(op)
         if level >= 0:
             closes.append((op.pc, level))
+            if loop := _iteration(cfg.code, op.pc + 1):
+                head, _, first, count = loop
+                loop_locals[op.pc] = head, first + count
+                # The compiler can close body locals and the iteration
+                # variable with separate instructions before the latch.
+                previous = cfg.code[op.pc - 1]
+                if (
+                    level <= first
+                    and close_level(previous) >= first + count
+                    and (previous.name == "CLOSE" or previous.target == op.pc)
+                ):
+                    loop_locals[op.pc - 1] = head, first + count
     merged: dict[Value, set[Value]] = defaultdict(set)
     for group in ssa.phis.values():
         for phi in group.values():
@@ -522,11 +574,14 @@ def closed_intervals(
             if not value or not value[1]:
                 break
             start = ssa.lifetimes[value][0]
+            if repeating[start] or repeating[end]:
+                loop_body = loop_locals.get(end)
+                if not loop_body or cfg.owner[start] != loop_body[0] or reg < loop_body[1]:
+                    break
+            elif cfg.owner[start] != cfg.owner[pc]:
+                break
             if (
                 not start < pc < end
-                or repeating[start]
-                or repeating[end]
-                or cfg.owner[start] != cfg.owner[pc]
                 or visible[start] & (1 << reg)
                 or (at and start <= ends[at - 1])
                 or ssa.writes[start].get(reg) != value

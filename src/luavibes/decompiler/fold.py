@@ -553,6 +553,39 @@ class Folder:
             and self.ssa.cfg.owner[prev.pc] == self.ssa.cfg.owner[ret.pc]
         )
 
+    def _copied_callee(self, prev: Statement, target: Expr) -> bool:
+        """A call made via a higher scratch slot preserves a separate binding."""
+        cfg = self.ssa.cfg
+        move = cfg.code[target.pc]
+        if (
+            move.name != "MOVE"
+            or move.b != target.reg
+            or move.a != target.reg + 1
+            or prev.last + 1 != move.pc
+            or self.stack_version
+            or self.delayed_method
+            or move.version < "5.1"
+        ):
+            return False
+        producer = cfg.code[prev.pc]
+        if producer.a != target.reg or not (
+            producer.name == "CLOSURE" or (producer.name == "CALL" and producer.c == 2)
+        ):
+            return False
+        copy = self.ssa.writes[move.pc].get(move.a)
+        if not copy or len(uses := self.ssa.uses.get(copy, [])) != 1 or move.pc >= uses[0]:
+            return False
+        # An immediately invoked expression would already occupy the
+        # callee slot. A close elsewhere in the function does not change
+        # the meaning of this copy within a single basic block.
+        call = cfg.code[uses[0]]
+        return (
+            call.name in ("CALL", "TAILCALL")
+            and call.a == move.a
+            and self.ssa.reads[call.pc].get(move.a) == copy
+            and cfg.owner[prev.pc] == cfg.owner[move.pc] == cfg.owner[call.pc]
+        )
+
     def _reserved_slot(self, prev: Statement, target: Expr, consumer: Statement) -> bool:
         """Check whether a single-use operand occupied a local below the expression."""
         cfg = self.ssa.cfg
@@ -592,22 +625,6 @@ class Folder:
             # A copy into a higher slot can establish a new binding.
             # Don't conflate a recycled slot with an earlier lifetime.
             first_value = self.ssa.lifetimes.get((reg, 1))
-            if (
-                producer.name == "CLOSURE"
-                and prev.last + 1 == op.pc
-                and op.a == reg + 1
-                and (copy := self.ssa.writes[op.pc].get(op.a))
-                and len(uses := self.ssa.uses.get(copy, [])) == 1
-                and op.pc < uses[0]
-                and (call := cfg.code[uses[0]]).name in ("CALL", "TAILCALL")
-                and call.a == op.a
-                and self.ssa.reads[call.pc].get(op.a) == copy
-                and cfg.owner[op.pc] == cfg.owner[call.pc]
-            ):
-                # An immediately invoked anonymous function would
-                # already occupy the callee slot. The move preserves a
-                # separate binding, even if a loop used it earlier.
-                return True
             return op.a > reg and (
                 prev.rhs[0].kind != "function"
                 or (first_value is not None and first_value[0] >= prev.start)
@@ -1226,7 +1243,10 @@ class Folder:
         if edge in self.guidance.retain:
             self.guidance.record(self.guidance.retain[edge], "retain-binding")
             return False
-        if self.infer_order and self.register_windows and self._reserved_slot(prev, target, s):
+        if self.infer_order and (
+            self._copied_callee(prev, target)
+            or (self.register_windows and self._reserved_slot(prev, target, s))
+        ):
             self.retained_slots.add((prev.pc, s.pc))
             return False
         if self.infer_order and self.register_windows and s.kind == "branch":
