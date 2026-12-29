@@ -119,19 +119,28 @@ class Lifter:
             )
             names.spill = names.params[self.spill_parameter]
         first_capture: dict[int, int] = {}
+        live_captures: set[int] = set()
         after_exit = False
+        dead_resource = False
         for i in self.code:
             dead = ssa.cfg.owner[i.pc] not in ssa.cfg.idom
             if not dead:
+                dead_resource = False
                 after_exit = i.name in RETURNS or (
                     i.name == "JMP" and i.target is not None and i.target <= i.pc
                 )
-            # Lua can leave dead boolean materializers and CLOSE instructions
-            # behind a jump. They do not belong to the preceding branch.
-            # A retained dead region after a return or loop back edge can
-            # itself read these booleans. Keep its complete data flow.
-            if dead and (
-                i.name in ("CLOSE", "TBC") or (i.semantic == "LOADBOOL" and not after_exit)
+            # A jump may leave an unused Boolean materializer behind.
+            # A source block skipped by a forward goto or break can also
+            # contain real Boolean definitions with their own readers.
+            if dead and i.name == "TBC":
+                dead_resource = True
+            if dead and i.name == "CLOSE" and not dead_resource:
+                self.skip.add(i.pc)
+            if (
+                dead
+                and i.semantic == "LOADBOOL"
+                and not after_exit
+                and not any(ssa.uses.get(v) for v in ssa.writes[i.pc].values())
             ):
                 self.skip.add(i.pc)
             if (
@@ -161,6 +170,8 @@ class Lifter:
                             self.reference_bindings.add(names.capture(i.pc, uv.index))
                 for reg in ssa.cfg.effects[i.pc].reads:
                     self.captured.add(reg)
+                    if not dead:
+                        live_captures.add(reg)
                     if not p.stack_version and variant != "luau-ir":
                         first_capture.setdefault(reg, i.pc)
                     source = names.at(i.pc, reg) if p.stack_version else names.capture(i.pc, reg)
@@ -243,7 +254,15 @@ class Lifter:
                 ssa, names, self.reset_slots, visible, capture_names
             )
             separate.update(self.code[pc].a for pc in self.repeat_resources)
-        for reg in sorted(self.captured - separate):
+        # A closure created solely in a skipped block cannot escape
+        # from a live iteration. Boxing its slot would also change the
+        # lifetime of unrelated live bindings in that register.
+        self.inactive_captures = (
+            self.captured - live_captures
+            if version >= "5.1" and not p.stack_version and variant != "luau-ir"
+            else set()
+        )
+        for reg in sorted(self.captured - separate - self.inactive_captures):
             explicit = reg < threshold and all(
                 n in names.scopes and not any(a <= names.scopes[n][0] <= b for a, b in jumps_back)
                 for n in capture_names[reg]

@@ -227,9 +227,13 @@ class Structurer:
         redirects = {}
         redundant = set()
         for head, edges in self.back.items():
-            if len(edges) <= 1 or self.flat[head].pc in self.unreachable:
+            if len(edges) <= 1:
                 continue
             last = edges[-1]
+            if self.flat[head].pc in self.unreachable and any(
+                self.flat[pos].pc not in self.unreachable for pos in range(head + 1, last + 1)
+            ):
+                continue
             latch = self.flat[last]
             if latch.kind != "jump" or latch.body or not self._closed(head + 1, last + 1, head):
                 continue
@@ -359,6 +363,7 @@ class Structurer:
         todo = [start]
         seen: set[int] = set()
         end = start
+        inactive = self.flat[start - 1].pc in self.unreachable
         while todo:
             pos = todo.pop()
             if pos == hi:
@@ -370,6 +375,10 @@ class Structurer:
             if self.budget < 0:
                 raise ReconstructionError("close scope analysis limit exceeded")
             s = self.flat[pos]
+            if inactive and s.pc not in self.unreachable:
+                # A resource in a skipped source block cannot extend
+                # into the live destination of the jump over that block.
+                continue
             if s.kind == "boundary" and self.code[s.pc].a <= reg:
                 # A goto can target a distant CLOSE shared by several scopes.
                 # Its destination need not enclose the code it jumps over.
@@ -500,7 +509,7 @@ class Structurer:
                             s.kind = "raw"
                             s.rhs = (
                                 Expr(
-                                    "raw",
+                                    "unreachable",
                                     f"-- Unreachable transfer at instruction {self._number(s.pc)}",
                                 ),
                             )
@@ -1164,15 +1173,23 @@ class Structurer:
             ):
                 # Both arms can terminate even when the following bytecode
                 # is present. Keep the dead instructions visible.
-                note = f"-- Unreachable code after if (instruction {self._number(stmt.pc)})"
-                result.append(Statement("raw", stmt.pc, rhs=(Expr("raw", note),)))
+                pc = stmt.start if stmt.start in self.unreachable else stmt.pc
+                note = f"-- Unreachable code after if (instruction {self._number(pc)})"
+                result.append(Statement("raw", pc, rhs=(Expr("unreachable", note),)))
             if terminated:
-                if stmt.pc not in self.unreachable or stmt.kind in ("goto", "return", "break"):
+                if (
+                    stmt.pc not in self.unreachable
+                    or stmt.kind in ("goto", "break")
+                    or (stmt.kind == "return" and not stmt.rhs)
+                ):
                     continue
                 # Preserve unreachable source for inspection, leaving the
                 # unconditional transfer in place to guard the dead region.
-                note = f"-- Unreachable code after {result[-1].kind} (instruction {self._number(stmt.pc)})"
-                result.append(Statement("raw", stmt.pc, rhs=(Expr("raw", note),)))
+                pc = stmt.start if stmt.start in self.unreachable else stmt.pc
+                note = (
+                    f"-- Unreachable code after {result[-1].kind} (instruction {self._number(pc)})"
+                )
+                result.append(Statement("raw", pc, rhs=(Expr("unreachable", note),)))
             if stmt.body:
                 stmt.body = self._label(stmt.body, pending)
             if stmt.other:

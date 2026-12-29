@@ -110,6 +110,126 @@ def _refs(values: tuple[Expr, ...]) -> set[str]:
     return {e.text for value in values for e in value.walk() if e.kind in ("reg", "capture")}
 
 
+def _inactive_region(node: Statement, lift: Lifter) -> bool:
+    """A single-entry region may include a complete skipped loop or resource."""
+    cfg = lift.ssa.cfg
+    return all(
+        part.kind not in ("goto", "label", "raw")
+        and 0 <= part.pc < len(cfg.code)
+        and cfg.owner[part.pc] not in cfg.idom
+        for part in node.walk()
+    )
+
+
+def _private_region(region: list[Statement], lift: Lifter, resume: int) -> Statement:
+    """Keep locals belonging to the skipped region inside its do block."""
+    cfg = lift.ssa.cfg
+    entering = cfg.blocks[cfg.owner[resume]].live_in
+    seen: set[str] = set()
+    private: set[str] = set()
+    for part in region:
+        seen.update(_refs(part.rhs))
+        if part.kind == "assign" and len(part.lhs) == len(part.rhs) == 1:
+            slot = part.lhs[0]
+            op = cfg.code[part.pc]
+            scope = lift.names.scopes.get(slot.text)
+            if (
+                slot.kind == "reg"
+                and slot.reg >= lift.p.params
+                and (slot.reg not in lift.captured or slot.reg in lift.inactive_captures)
+                and slot.text not in seen
+                and slot.text not in lift.nil_slots
+                and not (op.name == "MOVE" and op.b > slot.reg)
+                and (scope is None or part.start < scope[0] <= scope[1] <= resume)
+                and slot.reg not in cfg.blocks[cfg.owner[part.pc]].live_in
+                and slot.reg not in entering
+            ):
+                private.add(slot.text)
+                part.local = True
+        seen.update(_refs(part.lhs))
+        for arm in (part.body, part.other):
+            for stmt in arm:
+                for node in stmt.walk():
+                    seen.update(_refs((*node.lhs, *node.rhs)))
+    return Statement(
+        "do", region[0].pc, body=region, locals=private, start=region[0].start, last=region[-1].last
+    )
+
+
+def unreachable_scopes(items: list[Statement], lift: Lifter) -> bool:
+    """Check whether every goto jumps over an isolated dead block."""
+    if lift.spilled or lift.compact or not lift.folder.register_windows:
+        return False
+    pending = [items]
+    jumps = isolated = 0
+    while pending:
+        body = pending.pop()
+        out: list[Statement] = []
+        for s in body:
+            pending.extend(arm for arm in (s.body, s.other) if arm)
+            if s.kind == "goto":
+                jumps += 1
+            if s.kind == "label" and 0 <= s.start < len(lift.code):
+                at = len(out)
+                while at and _inactive_region(out[at - 1], lift):
+                    at -= 1
+                if (
+                    2 <= at < len(out)
+                    and out[at - 1].kind == "raw"
+                    and out[at - 1].rhs[0].kind == "unreachable"
+                    and out[at - 2].kind == "goto"
+                    and out[at - 2].dest == s.dest
+                ):
+                    isolated += 1
+                    out[at:] = [_private_region(out[at:], lift, s.start)]
+            out.append(s)
+        body[:] = out
+    return jumps > 0 and jumps == isolated
+
+
+def jit_skips(items: list[Statement], lift: Lifter) -> None:
+    """Distinguish a LuaJIT forward goto from the two jumps of 'if false'."""
+    if not lift.folder.jit or lift.compact or lift.spilled:
+        return
+    code = lift.code
+    pending = [items]
+    while pending:
+        body = pending.pop()
+        out: list[Statement] = []
+        for i, s in enumerate(body):
+            if (
+                s.kind == "if"
+                and not s.other
+                and s.rhs == (Expr("literal", "false"),)
+                and len(s.body) > 1
+                and s.body[0].kind == "raw"
+                and s.body[0].rhs[0].kind == "unreachable"
+                and 0 <= s.pc == s.start == s.last
+                and code[s.pc].name == "JMP"
+                and (s.pc == 0 or code[s.pc - 1].name != "JMP")
+                and i + 1 < len(body)
+                and 0 <= (dest := body[i + 1].start) < len(code)
+                and code[s.pc].target == dest
+                and all(_inactive_region(part, lift) for part in s.body[1:])
+                # A skipped Boolean load can belong to a value-producing
+                # short circuit. Require an actual source operation.
+                and any(part.kind in ("call", "return") for part in s.body[1:])
+            ):
+                label = lift.p.native_pcs[dest] + 1
+                out.extend(
+                    (
+                        Statement("goto", s.pc, dest=label),
+                        s.body[0],
+                        _private_region(s.body[1:], lift, dest),
+                        Statement("label", dest, dest=label),
+                    )
+                )
+            else:
+                pending.extend(arm for arm in (s.body, s.other) if arm)
+                out.append(s)
+        body[:] = out
+
+
 def private_tables(items: list[Statement], lift: Lifter) -> None:
     """End a temporary table's lifetime at its only store into another table."""
     if not lift.folder.register_windows or lift.spilled or lift.compact:
@@ -396,6 +516,17 @@ def _resources(items: list[Statement], lift: Lifter) -> None:
                 elif not direct and terminal and s.body[-1].kind == "return":
                     result.extend(s.body)
                     continue
+            if (
+                s.kind == "do"
+                and s.latch is None
+                and len(s.body) == 1
+                and s.body[0].kind == "do"
+                and s.body[0].latch is not None
+                and s.pc >= 0
+                and lift.ssa.cfg.owner[s.pc] not in lift.ssa.cfg.idom
+            ):
+                # The resource block now owns the only initializer.
+                s = s.body[0]
             result.append(s)
         body[:] = result
 

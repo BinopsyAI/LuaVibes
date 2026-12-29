@@ -150,6 +150,11 @@ class Names:
                 definition = ssa.writes[pc].get(reg)
                 if definition is not None:
                     by_root.setdefault(root(definition), name)
+                if (
+                    ssa.cfg.owner[pc] not in ssa.cfg.idom
+                    and (ref := ssa.reads[pc].get(reg)) is not None
+                ):
+                    by_root.setdefault(root(ref), name)
         self.values = {
             v: by_root[root(v)] for v in (*ssa.lifetimes, *parent, *by_root) if root(v) in by_root
         }

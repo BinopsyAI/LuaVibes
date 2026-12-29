@@ -200,7 +200,10 @@ class LineMap:
         start, last = s.start, s.last
         if pc < 0 and role in ("if", "break"):
             role = "guard"
-        if role in ("delimiter", "raw", "do", "repeat"):
+        if role == "raw" and s.rhs[0].kind == "unreachable":
+            role = "unreachable"
+            start = last = pc
+        elif role in ("delimiter", "raw", "do", "repeat"):
             pc = -1
         elif role in ("end", "until"):
             if s.latch is None:
@@ -217,7 +220,20 @@ class LineMap:
         elif role in ("goto", "break"):
             # A conditional transfer uses the JMP paired with its predicate.
             # A Lua 5.5 iterator break can also own the preceding CLOSE.
-            if not (
+            code = self.lift.code
+            if (
+                pc == last
+                and 2 <= pc < len(code)
+                and code[pc].version == "5.5"
+                and code[pc].name == "JMP"
+                and code[pc - 1].name == "CLOSE"
+                and code[pc - 2].name == "JMP"
+                and code[pc - 2].target == pc + 1
+                and self.lift.ssa.cfg.owner[pc - 1] == self.lift.ssa.cfg.owner[pc]
+            ):
+                # The other arm skips both the close and the transfer.
+                start = pc - 1
+            elif not (
                 role == "break"
                 and pc == last
                 and 0 <= start == pc - 1

@@ -162,7 +162,7 @@ class Folder:
             and ssa.cfg.code
             and ssa.cfg.code[0].version in ("5.2", "5.3", "5.4", "5.5")
             and not any(
-                op.name == "TBC"
+                (op.name == "TBC" and ssa.cfg.owner[op.pc] in ssa.cfg.idom)
                 or (
                     op.name == "CLOSE"
                     and ssa.cfg.owner[op.pc] in ssa.cfg.idom
@@ -172,7 +172,12 @@ class Folder:
                         and (not visible or not (visible[op.pc] >> op.a))
                     )
                 )
-                or (op.name == "JMP" and op.version in ("5.2", "5.3") and op.a)
+                or (
+                    op.name == "JMP"
+                    and op.version in ("5.2", "5.3")
+                    and op.a
+                    and ssa.cfg.owner[op.pc] in ssa.cfg.idom
+                )
                 for op in ssa.cfg.code
             )
         )
@@ -254,22 +259,6 @@ class Folder:
 
     def _single_use(self, prev: Statement, reg: int, target: Expr) -> bool:
         value = self.ssa.writes[prev.pc].get(reg)
-        if value is None and self.paired_tests and prev.pc >= 0 and target.pc == prev.pc + 1:
-            # Dead tails are kept for inspection and have no SSA values.
-            # A private no-argument tail call has exactly one possible
-            # source for its callee in this two-instruction block.
-            cfg = self.ssa.cfg
-            read, call = cfg.code[prev.pc], cfg.code[target.pc]
-            return (
-                target.kind == "reg"
-                and read.name in ("GETUPVAL", "GETGLOBAL")
-                and call.name == "TAILCALL"
-                and call.b == 1
-                and read.a == call.a == reg
-                and target.pc not in self.targets
-                and cfg.owner[prev.pc] == cfg.owner[target.pc]
-                and cfg.owner[prev.pc] not in cfg.idom
-            )
         # A capture is a binding, not a replaceable expression in the child.
         # Its displayed name can differ from the slot name after spilling.
         if target.kind != "reg" or value is None or target.pc < 0:
@@ -921,6 +910,23 @@ class Folder:
             nxt = cfg.code[pc]
             if (
                 pc == op.pc + 1
+                and nxt.name == "JMP"
+                and (dest := nxt.target) is not None
+                and pc + 1 < dest < len(cfg.code)
+                and cfg.owner[pc + 1] not in cfg.idom
+                and cfg.idom.get(dest) == cfg.owner[pc]
+                and not any(cfg.owner[t] in cfg.idom for t in range(pc + 1, dest))
+            ):
+                # A source goto can skip a complete dead block. Only
+                # the first live expression tells us whether the
+                # published value is still held in a local.
+                return (
+                    cfg.code[dest].a == reg + 1
+                    and self.starts_above(reg, dest)
+                    and reg + 1 in self.ssa.writes[dest]
+                )
+            if (
+                pc == op.pc + 1
                 and (nxt.name == "TEST" or nxt.semantic in COMPARE)
                 and all(r < reg for r in cfg.effects[pc].reads)
                 and pc + 2 < len(cfg.code)
@@ -1217,15 +1223,30 @@ class Folder:
             return False
         literal_operation = False
         if value.kind == "literal":
+            # PUC-Lua still emits a test for 'if false' and 'if nil'.
+            # A following expression starting at that slot distinguishes
+            # the scratch value from a named flag below the arm's frame.
+            test_literal = (
+                s.kind == "branch"
+                and self.register_windows
+                and not self.jit
+                and value.text in ("false", "nil")
+                and prev.start == prev.pc == target.pc - 1
+                and self.ssa.cfg.code[target.pc].name == "TEST"
+                # An earlier predicate can jump to the alternative of
+                # a larger operand-valued expression in this same slot.
+                and target.pc + 2 not in self.targets
+                and self.reclaimed(reg, target.pc + 2)
+            )
             # Folding a constant across a test or into a constant-only
             # operation lets the next compiler delete that entire operation.
             # Keep the original register in these cases, especially for
             # floating-point and version-dependent arithmetic.
-            if s.kind == "branch" and s.rhs[0] is target:
+            if s.kind == "branch" and s.rhs[0] is target and not test_literal:
                 return False
             for expr in exprs:
                 for part in expr.walk():
-                    if part.kind == "un" and part.args[0] is target:
+                    if part.kind == "un" and part.args[0] is target and not test_literal:
                         return False
                     if (
                         part.kind == "bin"
@@ -2955,9 +2976,7 @@ class Folder:
                 )
                 or self.ssa.reads[ref.pc].get(ref.reg) != phi.value
                 or self.ssa.uses.get(phi.value) != [ref.pc]
-                or not all(
-                    tmp.start < self.ssa.cfg.blocks[p].stop <= store.start for p in phi.incoming
-                )
+                or not self.ssa.private_join(phi, tmp.start, store.start)
             ):
                 return None
         elif store.start in self.targets or not self._single_use(tmp, ref.reg, ref):
@@ -3244,7 +3263,7 @@ class Folder:
                     not phi
                     or self.ssa.reads[pc].get(arg.reg) != phi.value
                     or self.ssa.uses.get(phi.value) != [pc]
-                    or not all(part.start < cfg.blocks[src].stop <= after for src in phi.incoming)
+                    or not self.ssa.private_join(phi, part.start, after)
                 ):
                     return
                 merged = True
@@ -3333,7 +3352,7 @@ class Folder:
             not phi
             or self.ssa.reads[target.pc].get(target.reg) != phi.value
             or self.ssa.uses.get(phi.value) != [target.pc]
-            or not all(guard.start < cfg.blocks[pred].stop <= stmt.start for pred in phi.incoming)
+            or not self.ssa.private_join(phi, guard.start, stmt.start)
         ):
             return
         if count := self._saved_method(output, stop, stmt):

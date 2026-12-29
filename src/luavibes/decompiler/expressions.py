@@ -68,7 +68,7 @@ def _private_value(
         and value.text in ("and", "or", "==", "~=", "<", "<=", ">", ">=")
         and ssa.reads[ref.pc].get(ref.reg) == phi.value
         and ssa.uses.get(phi.value) == [ref.pc]
-        and all(part.start < ssa.cfg.blocks[b].stop <= end for b in phi.incoming)
+        and ssa.private_join(phi, part.start, end)
     )
 
 

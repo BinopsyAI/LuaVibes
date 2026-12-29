@@ -49,6 +49,53 @@ def test_ssa_diagnostics(fixtures: Path) -> None:
     assert all(token in text for token in ["idom=", "live_out=", "lifetimes", "phi(", "main.0"])
 
 
+def test_retained_blocks_do_not_feed_live_ssa() -> None:
+    ops = {name: k for k, (name, _) in TABLES["5.3"].entries.items()}
+
+    def ins(name: str, a: int, bx: int) -> int:
+        return ops[name] | (a << 6) | (bx << 14)
+
+    p = Prototype(None, 0, 0, 1, 0, 3, constants=[41, 99])
+    p.code = [
+        ins("LOADK", 1, 0),
+        ins("JMP", 0, 131071 + 4),
+        ins("MOVE", 1, 0),
+        ins("LOADK", 2, 1),
+        ins("MOVE", 1, 2 << 9),
+        ins("JMP", 0, 131071),
+        ins("RETURN", 1, 2 << 9),
+    ]
+    live = analyze(p, "5.3")
+    recovered = analyze(p, "5.3", inactive=True)
+    assert recovered.cfg == live.cfg
+    assert not live.reads[2] and not live.writes[3]
+    assert recovered.reads[2][0] != (0, 0)
+    assert recovered.reads[4][2] == recovered.writes[3][2]
+    assert recovered.reads[6] == live.reads[6] == {1: live.writes[0][1]}
+    assert recovered.constants == live.constants == {live.writes[0][1]: 41}
+    for value, users in live.uses.items():
+        assert recovered.uses[value] == users
+        assert recovered.lifetimes[value] == live.lifetimes[value]
+
+
+def test_retained_loop_has_a_separate_unknown_entry() -> None:
+    ops = {name: k for k, (name, _) in TABLES["5.3"].entries.items()}
+    p = Prototype(None, 0, 0, 1, 0, 2, constants=[3])
+    p.code = [
+        ops["RETURN"] | (2 << 23),
+        ops["MOVE"] | (1 << 6),
+        ops["LOADK"],
+        ops["JMP"] | ((131071 - 3) << 14),
+    ]
+    ssa = analyze(p, "5.3", inactive=True)
+    phi = ssa.phis[1][0]
+    assert ssa.reads[1][0] == phi.value
+    assert set(phi.incoming) == {-1, 1}
+    assert phi.incoming[-1] != ssa.reads[0][0]
+    assert not ssa.private_join(phi, 0, 4)
+    assert ssa.uses[0, 0] == [0]
+
+
 def test_portable_constant_folding_and_lua_truth() -> None:
     ops = {n: k for k, (n, _) in TABLES["5.3"].entries.items()}
 

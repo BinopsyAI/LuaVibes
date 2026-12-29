@@ -24,10 +24,12 @@ from .names import ChunkNames, Names
 from .result import Diagnostic, LineMap, Origin, Reconstruction, make_map, native
 from .scopes import (
     capture_attributes,
+    jit_skips,
     local_captures,
     ordered_fields,
     private_tables,
     restore_scopes,
+    unreachable_scopes,
 )
 from .simplify import simplify
 from .structure import Structurer, forward_skips, unreachable_guards50
@@ -466,6 +468,11 @@ def _declarations(
     if not jumps:
         private_tables(items, lift)
     _declare_loops(items, lift, jumps, separate)
+    # An isolated dead scope cannot jump over a live declaration.
+    if jumps and unreachable_scopes(items, lift):
+        jumps = False
+    elif not jumps and lift.folder.jit:
+        jit_skips(items, lift)
     top = _declare(
         items,
         set(lift.names.regs) | set(lift.names.scopes) | set(lift.names.field_slots),
@@ -521,17 +528,34 @@ def _close_reused_slots(items: list[Statement], lift: Lifter, top: list[str]) ->
     out: list[Statement] = []
     active: dict[int, int] = {}
     for i, stmt in enumerate(items):
+        consumer = stmt
         if (
             active
-            and stmt.kind in ("assign", "call", "return")
-            and stmt.rhs
-            and (len(stmt.rhs) == 1 or stmt.kind == "return")
-            and stmt.rhs[0].kind in ("call", "method")
-            and stmt.rhs[0].pc >= 0
-            and (op := lift.code[stmt.rhs[0].pc]).name in ("CALL", "TAILCALL")
+            and stmt.kind == "goto"
+            and i + 4 < len(items)
+            and items[i + 1].kind == "raw"
+            and items[i + 1].rhs[0].kind == "unreachable"
+            and items[i + 2].kind == "do"
+            and items[i + 3].kind == "label"
+            and items[i + 3].dest == stmt.dest
+        ):
+            # The next live expression can reclaim a slot just before
+            # the jump. The skipped block has its own private bindings.
+            consumer = items[i + 4]
+        if (
+            active
+            and consumer.kind in ("assign", "call", "return")
+            and consumer.rhs
+            and (len(consumer.rhs) == 1 or consumer.kind == "return")
+            and consumer.rhs[0].kind in ("call", "method")
+            and consumer.rhs[0].pc >= 0
+            and (op := lift.code[consumer.rhs[0].pc]).name in ("CALL", "TAILCALL")
             and op.a in active
-            and (op.a in lift.ssa.writes[stmt.start] or op.a == lift.folder.method_base(stmt.start))
-            and op.a not in lift.ssa.reads[stmt.start]
+            and (
+                op.a in lift.ssa.writes[consumer.start]
+                or op.a == lift.folder.method_base(consumer.start)
+            )
+            and op.a not in lift.ssa.reads[consumer.start]
         ):
             # This is the first reuse of the slot. Even if the proof
             # fails, a later call cannot close the same lifetime.
@@ -560,7 +584,7 @@ def _close_reused_slots(items: list[Statement], lift: Lifter, top: list[str]) ->
             if old and all(
                 v.kind == "reg"
                 and v.reg >= op.a
-                and v.reg not in lift.captured
+                and (v.reg not in lift.captured or v.reg in lift.inactive_captures)
                 and (last.get(v.text, -1) < i or (replacement and v.text in fresh))
                 and (v.text not in lift.names.scopes or lift.names.scopes[v.text][1] == stmt.start)
                 for v in old
@@ -930,7 +954,13 @@ def _reconstruct(
         previous: dict[str, str] | None = None,
     ) -> str:
         path = paths[id(p)]
-        ssa = analyze(p, version, table, header=chunk.header)
+        ssa = analyze(
+            p,
+            version,
+            table,
+            header=chunk.header,
+            inactive=version >= "5.1" and not original.is_luau and not p.stack_version,
+        )
         # A nested local may shadow an unrelated local, but never one
         # referenced as an upvalue or a 5.1 bare global.
         bound_names = {name.partition("[")[0] for name in bindings}
@@ -1133,7 +1163,7 @@ def _reconstruct(
                 line = str(p.lines[i.pc]) if p.lines else "-"
                 lines.append(f"-- {i.pc + 1:4} [{line}] {i.name} {operands(i)}".rstrip())
         flag = None
-        if version <= "5.1" and struct.labels:
+        if version <= "5.1" and not original.is_jit and struct.labels:
             _redirect_continues(items, len(flat) + 1)
             for s in (stmt for item in items for stmt in item.walk()):
                 if (

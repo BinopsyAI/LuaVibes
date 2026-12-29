@@ -68,6 +68,9 @@ def _exact(compiler: Compiler, text: str) -> str:
         "if a then local saved=mod.build({x=a.kind and f() or g()}); target=saved else other() end",
         "if a then local saved=mod.build({x=a.kind and f() or g()}); "
         "target=saved; show(saved) else other() end",
+        "if false then value(1) end; return value(10)",
+        "if nil then value(1) end; return value(10)",
+        "local flag=false; if flag then value(1) end; return value(10)",
         "local t=a; t[b+0]=(b==1 and 'x' or 'y'); t[b+1]=c; return t",
         "local x,y; x=nil; y=nil; use(x,y); return x,y",
         "local x; x=nil; use(x); return x",

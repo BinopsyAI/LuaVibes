@@ -1029,9 +1029,8 @@ def _disabled(items: list[Statement], counts: Counter[int], dead: frozenset[int]
             out.append(jump)
             continue
         disabled = items[start:at]
-        # The target may belong to an outer block. Retain that transfer
-        # and its label, but never turn the dead suffix into a live branch
-        # merely because a synthetic skip flag has an unknown value.
+        # A shared target can belong to an outer block. LuaJIT supports
+        # goto, so keep the transfer and the original lexical bindings.
         if (
             at < len(items)
             and items[at].kind == "label"
@@ -1041,6 +1040,19 @@ def _disabled(items: list[Statement], counts: Counter[int], dead: frozenset[int]
             at += 1
         else:
             out.append(jump)
+            # A lone Boolean load can be part of a compiler-generated
+            # pair. Keep it grouped until the value join is resolved.
+            if not all(
+                s.kind == "raw"
+                or (
+                    _assignment(s)
+                    and s.rhs[0].kind == "literal"
+                    and s.rhs[0].text in ("true", "false")
+                )
+                for s in disabled
+            ):
+                out.extend(disabled)
+                continue
         out.append(
             Statement(
                 "if", jump.pc, rhs=(Expr("literal", "false"),), body=disabled, start=jump.start
