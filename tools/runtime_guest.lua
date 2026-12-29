@@ -117,6 +117,7 @@ local function watch(name, t)
   local original={}
   for k,v in next,t do original[k]=v end
   watched[#watched+1]={name=name,live=t,original=original}
+  return original
 end
 local function note(event, ...)
   if events.n>=256 then error(unsupported,0) end
@@ -130,13 +131,16 @@ local function proxy()
   local id="p"..next_proxy
   local object, fields, written={},{},{}
   watch(id,object)
-  watch(id..".fields",fields)
+  local initial=watch(id..".fields",fields)
   mocks[object]=id
   return setmetatable(object,{
     __index=function(_,key)
       note(id..".read",key)
       if not written[key] then
+        -- Reading a generated field already has a trace entry. Its
+        -- initial value is not a write from the tested function.
         fields[key]=proxy()
+        initial[key]=fields[key]
         written[key]=true
       end
       return fields[key]
@@ -181,7 +185,7 @@ local function callback(kind,results)
   mocks[invoke]=name
   return invoke
 end
-local retained = {n=0}
+local retained, duplicate_key = {n=0}, false
 local function take(depth)
   assert(depth < 10)
   local token = assert(read("*l"))
@@ -211,11 +215,15 @@ local function take(depth)
   if tag == "m" then
     local n = assert(tonumber(data))
     assert(n>=0 and n<=256)
-    local t = {}
+    local t, keys = {}, {}
     retained.n = retained.n+1
     retained[retained.n] = t
     for i=1,n do
       local key = take(depth+1)
+      -- Two distinct integer spellings can round to the same key on
+      -- a single-precision VM. Detect this even after an initial nil.
+      if keys[key] then duplicate_key=true end
+      keys[key]=true
       t[key] = take(depth+1)
     end
     return t
@@ -287,8 +295,8 @@ local suppressed = {
   getmetatable=true, setmetatable=true, getfenv=true, setfenv=true, _G=true,
 }
 local published, assigned={},{}
+local initial=watch("published",published)
 if dependency then
-  watch("published",published)
   local imports={}
   allowed.require=function(key)
     if type(key)~="string" or suppressed[key] then return deny() end
@@ -306,7 +314,16 @@ local function snapshot(outcome)
   local rows={}
   if outcome then rows[1]=outcome end
   rows[#rows+1]=args
-  if retained.n>0 then rows[#rows+1]=retained end
+  if retained.n>2048 then error(unsupported,0) end
+  if retained.n>256 then
+    -- Preserve references after a callee detaches an input table. Keep
+    -- the slices in one encode pass so aliases work across boundaries.
+    for first=1,retained.n,256 do
+      local part={n=math.min(256,retained.n-first+1)}
+      for i=1,part.n do part[i]=retained[first+i-1] end
+      rows[#rows+1]=part
+    end
+  elseif retained.n>0 then rows[#rows+1]=retained end
   if events.n>0 then rows[#rows+1]=events end
   local edits={n=1,"writes"}
   for _,item in ipairs(watched) do
@@ -326,7 +343,12 @@ local function snapshot(outcome)
     end
     table.sort(keys)
     for _,key in ipairs(keys) do
-      if edits.n+3>256 then error(unsupported,0) end
+      if edits.n+3>256 then
+        -- Group complete edits into bounded rows. The total graph and
+        -- response limits still apply to the entire observation.
+        rows[#rows+1]=edits
+        edits={n=1,"writes"}
+      end
       local k=order[key]
       edits[edits.n+1]=item.name
       edits[edits.n+2]=k
@@ -344,6 +366,7 @@ setmetatable(env,{
     if not dependency or suppressed[k] then return deny() end
     note("lookup",k)
     published[k]=proxy()
+    initial[k]=published[k]
     assigned[k]=true
     return published[k]
   end,
@@ -400,6 +423,7 @@ local function line_event(event, line)
 end
 local phase,steps="load",{}
 local function run()
+  if duplicate_key then error(unsupported,0) end
   hook(limit,"",50000)
   local f=build()
   -- Serialize the whole text chunk before running any of its code.

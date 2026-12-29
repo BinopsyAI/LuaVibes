@@ -69,11 +69,29 @@ class Returns:
     values: tuple[Any, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class KeyedTable:
+    """Ordered Lua assignments. Boolean and numeric keys stay distinct."""
+
+    entries: tuple[tuple[Any, Any], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class TableRef:
+    """One-based reference to an input table already entered in this vector."""
+
+    index: int
+
+
 def value(v: Any, depth: int = 0, seen: dict[int, int] | None = None) -> bytes:
     if depth >= 9:
         raise ValueError("test input too deep")
     if isinstance(v, Input):
         return v.value.encode("ascii") + b"\n"
+    if isinstance(v, TableRef):
+        if seen is None or type(v.index) is not int or not 1 <= v.index <= len(seen):
+            raise ValueError("table reference must identify a current or previous input table")
+        return f"r{v.index}\n".encode("ascii")
     if isinstance(v, Returns):
         if len(v.values) > 64:
             raise ValueError("too many synthetic callback results")
@@ -97,15 +115,25 @@ def value(v: Any, depth: int = 0, seen: dict[int, int] | None = None) -> bytes:
         v = v.encode("utf8")
     if isinstance(v, bytes) and len(v) <= 8192:
         return b"s" + v.hex().encode("ascii") + b"\n"
-    if isinstance(v, (list, dict)) and len(v) <= 256:
+    if isinstance(v, (list, dict, KeyedTable)):
+        count = len(v.entries if isinstance(v, KeyedTable) else v)
+        if count > 256:
+            raise ValueError("too many input table entries")
         if seen is None:
             seen = {}
         if id(v) in seen:
             return f"r{seen[id(v)]}\n".encode("ascii")
         seen[id(v)] = len(seen) + 1
-        buf = bytearray(f"m{len(v)}\n".encode("ascii"))
+        buf = bytearray(f"m{count}\n".encode("ascii"))
         keys = set()
-        for k, item in v.items() if isinstance(v, dict) else enumerate(v, 1):
+        entries = (
+            v.entries
+            if isinstance(v, KeyedTable)
+            else v.items()
+            if isinstance(v, dict)
+            else enumerate(v, 1)
+        )
+        for k, item in entries:
             if not isinstance(k, (bytes, str, int, bool)):
                 raise ValueError("unsupported input key")
             key = value(k, depth + 1, seen)

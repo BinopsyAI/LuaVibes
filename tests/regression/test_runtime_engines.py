@@ -158,7 +158,7 @@ def test_verify_selects_single_precision_compiler(
     monkeypatch.setenv("LUAVIBES_COMPILER_ROOT", str(engines.ARTIFACTS.parent))
     result = verify(lnum_float_chunk, reconstruct(lnum_float_chunk))
     assert result.status == "exact"
-    assert result.compiler == str(engines.compiler_path("lnum32-float"))
+    assert result.compiler == str(engines.compiler_path("lnum32-float").resolve())
     assert profile(lnum_float_chunk) == "Lua 5.1 lnum32 float32/i32"
 
 

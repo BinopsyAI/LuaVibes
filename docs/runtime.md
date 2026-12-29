@@ -59,6 +59,23 @@ The input file is a JSON array of 1 to 4,096 test vectors. A vector can be an ar
 
 The chunk and JSON files each have a 16 MiB limit. A vector allows 64 arguments, 255 captures, 8,192 bytes per string and 256 entries per input table. The encoded program and arguments must fit in 1 MiB per side. The paired plan can use 64 MiB before replay. Split a larger plan across files. The runner sizes each batch so even full 256 KiB replies plus framing fit its output budget.
 
+To specify sparse keys, mixed types or an exact assignment order, use `{"$table":[[key,value],...]}`. Each key must be an integer, Boolean, string or `$bytes` value. Duplicate encoded keys are rejected. If two distinct keys round to the same number on the selected interpreter, the vector is unsupported. Assignment order does not determine the traversal order of `pairs`. This also lets you represent a table that contains a literal member named `$input`.
+
+Use `{"$ref":1}` to pass the same table again. Tables are numbered from 1 in depth-first order as the runner reads arguments, then captures. An ordinary array, an ordinary object or a `$table` value gets its number before its children. A callback's return list does not count as a table, but tables inside it do. References cannot point forward or into another vector.
+
+In this example the two arguments are the same table. Its `self` field points back to it. Numeric key `1` and Boolean key `true` have different values.
+
+```json
+[
+  {
+    "args": [
+      {"$table": [[1, "first"], [true, "yes"], [4, "fourth"], ["self", {"$ref": 1}]]},
+      {"$ref": 1}
+    ]
+  }
+]
+```
+
 For a function with one captured value, the following input calls it twice in the same Lua state. A separate process starts each new vector and each side of the comparison.
 
 ```json
@@ -123,7 +140,7 @@ Line hooks provide a lower bound on execution. A test and its following jump can
 The [validation setup](validation.md) covers the pinned compiler builds used by the regression fixtures. In that checkout, prepare the additional guest profiles and opt in to the live tests.
 
 ```sh
-python tools/check_runtime.py prepare --fetch lua51 lua54 lua55 lnum64 luajit-fr1
+python tools/check_runtime.py prepare --fetch lua51 lua54 lua55 lnum64 lnum32-float luajit-fr1
 LUAVIBES_TEST_KVM=1 python -m pytest -q tests/regression/test_runtime_*.py
 ```
 

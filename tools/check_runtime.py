@@ -26,8 +26,10 @@ sys.path.insert(0, str(ROOT / "src"))
 from runtime_compare import (
     SUBSTITUTES,
     Input,
+    KeyedTable,
     Pair,
     Returns,
+    TableRef,
     compare,
     execute_pairs,
     failure_steps,
@@ -82,6 +84,25 @@ def _object(fields: list[tuple[str, Any]]) -> Any:
         if not isinstance(obj["$bytes"], str):
             raise ValueError("expected a hexadecimal byte string")
         return bytes.fromhex(obj["$bytes"])
+    if set(obj) == {"$ref"}:
+        ordinal = obj["$ref"]
+        if type(ordinal) is not int or ordinal < 1:
+            raise ValueError("expected a positive table reference")
+        return TableRef(ordinal)
+    if set(obj) == {"$table"}:
+        entries = obj["$table"]
+        if (
+            not isinstance(entries, list)
+            or len(entries) > 256
+            or not all(
+                isinstance(item, list)
+                and len(item) == 2
+                and isinstance(item[0], (str, bytes, int, bool))
+                for item in entries
+            )
+        ):
+            raise ValueError("expected up to 256 pairs of a scalar key and a value")
+        return KeyedTable(tuple((k, v) for k, v in entries))
     if set(obj) == {"$returns"}:
         values = obj["$returns"]
         if not isinstance(values, list) or len(values) > 64:
