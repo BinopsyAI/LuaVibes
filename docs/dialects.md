@@ -59,7 +59,7 @@ PUC-Lua custom opcode tables and `--lua-version` overrides do not apply to LuaJI
 
 ## Historical LuaJIT writers
 
-LuaJIT 2.1 dumps share a version marker across several table encodings. A constructor such as `{a=1, zz=f(2), foo=3}` can place the constants in a `TDUP` template and write `zz` with `TSETS`. A [change to the LuaJIT writer](https://github.com/LuaJIT/LuaJIT/commit/9cdd5a9479d2265f42dfefc17d068174969bbcff) retained nil-valued key reservations that earlier writers could omit. An otherwise identical program can therefore get a structural grade.
+LuaJIT 2.0 and 2.1 have separate dump revisions. Within each revision the writer can serialize a table in several ways. A constructor such as `{a=1, zz=f(2), foo=3}` can place the constants in a `TDUP` template and write `zz` with `TSETS`. A [change to the LuaJIT writer](https://github.com/LuaJIT/LuaJIT/commit/9cdd5a9479d2265f42dfefc17d068174969bbcff) retained nil-valued key reservations that earlier writers could omit. An otherwise identical program can therefore get a structural grade.
 
 On Linux x86-64, run these commands from a trusted checkout.
 
@@ -69,13 +69,27 @@ luavibes --verify-jit-history --verify-report comparison.json \
   tests/fixtures/dialects/luajit-fr1-debug.luac -o recovered.lua
 ```
 
-The builder checks the source archive digests and builds both FR1 and FR2 for each optional writer. Add `--offline` to use cached archives. The references stay in `.cache/dialects`. The [pinned revisions and flags](../src/luavibes/jit/profiles.py) are part of the source distribution.
+The builder checks the source archive digests. It builds FR1 for LuaJIT 2.0 and both FR1 and FR2 for the two LuaJIT 2.1 references. Add `--offline` to use cached archives. The references stay in `.cache/dialects`. The [pinned revisions and flags](../src/luavibes/jit/profiles.py) are part of the source distribution.
 
 | Reference | What the comparison checks |
 |---|---|
 | Default compiler | The normal `--verify` result, including exact template storage and pair order |
-| [January 2024](https://github.com/LuaJIT/LuaJIT/tree/5e5d542c9970c4e55235930e7f9b7b9b4e022531/src) | Deterministically sorted output from before the reservation change |
+| [2.0, January 2024](https://github.com/LuaJIT/LuaJIT/tree/14987af80ab583514f19ef36d1023655324fc757/src) | Revision 1 before the writer saved nil-valued hash reservations |
+| [2.1, January 2024](https://github.com/LuaJIT/LuaJIT/tree/5e5d542c9970c4e55235930e7f9b7b9b4e022531/src) | Deterministically sorted output from before the reservation change |
 | [2.1.0-beta3](https://github.com/LuaJIT/LuaJIT/tree/8271c643c21d1b2f344e339f559f2de6f3663191/src) | Earlier output in physical table order |
+
+The [Lua 5.1 rules for length](https://www.lua.org/manual/5.1/manual.html#2.5.5) allow multiple borders when an array contains holes. A table compiled directly from recovered source can have different spare capacity from a template reloaded from disk. This can change the number of values returned by `unpack(t)`, even after an exact recompile. Use [runtime comparisons](runtime.md#comparing-source-and-reloaded-bytecode) to exercise both cases.
+
+LuaVibes applies the following adjustments only when the template and register stores establish the relevant layout. Each diagnostic records the native `TDUP` position.
+
+| Diagnostic | What changed in the recovered source |
+|---|---|
+| `serialized-array-border` | Compile-time placeholders followed by keyed nils avoid spare hash storage in a growing sparse array. |
+| `open-template-border` | A keyed nil reserves space before a final expanding call or vararg. The final expression stays open. |
+| `closed-template-border` | Explicit numeric keys keep later single-valued fields outside the template's initial array. |
+| `iterated-template` | An empty revision-1 template and ordered field writes preserve the initial hash layout for a table traversed with `pairs`. |
+
+Explicit writes can change constant-pool indexes and instruction operands. Lua leaves [key traversal order](https://www.lua.org/manual/5.1/manual.html#pdf-next) unspecified. The recovered order can still vary across interpreters or runs. LuaVibes compares the actual recompiled fields and reports any difference.
 
 For a little-endian 2.1 dump with unsorted string keys and no reserved nil keys, LuaVibes models the older table's growth and collision handling. It checks complete key sequences before moving literal pairs. Repeated writes to a named field share a reservation and keep each expression in evaluation order. A `template-order` diagnostic identifies inferred placement. This evidence cannot identify the original writer or uniquely recover source field order.
 

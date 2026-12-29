@@ -18,6 +18,7 @@ from .ast import Expr, Statement, render
 from .expressions import recover_values
 from .hints import NameHint, suggestions, surviving_slots
 from .iterators import iterator_aliases, restore_initializers
+from .jit_borders import preserve_iterated_hashes, preserve_sparse_tables
 from .jit_layout import ERASED_VALUE
 from .jit_order import LegacyOrder, physical_order
 from .lift import Lifter
@@ -1256,6 +1257,51 @@ def _reconstruct(
                     )
         if lift.shared_definitions:
             items[:0] = lift.shared_definitions
+        sparse_tables, open_templates, closed_templates = preserve_sparse_tables(lift.folder, items)
+        for pc in sorted(preserve_iterated_hashes(lift.folder, items)):
+            issues.append(
+                Diagnostic(
+                    "iterated-template",
+                    "emitted separate writes to restore the empty hash part of a table "
+                    "used by pairs. Iteration order can depend on the runtime",
+                    origin_path,
+                    native(p, pc) + 1,
+                    "info",
+                )
+            )
+        for pc in sorted(sparse_tables):
+            issues.append(
+                Diagnostic(
+                    "serialized-array-border",
+                    "used compile-time placeholders and keyed nils to preserve the dumped "
+                    "array storage when a sparse table is extended",
+                    origin_path,
+                    native(p, pc) + 1,
+                    "info",
+                )
+            )
+        for pc in sorted(open_templates):
+            issues.append(
+                Diagnostic(
+                    "open-template-border",
+                    "used a compile-time nil reservation to preserve the dumped array border "
+                    "without closing the open list tail",
+                    origin_path,
+                    native(p, pc) + 1,
+                    "info",
+                )
+            )
+        for pc in sorted(closed_templates):
+            issues.append(
+                Diagnostic(
+                    "closed-template-border",
+                    "used indexed fields to preserve the dumped array border "
+                    "and the original single-value stores",
+                    origin_path,
+                    native(p, pc) + 1,
+                    "info",
+                )
+            )
         lines.extend(render(items, record=mapping.record if mapping else None))
         if mapping:
             frames[path] = mapping.rows

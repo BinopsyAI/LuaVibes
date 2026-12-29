@@ -63,6 +63,25 @@ def _values(start: int, fixed: int, spread: bool) -> str:
     return f"{_range(start, fixed)} + {tail}" if fixed else tail
 
 
+def _facts(
+    p: JitPrototype, i: Op, flags: int, templates: dict[int, dict[str, int | bool]]
+) -> dict[str, Any]:
+    row = effects(p, i, flags)
+    if i.name == "TDUP" and i.d < len(p.objects) and isinstance(obj := p.objects[i.d], Table):
+        # Multiple sites can share a large template. Count its entries once.
+        if i.d not in templates:
+            templates[i.d] = {
+                "array_slots": len(obj.array),
+                "slot_zero_set": bool(obj.array and obj.array[0] is not None),
+                "array_holes": obj.array.count(None)
+                - int(bool(obj.array and obj.array[0] is None)),
+                "hash_entries": len(obj.pairs),
+                "nil_hash_values": sum(value is None for _, value in obj.pairs),
+            }
+        row["template"] = templates[i.d].copy()
+    return row
+
+
 def _description(p: JitPrototype, i: Op, row: dict[str, Any]) -> str:
     from ..disassembler import _registers
 
@@ -102,6 +121,12 @@ def _description(p: JitPrototype, i: Op, row: dict[str, Any]) -> str:
         return f"close upvalues from R{a}, jump to pc {row['target']}"
     if n == "VARG":
         return "varargs to " + _range(a, row["result_count"])
+    if n == "TNEW":
+        alloc = row["allocation"]
+        return (
+            f"write R{a}, allocate {count_label(alloc['array_slots'], 'array slot')}"
+            f" and {count_label(alloc['hash_slots'], 'hash slot')}"
+        )
     if n == "TSETM":
         return f"table R{a - 1}, first index {row['first_index']}, values R{a}..top"
     if "region_end" in row:
@@ -122,7 +147,16 @@ def _description(p: JitPrototype, i: Op, row: dict[str, Any]) -> str:
         elif mode in OBJECTS:
             item = p.objects[index]
             if isinstance(item, Table):
-                text = f"table ({count_label(len(item.array), 'array slot')}, {count_label(len(item.pairs), 'field')})"
+                meta = row["template"]
+                shape = [count_label(meta["array_slots"], "array slot")]
+                if meta["slot_zero_set"]:
+                    shape.append("index 0 set")
+                if meta["array_holes"]:
+                    shape.append(count_label(meta["array_holes"], "hole") + " above index 0")
+                shape.append(count_label(meta["hash_entries"], "hash field"))
+                if meta["nil_hash_values"]:
+                    shape.append(count_label(meta["nil_hash_values"], "nil-valued key"))
+                text = "table (" + ", ".join(shape) + ")"
             elif isinstance(item, bytes):
                 text = string_preview(item)
             else:
@@ -149,8 +183,9 @@ def listing(chunk: Chunk, *, function: str | None = None, children: bool = True)
         if not isinstance(p, JitPrototype):
             raise ChunkError("expected LuaJIT prototype")
         rows = []
+        templates: dict[int, dict[str, int | bool]] = {}
         for i in decode(p, chunk.version):
-            facts = effects(p, i, chunk.header.dump_flags)
+            facts = _facts(p, i, chunk.header.dump_flags, templates)
             rows.append(
                 {
                     "pc": i.pc + 1,
@@ -219,11 +254,12 @@ def disassemble(
                 f"{count_label(len(p.locals), 'local')}, {count_label(len(p.constants), 'number')}, {count_label(len(p.objects), 'GC constant')}",
             ]
         )
+        templates: dict[int, dict[str, int | bool]] = {}
         for i in decode(p, chunk.version):
             if positions is not None:
                 positions[len(lines)] = (path, i.pc)
             line = str(p.lines[i.pc]) if p.lines else "-"
-            comment = _description(p, i, effects(p, i, chunk.header.dump_flags))
+            comment = _description(p, i, _facts(p, i, chunk.header.dump_flags, templates))
             lines.append(
                 (
                     (raw_prefix(chunk, p, i.pc) if raw else "")

@@ -142,6 +142,13 @@ def decode(p: JitPrototype, version: str) -> Iterator[Op]:
         yield Op(pc, word, name, modes(name))
 
 
+def tnew_sizes(operand: int) -> tuple[int, int]:
+    """Decode the VM's initial array capacity (including zero) and hash bits."""
+    array = operand & 0x7FF
+    # The largest 11-bit code is a sentinel for 2,048 positive slots.
+    return (0x801 if array == 0x7FF else array), operand >> 11
+
+
 def check(p: JitPrototype, op: Op) -> None:
     def fail(what: str) -> None:
         raise ChunkError(f"pc {op.pc + 1} {op.name}: invalid {what}")

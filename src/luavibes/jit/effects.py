@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .opcodes import OBJECTS, Op
+from .opcodes import OBJECTS, Op, tnew_sizes
 from .reader import FR2, Child, JitPrototype
 
 
@@ -38,7 +38,12 @@ def effects(p: JitPrototype, i: Op, flags: int) -> dict[str, Any]:
                 for binding in p.children[obj.index].upvalues:
                     if binding.index is not None:
                         (reads if binding.instack else uv).append(binding.index)
-    if n == "CAT":
+    if n == "TNEW":
+        array, bits = tnew_sizes(d)
+        row["allocation"] = dict(
+            array_slots=array, hash_bits=bits, hash_slots=1 << bits if bits else 0
+        )
+    elif n == "CAT":
         reads.extend(range(b, arg + 1))
     elif n == "KNIL":
         writes.extend(range(a, min(d + 1, p.stack)))

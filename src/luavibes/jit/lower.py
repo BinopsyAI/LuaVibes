@@ -14,7 +14,7 @@ from ..chunk.prototype import Chunk, Constant, IteratorInput, Prototype, TableHi
 from ..errors import ReconstructionError
 from ..ir.lowering import RegisterBuilder
 from ..opcodes.tables import TABLES
-from .opcodes import PRIMITIVES, Op, check, decode
+from .opcodes import PRIMITIVES, Op, check, decode, tnew_sizes
 from .reader import BITOPS, FR2, CData, Child, JitPrototype, Table
 
 # These ordinals exist only in the internal lowered IR. Raw 5.1 retains
@@ -163,7 +163,8 @@ class Lowerer(RegisterBuilder[JitPrototype]):
             else:
                 # A mixed allocation may reserve the array just for
                 # key zero. Preserve both fields of the allocation.
-                self.p.jit_tables[len(self.p.code)] = TableHint(d & 2047, hash_bits=d >> 11)
+                capacity, bits = tnew_sizes(d)
+                self.p.jit_tables[len(self.p.code)] = TableHint(capacity, hash_bits=bits)
             self.emit("NEWTABLE", a)
         elif n == "TSETM":
             val = self.value(i)
