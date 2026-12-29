@@ -110,7 +110,7 @@ def _open_template_border(folder: Folder, table: Expr) -> Expr:
     fields = table.args
     if (
         jit is None
-        or len(fields) != 6
+        or len(fields) not in (6, 7)
         or any(field.kind == "pair" or field.expand for field in fields[:-1])
         or not fields[-1].expand
         or fields[-1].kind not in ("call", "method", "vararg")
@@ -126,14 +126,14 @@ def _open_template_border(folder: Folder, table: Expr) -> Expr:
     if (
         (flush.name, flush.a, flush.b) != ("SETLIST", code[table.pc].a, 0)
         or jit.list_offsets.get(tail) != fixed
-        or not _ordered_slot_stores(folder, table, (2, 4, fixed), tail)
+        or not _ordered_slot_stores(folder, table, (2, *range(4, fixed + 1)), tail)
     ):
         return table
-    # A compile-time nil reservation at the last fixed slot makes the
-    # resident constructor grow like the dumped template. It emits no
-    # store and does not advance the list index or close the final expression.
-    reserve = Expr("pair", args=(Expr("literal", str(fixed)), Expr("literal", "nil")))
-    return replace(table, args=(*fields[:-1], reserve, fields[-1]))
+    # With five or six fixed fields, reserving slot five grows the resident
+    # array like the dumped template. Put the reservation *before* the value
+    # it prepares. It emits no store and keeps the final expression open.
+    reserve = Expr("pair", args=(Expr("literal", "5"), Expr("literal", "nil")))
+    return replace(table, args=(*fields[:4], reserve, *fields[4:]))
 
 
 def _closed_template_border(folder: Folder, table: Expr) -> Expr:

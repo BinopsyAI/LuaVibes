@@ -118,7 +118,7 @@ end
     [
         '"left", a, "right", b, p(), (q())',
         '"left", "middle", "right", b, p(), q()',
-        '"left", a, "right", b, p(), a, q()',
+        '"left", a, "right", b, p(), a, b, q()',
         '"left", a, "right", b, p(), named=1, q()',
         '"left", a, "right", b, q()',
     ],
@@ -207,6 +207,49 @@ for vector = 0, 15 do
   end
   assert(trial(original,true,unpack(values,1,4)) ==
     trial(recovered,true,unpack(values,1,4)))
+end
+"""
+    assert execute(runtime(compiler), harness.encode()) == (b"", b"")
+
+
+@pytest.mark.parametrize("extra", ["", ", get(6)"])
+@pytest.mark.parametrize("tail", ["...", "send(...)"])
+def test_reservation_precedes_non_nil_values_and_survives_nil_tails(
+    compiler: Compiler, extra: str, tail: str
+) -> None:
+    source = f"""
+return function(a, b, get, send, ...)
+  return {{1, a, 3, b, get(5){extra}, {tail}}}
+end"""
+    chunk = compiler.compile(source)
+    result = reconstruct(chunk, function="main.0", strict=True)
+    assert result.source.index("[5] = nil") < result.source.index("(5)")
+    assert compare_chunks(chunk, compiler.compile(result.source)).status == "exact"
+    n = 5 + int(bool(extra))
+    harness = f"""
+local original = assert(loadstring(string.dump((function() {source} end)())))
+local restored = (function() {result.source} end)()
+local function check(fn, mask, count)
+  local at = 4
+  local function get(i)
+    assert(i == at + 1)
+    at = i
+    if bit.band(mask, bit.lshift(1, i - 3)) ~= 0 then return i, "discard" end
+  end
+  local function send(...) assert(at == {n}); return ... end
+  local args = {{[1] = false, [3] = 11, [7] = 15}}
+  local t = fn(bit.band(mask, 1) > 0 and 2 or nil, bit.band(mask, 2) > 0 and 4 or nil,
+               get, send, unpack(args, 1, count))
+  assert(at == {n})
+  for i = 5, at do
+    local expected = bit.band(mask, bit.lshift(1, i - 3)) ~= 0 and i or nil
+    assert(t[i] == expected)
+  end
+  for i = 1, count do assert(t[at+i] == args[i]) end
+  return #t
+end
+for mask = 0, 15 do
+  for count = 0, 10 do assert(check(original, mask, count) == check(restored, mask, count)) end
 end
 """
     assert execute(runtime(compiler), harness.encode()) == (b"", b"")
