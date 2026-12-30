@@ -395,7 +395,6 @@ def ordered_fields(items: list[Statement], lift: Lifter) -> None:
                 or op.b < op.rk_base
                 or not 0 <= base.reg == op.a == op.c - 1
                 or op.c in lift.captured
-                or op.a in lift.captured
                 or not (owner := ssa.reads[s.pc].get(op.a))
                 or not owner[1]
                 or ssa.lifetimes[owner][0] not in jit.templates
@@ -405,6 +404,18 @@ def ordered_fields(items: list[Statement], lift: Lifter) -> None:
                 or not s.start <= (at := ssa.lifetimes[value][0]) < s.pc
                 or ssa.cfg.owner[s.start] != ssa.cfg.owner[s.pc]
                 or lift.folder._field_order(replace(s, last=s.pc - 1), s) != "value"
+            ):
+                continue
+            # A later closure can reuse the receiver's physical register.
+            # Keep the earlier TDUP in its own slot only if this table's
+            # lifetime ends before capture and no open cell reaches the store.
+            if op.a in lift.captured and (
+                s.rhs[0].kind != "table"
+                or s.start + 1 != s.pc
+                or at not in jit.templates
+                or ssa.lifetimes[owner][1] >= lift.folder.first_capture.get(op.a, 0)
+                or not lift.folder.visible
+                or lift.folder.visible[s.pc] & (1 << op.a)
             ):
                 continue
             if not label:

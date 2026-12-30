@@ -110,6 +110,8 @@ After an unconditional jump or return, a compiler can retain a block that the pr
 
 Restoring a skipped declaration must preserve the lifetime of live locals on either side. This matters when a closure can still access a slot, a weak table can lose its last strong reference or a jump closes a resource. A Lua 5.5 transfer can cover both the `CLOSE` and its following `JMP` in the source map.
 
+In LuaJIT, the order of objects in the constant pool can show that a child table was created before the compiler recorded its field name. LuaVibes can keep that child in a short-lived `field_value` local before assigning it to its parent. A later closure may reuse the parent's register. The earlier table must be out of use before the capture, and no open capture may reach the assignment.
+
 ## Sparse LuaJIT lists
 
 Consider `{first, nil, nil, tail()}`. LuaJIT can omit the trailing nils from its serialized template while recording the first result index in `TSETM`. The parser may allocate a larger array when it compiles those same fields from source. This can change which valid border the length operator finds on a sparse table. A bytecode comparison alone cannot detect that difference.
