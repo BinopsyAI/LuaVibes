@@ -630,7 +630,20 @@ def _record(folder: Folder, out: list[Statement], store: Statement) -> None:
                 store.lhs, store.rhs = candidate.lhs, candidate.rhs
                 del out[-2:]
                 return
-    if store.lhs[0].kind == "index":
+    # A quoted string with no identifier spelling is still a record key.
+    # Follow the named-field path when the private allocation proves that
+    # at least one more field belongs to this constructor.
+    literal_field = (
+        store.lhs[0].kind == "index"
+        and not folder.jit
+        and (_key(store.lhs[0]) or "").startswith('"')
+        and init.rhs[0].kind == "table"
+        and _table_sizes(alloc)[0] == 0
+        and len(init.rhs[0].args) < _record_minimum(alloc)
+        and store.start not in folder.targets
+        and _allocation(folder, out, base, store.pc) == len(out) - 1
+    )
+    if store.lhs[0].kind == "index" and not literal_field:
         # A computed key can be read before the conditional value.
         # Keep the write in its original position, and only attach it
         # to an allocation that still needs a runtime hash field.

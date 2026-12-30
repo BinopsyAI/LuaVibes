@@ -60,6 +60,47 @@ run()
 """
 
 
+@pytest.mark.parametrize("version", RELEASES)
+@pytest.mark.parametrize("mode", ["debug", "strip"])
+def test_quoted_record_keys_after_short_circuit_fields(version: str, mode: str) -> None:
+    cc = Compiler("target", RELEASES[version][0], mode)
+    body = """
+        local t = {
+          ["first.key"] = {value = fetch(1) or ""},
+          ["second-key"] = {value = fetch(2) or ""},
+          ["end"] = {value = fetch(3)}
+        }
+        return t
+    """
+    original = cc.compile(body)
+    result = reconstruct(original, strict=True)
+    assert compare_chunks(original, cc.compile(result.source)).status == "exact"
+    assert result.source.count('["end"]') == 1
+    assert result.source_map
+    field = next(
+        r
+        for r, line in zip(result.source_map["lines"], result.source.splitlines(), strict=True)
+        if '["end"]' in line
+    )
+    code = listing(original)["functions"][0]["instructions"]
+    assert code[field["end_pc"] - 1]["name"] in ("SETFIELD", "SETTABLE")
+
+
+@pytest.mark.parametrize("version", RELEASES)
+def test_quoted_record_keeps_later_mutations_separate(version: str) -> None:
+    compare(
+        version,
+        """
+        local function fetch(x) print("fetch",x); return x end
+        local t={["a.a"]={v=fetch(1) or ""},["b.b"]={v=fetch(2) or ""}}
+        local alias=t
+        print(alias["c.c"])
+        t["c.c"]={v=fetch(3)}
+        print(alias["c.c"].v)
+        """,
+    )
+
+
 @pytest.mark.parametrize("kind", NATIVE_JIT)
 @pytest.mark.parametrize("source", [METHODS, TABLES], ids=["receiver-order", "mixed-fields"])
 def test_luajit_native_listing_and_trace(kind: str, source: str) -> None:
