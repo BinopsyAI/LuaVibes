@@ -226,7 +226,8 @@
         }
         const ids=[...new Set(words.map(w=>w.target).filter(v=>refsHere.includes(v)))];
         if(!ids.length)continue;
-        element("p","muted",role[0].toUpperCase()+role.slice(1),items);
+        const condition=words.some(w=>w.condition==="generic")?" (generic path only)":"";
+        element("p","muted",role[0].toUpperCase()+role.slice(1)+condition,items);
         chips(items,ids,showRef);
       }
     }
@@ -389,8 +390,12 @@
   function callFields(c){
     const input=c.kind==="builtin"?"fast":c.register===null?"stack":"R"+c.register;
     const target=c.kind==="builtin"?"Builtin "+c.builtin_id:c.target||"Dynamic";
-    const state=c.fallback_pc?"Fallback at "+c.fallback_pc:!c.reachable?"Unreachable":
-      c.definition?"Created at PC "+c.definition:"Unresolved";
+    const facts=[];
+    if(!c.reachable)facts.push("Unreachable");
+    if(c.condition==="generic")facts.push("Generic path only");
+    if(c.fallback_pc)facts.push("Fallback at "+c.fallback_pc);
+    if(c.definition)facts.push("Created at PC "+c.definition);
+    const state=facts.join(" · ")||"Unresolved";
     return [input,target,state];
   }
   function patternView(items){

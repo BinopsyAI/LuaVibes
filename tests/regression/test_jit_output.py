@@ -11,19 +11,25 @@ from pattern_compilers import Compiler
 from validate import execute
 
 from luavibes import (
+    ChunkError,
     assemble,
     assembly,
+    calls,
     compare_chunks,
+    control_flow,
     disassemble,
     functions,
+    graphviz,
     lifetimes,
     listing,
     load,
     reconstruct,
     references,
 )
+from luavibes.inspection.references import call_graph, call_text, reference_text
 from luavibes.inspection.selection import function_text
 from luavibes.jit.lower import lower
+from luavibes.jit.opcodes import NAMES
 from luavibes.literals import literal
 
 
@@ -100,11 +106,52 @@ def test_iterator_register_effects(jit: Compiler, bind: str) -> None:
             for x in refs
         )
     assert {base, base + 1, base - 1} == set(step["writes"])
+    pc = step["pc"]
+    loop = found["ITERL"]
+    assert loop["pc"] == pc + 1
+    assert step["specialized_target"] == loop["target"]
+    assert step["exhausted_pc"] == pc + 2
+    assert step["generic_pc"] == pc + 1
+    expected = {("next-key", loop["target"]), ("exhausted", pc + 2), ("generic", pc + 1)}
+    graph = control_flow(chunk)
+    edges = graph["functions"][0]["edges"]
+    assert {(e["kind"], e["target"]) for e in edges if e["pc"] == pc} == expected
+    assert {e["kind"] for e in edges if e["pc"] == pc + 1} == {"taken", "fallthrough"}
+    assert all(kind in graphviz(graph) for kind, _ in expected)
+    assert {
+        (r["role"], r["target"]) for r in refs if r["pc"] == pc and r["target"].startswith("PC")
+    } == {(kind, f"PC{dest}") for kind, dest in expected}
+    info = calls(chunk)
+    site = next(s for s in info["functions"][0]["sites"] if s["pc"] == pc)
+    assert site["register"] == base - 3 and site["condition"] == "generic"
+    assert "(generic path only)" in call_text(info)
+    assert "(generic path only)" in reference_text(references(chunk))
+    assert "1 generic only" in call_graph(info)
     plain = jit.compile(f"for {bind} in Iterate(t) do fn(k) end")
     ordinary = next(
         i for i in listing(plain)["functions"][0]["instructions"] if i["name"] == "ITERC"
     )
     assert ordinary["a"] - 1 not in ordinary["writes"]
+    assert "generic_pc" not in ordinary
+    assert "(generic path only)" not in call_text(calls(plain))
+
+
+def test_iterator_without_a_specialization_guard(jit: Compiler) -> None:
+    chunk = jit.compile("for k in pairs(t) do fn(k) end")
+    code = listing(chunk)["functions"][0]["instructions"]
+    guard = next(i for i in code if i["name"] == "ISNEXT")
+    pc = guard["target"]
+    names = NAMES[chunk.version]
+    # Leave the displacement intact but remove the operation that can
+    # replace the native step with a call. This altered chunk is never run.
+    chunk.main.code[guard["pc"] - 1] = guard["word"] & ~255 | names.index("JMP")
+    edges = control_flow(chunk)["functions"][0]["edges"]
+    assert {e["kind"] for e in edges if e["pc"] == pc} == {"next-key", "exhausted"}
+    assert all(s["pc"] != pc for s in calls(chunk)["functions"][0]["sites"])
+    chunk.main.code[pc] = code[pc]["word"] & ~255 | names.index("RET0")
+    assert "invalid: ITERN" in disassemble(chunk)
+    with pytest.raises(ChunkError, match="no control-flow model for ITERN"):
+        control_flow(chunk)
 
 
 @pytest.mark.parametrize("key", ["next", "pairs"])

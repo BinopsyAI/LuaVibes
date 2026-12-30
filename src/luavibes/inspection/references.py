@@ -130,7 +130,7 @@ def _call_register(row: Record, version: str) -> tuple[str, int | None] | None:
         "CALLFUNC1",
     ):
         return ("tail" if n in ("CALLT", "CALLMT", "TAILCALL") else "call", row.get("a"))
-    if n in ("ITERC", "ITERN"):
+    if n == "ITERC" or (n == "ITERN" and "generic_pc" in row):
         return "iterator", row["a"] - 3
     if (
         n == "TFORCALL"
@@ -176,12 +176,14 @@ def _references(f: Record, version: str) -> Iterator[Record]:
             yield ref("instantiate", child)
         for b in r.get("bindings", ()):
             yield ref("capture", b["source"], binding_pc=b["pc"], child=b["target"], slot=b["slot"])
-        if r["flow"] in ("jump", "branch", "test", "arithmetic", "tailcall"):
+        if r["flow"] in ("jump", "branch", "test", "arithmetic", "tailcall", "iterator"):
             for relation, target in transfers(r, pc + 1 + int(r.get("aux") is not None)):
                 if relation != "fallthrough":
                     yield ref(relation, f"PC{target}")
         if call := _call_register(r, version):
-            if call[1] is not None:
+            if "generic_pc" in r:
+                yield ref("call", f"R{call[1]}", condition="generic")
+            elif call[1] is not None:
                 yield ref("call", f"R{call[1]}")
             elif call[0] == "builtin":
                 yield ref("call", f"B{r['a']}")
@@ -225,6 +227,8 @@ def reference_text(data: Record) -> str:
             why = f"{r['role']} {r['target']}"
             if r.get("may_close"):
                 why += " (may close)"
+            if r.get("condition") == "generic":
+                why += " (generic path only)"
             if "child" in r:
                 why += f" -> {r['child']}.U{r['slot']}"
                 if r["binding_pc"] != r["pc"]:
@@ -271,6 +275,7 @@ def call_view(data: Record) -> Record:
                             reachable=block["reachable"],
                             target=fact[0] if fact else None,
                             definition=fact[1] if fact else None,
+                            **({"condition": "generic"} if "generic_pc" in row else {}),
                         )
                     )
                 # A closure cannot be identified across arbitrary code that
@@ -312,6 +317,8 @@ def call_text(doc: Record) -> str:
                 label = f"B{site['builtin_id']}"
             if site["fallback_pc"]:
                 label += f" (fallback at PC {site['fallback_pc']})"
+            if site.get("condition") == "generic":
+                label += " (generic path only)"
             if not site["reachable"]:
                 label += " (unreachable)"
             lines.append(f"  {site['pc']:6}  {site['op']:12} {via} -> {label}")
@@ -324,6 +331,7 @@ def call_graph(doc: Record) -> str:
         caller = json.dumps(f["path"])
         lines.append(f"  {caller};")
         unknown = 0
+        generic = 0
         for site in f["sites"]:
             target = site["target"]
             if site["kind"] == "builtin":
@@ -332,9 +340,14 @@ def call_graph(doc: Record) -> str:
                 continue
             if target is None:
                 unknown += 1
+                generic += site.get("condition") == "generic"
             else:
-                lines.append(f'  {caller} -> {json.dumps(target)} [label="pc {site["pc"]}"];')
+                condition = " (generic only)" if site.get("condition") == "generic" else ""
+                lines.append(
+                    f'  {caller} -> {json.dumps(target)} [label="pc {site["pc"]}{condition}"];'
+                )
         if unknown:
-            lines.append(f'  dynamic{pos} [label="{unknown} dynamic",style="dashed"];')
+            suffix = f" ({generic} generic only)" if generic else ""
+            lines.append(f'  dynamic{pos} [label="{unknown} dynamic{suffix}",style="dashed"];')
             lines.append(f"  {caller} -> dynamic{pos} [style=dashed];")
     return "\n".join([*lines, "}"])

@@ -18,6 +18,11 @@ def transfers(row: Record, after: int) -> list[tuple[str, int]]:
         return []
     if flow == "tailcall":
         return [("c-return", row["c_return_pc"])]
+    if flow == "iterator":
+        edges = [("next-key", row["specialized_target"]), ("exhausted", row["exhausted_pc"])]
+        if "generic_pc" in row:
+            edges.append(("generic", row["generic_pc"]))
+        return edges
     if flow == "test":
         return [("execute-next", pc + 1), ("skip-next", pc + 2)]
     if flow == "arithmetic":

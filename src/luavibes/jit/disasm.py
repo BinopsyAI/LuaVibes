@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import asdict
 from typing import Any
 
@@ -82,6 +83,44 @@ def _facts(
     return row
 
 
+def _records(p: JitPrototype, chunk: Chunk) -> Iterator[tuple[Op, dict[str, Any]]]:
+    """Look ahead one word without consuming ITERL on the generic path."""
+    templates: dict[int, dict[str, int | bool]] = {}
+    guards = None
+    stream = decode(p, chunk.version)
+    following = next(stream, None)
+    while following is not None:
+        i = following
+        following = next(stream, None)
+        row = _facts(p, i, chunk.header.dump_flags, templates)
+        if i.name == "ITERN":
+            if (
+                following is None
+                or following.name not in ("ITERL", "IITERL")
+                or following.a != i.a
+                or following.target is None
+                or not 0 <= following.target < len(p.code)
+                or i.pc + 2 >= len(p.code)
+                or i.a < 3
+            ):
+                row["flow"] = "invalid"
+            else:
+                # ISNEXT can rewrite ITERN to ITERC. The original specialized
+                # operation skips ITERL and uses the displacement stored in it.
+                if guards is None:
+                    guards = {
+                        (g.target, g.a) for g in decode(p, chunk.version) if g.name == "ISNEXT"
+                    }
+                row.update(
+                    flow="iterator",
+                    specialized_target=following.target + 1,
+                    exhausted_pc=i.pc + 3,
+                )
+                if (i.pc, i.a) in guards:
+                    row["generic_pc"] = following.pc + 1
+        yield i, row
+
+
 def _description(p: JitPrototype, i: Op, row: dict[str, Any]) -> str:
     from ..disassembler import _registers
 
@@ -107,11 +146,18 @@ def _description(p: JitPrototype, i: Op, row: dict[str, Any]) -> str:
             f"on success initialize R{a - 1}, otherwise use generic iteration"
         )
     if n in ("ITERC", "ITERN"):
+        if row["flow"] == "invalid":
+            return "invalid: ITERN requires a matching loop word and valid continuations"
         text = f"iterator R{a - 3}, args R{a - 2}, R{a - 1}, results " + _range(
             a, row["result_count"]
         )
         if "control_register" in row:
-            text += f", specialized next updates R{a - 1} and uses the following loop offset"
+            text += (
+                f", specialized next updates R{a - 1} and jumps to pc {row['specialized_target']}"
+                f" or exits to pc {row['exhausted_pc']}"
+            )
+            if "generic_pc" in row:
+                text += f", generic path calls R{a - 3} then resumes at pc {row['generic_pc']}"
             if "scratch_register" in row:
                 text += f", scratch R{a + 1}"
         return text
@@ -183,9 +229,7 @@ def listing(chunk: Chunk, *, function: str | None = None, children: bool = True)
         if not isinstance(p, JitPrototype):
             raise ChunkError("expected LuaJIT prototype")
         rows = []
-        templates: dict[int, dict[str, int | bool]] = {}
-        for i in decode(p, chunk.version):
-            facts = _facts(p, i, chunk.header.dump_flags, templates)
+        for i, facts in _records(p, chunk):
             rows.append(
                 {
                     "pc": i.pc + 1,
@@ -254,12 +298,11 @@ def disassemble(
                 f"{count_label(len(p.locals), 'local')}, {count_label(len(p.constants), 'number')}, {count_label(len(p.objects), 'GC constant')}",
             ]
         )
-        templates: dict[int, dict[str, int | bool]] = {}
-        for i in decode(p, chunk.version):
+        for i, facts in _records(p, chunk):
             if positions is not None:
                 positions[len(lines)] = (path, i.pc)
             line = str(p.lines[i.pc]) if p.lines else "-"
-            comment = _description(p, i, _facts(p, i, chunk.header.dump_flags, templates))
+            comment = _description(p, i, facts)
             lines.append(
                 (
                     (raw_prefix(chunk, p, i.pc) if raw else "")
