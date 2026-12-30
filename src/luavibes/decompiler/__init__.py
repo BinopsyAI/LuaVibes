@@ -26,6 +26,7 @@ from .names import ChunkNames, Names
 from .result import Diagnostic, LineMap, Origin, Reconstruction, make_map, native
 from .scopes import (
     capture_attributes,
+    declared_while_captures,
     jit_skips,
     local_captures,
     ordered_fields,
@@ -799,24 +800,27 @@ def reconstruct(
 ) -> Reconstruction:
     """Reconstruct source and optional native PC mappings, without running a VM."""
     rejected: set[tuple[str, int]] = set()
+    boxed_loops: set[str] = set()
     # A nested closure may already contain a proposed parent name when
     # folding reveals that the physical slot serves multiple bindings.
     # Re-render from the original chunk with ambiguous suggestions excluded.
     while True:
-        before = len(rejected)
+        before = len(rejected) + len(boxed_loops)
         result = _reconstruct(
             chunk,
             table=table,
             annotate=annotate,
-            strict=strict,
             source_map=source_map,
             function=function,
             infer_names=infer_names,
             use_patterns=use_patterns,
             jit_live_tables=jit_live_tables,
             excluded=rejected,
+            boxed_loops=boxed_loops,
         )
-        if len(rejected) == before:
+        if len(rejected) + len(boxed_loops) == before:
+            if strict:
+                result.require_strict()
             return result
 
 
@@ -825,13 +829,13 @@ def _reconstruct(
     *,
     table: OpcodeTable | None,
     annotate: bool,
-    strict: bool,
     source_map: bool,
     function: str | None,
     infer_names: bool,
     use_patterns: bool,
     jit_live_tables: bool,
     excluded: set[tuple[str, int]],
+    boxed_loops: set[str],
 ) -> Reconstruction:
     if chunk.inspection_only:
         raise ReconstructionError(f"source recovery unavailable for {chunk.version}, use --disasm")
@@ -1114,10 +1118,11 @@ def _reconstruct(
                 inherited | names.declaration_order if infer_names else None,
             ),
             compiler_profile,
+            while_captures=path not in boxed_loops,
         )
         lift.outer_names = occupied
         if legacy_order and p.templates:
-            lift.folder.legacy_order = LegacyOrder(p, ssa)
+            lift.folder.legacy_order = LegacyOrder(p, ssa, live=jit_live_tables)
         flat = lift.run()
         if version in ("5.4", "5.5"):
             capture_attributes(lift, upvalue_writes)
@@ -1326,6 +1331,16 @@ def _reconstruct(
                     )
                 )
         if source_order := lift.folder.legacy_order:
+            for site in sorted(source_order.iteration_sites):
+                message = (
+                    "targeted loaded LuaJIT iteration order. Recompiling can change the dump"
+                    if site in source_order.live_sites
+                    else "the table reader can change key iteration order. Use --jit-live-tables "
+                    "when running the source directly"
+                )
+                issues.append(
+                    Diagnostic("template-iteration", message, path, native(p, site) + 1, "info")
+                )
             inferred = source_order.changed | {
                 pc for pc, _ in lift.folder.consumed if pc in source_order.stores
             }
@@ -1333,7 +1348,7 @@ def _reconstruct(
                 issues.append(
                     Diagnostic(
                         "template-order",
-                        "inferred literal field placement using LuaJIT 2.1.0-beta3 table order. "
+                        "inferred literal field placement using LuaJIT table node order. "
                         "Other insertion orders can produce the same dump",
                         path,
                         native(p, min(inferred)) + 1,
@@ -1409,6 +1424,10 @@ def _reconstruct(
                     "info",
                 )
             )
+        if names.loop_captures and not declared_while_captures(items, lift):
+            # Hoisting would share a mutable upvalue between iterations.
+            # Re-render with fresh cells when lexical placement fails.
+            boxed_loops.add(path)
         lines.extend(render(items, record=mapping.record if mapping else None))
         if mapping:
             frames[path] = mapping.rows
@@ -1550,6 +1569,4 @@ def _reconstruct(
         evidence,
         conflicts,
     )
-    if strict:
-        outcome.require_strict()
     return outcome

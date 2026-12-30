@@ -156,7 +156,8 @@ def test_comparison_continuations_include_jump(compiler: Compiler) -> None:
 
 
 @pytest.mark.parametrize("compiler", [*PUC, *JIT], ids=lambda c: c.name)
-def test_separated_callbacks_keep_their_own_origins(compiler: Compiler) -> None:
+@pytest.mark.parametrize("patterns", [True, False])
+def test_separated_callbacks_keep_their_own_origins(compiler: Compiler, patterns: bool) -> None:
     _available(compiler)
     for fields in ["a=a,b=b", "a,b,function()return y+x end"] if compiler in JIT else ["a=a,b=b"]:
         chunk = compiler.compile(
@@ -168,10 +169,21 @@ def test_separated_callbacks_keep_their_own_origins(compiler: Compiler) -> None:
             + fields
             + "}"
         )
-        result = reconstruct(chunk)
+        result = reconstruct(chunk, use_patterns=patterns)
         assert result.source_map
         code = listing(chunk)["functions"][0]["instructions"]
-        rows = [v for v in result.source_map["lines"] if v["kind"] == "field"]
+        if patterns:
+            assert compare_chunks(chunk, compiler.compile(result.source)).status == "exact"
+            rows = [
+                v
+                for v in result.source_map["lines"]
+                if v["function"] == "main"
+                and v["kind"] == "assign"
+                and v["pc"]
+                and code[v["pc"] - 1]["name"] in ("CLOSURE", "FNEW")
+            ]
+        else:
+            rows = [v for v in result.source_map["lines"] if v["kind"] == "field"]
         assert len(rows) >= 2
         stores = [v for v in code if v["name"] in ("SETTABLE", "TSETS", "TSETB")]
         for index, row in enumerate(rows[:2]):

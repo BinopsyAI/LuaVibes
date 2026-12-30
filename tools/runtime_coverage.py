@@ -78,6 +78,7 @@ def line_report(
                 repeats=item["calls"],
                 libraries=result["libraries"],
                 substitutes=result.get("substitutes"),
+                invoke=item.get("invoke", ()),
                 wide=pair.capture_table,
             )
             data = (b"N" if pair.module else b"I") + data[1:]

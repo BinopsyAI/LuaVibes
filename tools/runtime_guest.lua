@@ -17,6 +17,8 @@ local denied, exhausted, unsupported, event_limit = {}, {}, {}, {}
 local blocked = false
 local dependency, opaque, anonymous = nil, false, 0
 local env, mocks = {}, {}
+local invocations, pending = {}, {}
+local driver_source = debug.getinfo(1,"S").source
 local events = {n=0}
 local function deny()
   blocked = true
@@ -85,8 +87,8 @@ local function encode(nodes)
     if (category=="function" or category=="table") and mocks[v] then return mocks[v] end
     -- A dependency may retain a callback, or a module may export it.
     -- Shapes alone are insufficient to label the run a behavioral match.
-    if category=="function" and dependency then
-      opaque=true
+    if category=="function" and (dependency or invocations[1]) then
+      if invocations[1] then pending[v]=true else opaque=true end
       anonymous=anonymous+1
       mocks[v]="opaque"..anonymous
       return mocks[v]
@@ -293,9 +295,26 @@ if options then
   assert(bindings.n<=255)
   repeats, libraries, wide=tonumber(times),libs=="1",table_mode=="1"
   for i=1,bindings.n do bindings[i]=take(0) end
-  local substitute=read("*l")
-  if substitute then
-    dependency=tonumber(assert(substitute:match("^D([0-8])$")))
+  local extra=read("*l")
+  if extra and extra:sub(1,1)=="D" then
+    dependency=tonumber(assert(extra:match("^D([0-8])$")))
+    extra=read("*l")
+  end
+  if extra then
+    local total=tonumber(assert(extra:match("^V([1-3])$")))
+    assert(repeats==1 and mode~="C")
+    for i=1,total do
+      local index,length,width=assert(read("*l")):match("^(%d+) ([0-4]) (%d+)$")
+      local call={result=assert(tonumber(index)),path={},args={n=assert(tonumber(width))}}
+      assert(call.result>=1 and call.result<=256 and call.args.n<=64)
+      for j=1,tonumber(length) do
+        local key=take(0)
+        assert(type(key)=="string" or (type(key)=="number" and key%1==0))
+        call.path[j]=key
+      end
+      for j=1,call.args.n do call.args[j]=take(0) end
+      invocations[i]=call
+    end
     assert(not read(1))
   end
 end
@@ -361,9 +380,13 @@ end
 -- A changed field may itself be an aliased table. Include current values
 -- in the same graph as the results and inputs. Sort before assigning IDs.
 -- Unchanged library functions have no serializable Lua representation.
+local completed={}
 local function snapshot(outcome)
   local rows={}
   if outcome then rows[1]=outcome end
+  -- A later closure can mutate a table returned by an earlier one.
+  -- Keep those references in the same identity graph as the new result.
+  for _,values in ipairs(completed) do rows[#rows+1]=values end
   rows[#rows+1]=args
   if retained.n>2048 then error(unsupported,0) end
   if retained.n>256 then
@@ -468,11 +491,20 @@ end
 local seen, target = {}, nil
 local function line_event(event, line)
   if event=="count" then limit() end
-  if event=="line" and line>0 and debug.getinfo(2,"f").func==target then
+  if event=="line" and type(line)=="number" and line>0 and debug.getinfo(2,"f").func==target then
     seen[line]=true
   end
 end
 local phase,steps="load",{}
+local function observe(f,values)
+  phase="call"
+  if trace then hook(line_event,"l",50000) else hook(limit,"",50000) end
+  local outcome=pack(f(unpack(values,1,values.n)))
+  hook()
+  phase="output"
+  steps[#steps+1]=snapshot(outcome)
+  if invocations[1] then completed[#completed+1]=outcome end
+end
 local function run()
   if duplicate_key then error(unsupported,0) end
   hook(limit,"",50000)
@@ -480,18 +512,27 @@ local function run()
   -- Serialize the whole text chunk before running any of its code.
   -- Dumping a closure after binding it would lose upvalue state.
   if mode=="C" then return dump(f, true) end
-  for step=1,repeats do
-    phase="call"
-    if trace then
-      target=f
-      hook(line_event,"l",50000)
-    else
-      hook(limit,"",50000)
+  target=f
+  for step=1,repeats do observe(f,args) end
+  -- Only follow explicit raw paths through returned data. A fresh call
+  -- can change the exported table before the next path is resolved.
+  for _,call in ipairs(invocations) do
+    phase="resolve"
+    local fn=completed[1][call.result]
+    for _,key in ipairs(call.path) do
+      if type(fn)~="table" or fn==env or mocks[fn] or getmetatable(fn)~=nil then
+        error(unsupported,0)
+      end
+      fn=rawget(fn,key)
     end
-    local outcome=pack(f(unpack(args,1,args.n)))
-    hook()
-    phase="output"
-    steps[step]=snapshot(outcome)
+    if type(fn)~="function" or pending[fn]==nil then error(unsupported,0) end
+    local info=debug.getinfo(fn,"S")
+    if info.what~="Lua" or info.source==driver_source then error(unsupported,0) end
+    observe(fn,call.args)
+    pending[fn]=false
+  end
+  for _,unobserved in pairs(pending) do
+    if unobserved then opaque=true end
   end
   return table.concat(steps,";")
 end
@@ -506,6 +547,8 @@ end
 if blocked or result==denied then write("blocked")
 elseif result==exhausted then write("limit")
 elseif result==event_limit then write("event-limit")
+elseif result==unsupported and phase=="resolve" then
+  write("unavailable|",table.concat(steps,";"))
 elseif result==unsupported then write("unsupported")
 elseif ok and mode=="C" then write(result)
 elseif ok then write(opaque and "opaque|" or "ok|",result)

@@ -100,6 +100,27 @@ class TableRef:
     index: int
 
 
+@dataclass(frozen=True, slots=True)
+class Invocation:
+    """One call to a Lua closure reached through the first call's results."""
+
+    args: tuple[Any, ...]
+    result: int = 1
+    path: tuple[str | bytes | int, ...] = ()
+
+    def __post_init__(self) -> None:
+        if type(self.result) is not int or not 1 <= self.result <= 256:
+            raise ValueError("invoke result must be a one-based index up to 256")
+        if not isinstance(self.args, tuple) or len(self.args) > 64:
+            raise ValueError("expected up to 64 invocation arguments")
+        if (
+            not isinstance(self.path, tuple)
+            or len(self.path) > 4
+            or any(type(k) not in (str, bytes, int) for k in self.path)
+        ):
+            raise ValueError("invoke path needs up to four string or integer keys")
+
+
 def value(v: Any, depth: int = 0, seen: dict[int, int] | None = None) -> bytes:
     if depth >= 9:
         raise ValueError("test input too deep")
@@ -190,6 +211,7 @@ def packet(
     repeats: int = 1,
     libraries: bool = False,
     substitutes: str | None = None,
+    invoke: tuple[Invocation, ...] = (),
 ) -> bytes:
     if (
         mode not in ("B", "S", "M", "T", "C", "R")
@@ -215,7 +237,9 @@ def packet(
         or (mode in ("M", "T") and (bindings or repeats != 1))
     ):
         raise ValueError("invalid capture or repeat count")
-    if bindings or repeats != 1 or libraries or wide or substitutes is not None:
+    if invoke and (len(invoke) > 3 or repeats != 1 or mode == "C"):
+        raise ValueError("use up to three invocations after a single test call")
+    if bindings or repeats != 1 or libraries or wide or substitutes is not None or invoke:
         buf.extend(f"O {len(bindings)} {repeats} {int(libraries)} {int(wide)}\n".encode("ascii"))
         for binding in bindings:
             buf.extend(value(binding, seen=seen))
@@ -225,6 +249,16 @@ def packet(
         if substitutes not in SUBSTITUTES:
             raise ValueError("unknown substitute behavior")
         buf.extend(f"D{SUBSTITUTES.index(substitutes)}\n".encode("ascii"))
+    if invoke:
+        buf.extend(f"V{len(invoke)}\n".encode("ascii"))
+        for call in invoke:
+            if not isinstance(call, Invocation):
+                raise ValueError("expected a returned closure invocation")
+            buf.extend(f"{call.result} {len(call.path)} {len(call.args)}\n".encode("ascii"))
+            for item in (*call.path, *call.args):
+                buf.extend(value(item, seen=seen))
+                if len(buf) > MAX_PACKET:
+                    raise ValueError("oversize invocation data")
     if len(buf) > MAX_PACKET:
         raise ValueError("oversize test input")
     return bytes(buf)
@@ -241,6 +275,7 @@ class Pair:
     module: bool = False
     serialized: bool = False
     jit_live_tables: bool = False
+    needs_padding: bool = False
 
     def packets(
         self,
@@ -250,10 +285,11 @@ class Pair:
         repeats: int = 1,
         libraries: bool = False,
         substitutes: str | None = None,
+        invoke: tuple[Invocation, ...] = (),
     ) -> tuple[bytes, bytes]:
         if len(captures or []) != self.capture_count:
             raise ValueError("supply one synthetic value per upvalue")
-        if self.jit_live_tables and not libraries:
+        if self.needs_padding and not libraries:
             raise ValueError("live LuaJIT table padding needs --libraries for select and unpack")
 
         def make(mode: str, body: bytes) -> bytes:
@@ -266,6 +302,7 @@ class Pair:
                 repeats=repeats,
                 libraries=libraries,
                 substitutes=substitutes,
+                invoke=invoke,
             )
 
         if self.module:
@@ -345,7 +382,10 @@ def prepare(
     # The default output must already pass strict recovery. A requested
     # live-layout helper can additionally use the guest's select and unpack.
     padded = jit_live_tables and any(d.code == "jit-open-holes" for d in r.diagnostics)
-    if padded:
+    live = padded or (
+        jit_live_tables and any(d.code == "template-iteration" for d in r.diagnostics)
+    )
+    if live:
         r = reconstruct(
             c,
             function=None if module else path,
@@ -367,7 +407,8 @@ def prepare(
         count,
         r.capture_table,
         module,
-        jit_live_tables=padded,
+        jit_live_tables=live,
+        needs_padding=padded,
     )
 
 
@@ -385,6 +426,8 @@ def outcome(r: Reply) -> str:
         return "error"
     if status == b"opaque" and sep:
         return "opaque"
+    if status == b"unavailable" and sep:
+        return "unavailable"
     if r.output == b"blocked":
         return "blocked"
     if r.output == b"event-limit":
@@ -404,6 +447,14 @@ def failure_steps(reply: Reply) -> tuple[list[bytes], bytes] | None:
     # User strings are hex encoded. Only the driver emits delimiters.
     *completed, effects = fields[2].split(b";")
     return completed, effects
+
+
+def completed_steps(reply: Reply) -> list[bytes]:
+    """Keep the visible prefix even when a later return path cannot be resolved."""
+    if outcome(reply) in ("ok", "opaque", "unavailable"):
+        return reply.output.partition(b"|")[2].split(b";")
+    failed = failure_steps(reply)
+    return failed[0] if failed else []
 
 
 def compare(left: Reply, right: Reply) -> str:
@@ -432,6 +483,12 @@ def compare(left: Reply, right: Reply) -> str:
         return "behavior-mismatch"
     if "timeout" in (a, b):
         return "timeout"
+    if "unavailable" in (a, b):
+        before, after = completed_steps(left), completed_steps(right)
+        width = min(len(before), len(after))
+        if before[:width] != after[:width]:
+            return "behavior-mismatch"
+        return "unsupported"
     if {a, b} & {"unsupported", "blocked", "output-limit", "event-limit"}:
         return "unsupported"
     return "inconclusive"

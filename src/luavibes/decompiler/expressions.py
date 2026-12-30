@@ -133,6 +133,15 @@ def _operands(
     else:
         base = op.b if op.name == "MOVE" else op.a
     nodes = list(root.walk())
+    volatile = folder.captured
+    if folder.first_capture and stmt.rhs[0].kind == "call":
+        # A nested call can use the slot of a future captured binding
+        # before that local exists. No closure can observe this window.
+        volatile = volatile.difference(
+            e.text
+            for e in nodes
+            if e.kind == "reg" and stmt.last < folder.first_capture.get(e.reg, 0)
+        )
     order = {id(e): i for i, e in enumerate(nodes)}
     refs = {e.reg: e for e in nodes if e.kind == "reg"}
     counts = Counter(e.reg for e in nodes if e.reg >= 0)
@@ -211,7 +220,7 @@ def _operands(
             or not _private_value(folder, part, ref, end, paired=paired)
             or folder.ssa.cfg.code[ref.pc].name == "MOVE"
             or (value.kind == "reg" and value.text in folder.captured)
-            or not _before(root, ref, folder.captured, folder.delayed_method)
+            or not _before(root, ref, volatile, folder.delayed_method)
         ):
             break
         needed |= paired or reg in folder.ssa.phis.get(end, {}) or value.kind == "table"

@@ -638,8 +638,14 @@ class Folder:
         ):
             return op.a > reg
         if op.name in ("SETTABLE", "SETFIELD", "SETI") and reg < op.a:
-            # A field below the table was bound before its allocation.
-            # Keep callbacks and empty values with their immediate
+            # A closure assigned to a literal key from below the table
+            # was bound before allocation. Inlining reverses both producers
+            # and can renumber captures in later fields.
+            if prev.rhs[0].kind == "function" and (
+                op.name in ("SETFIELD", "SETI") or (not op.modern and op.b >= op.rk_base)
+            ):
+                return True
+            # Keep empty values and computed fields with their immediate
             # field in a returned literal. The map links the store.
             # A nested field crosses another allocation, so the earlier
             # binding also controls register and closure numbering.
@@ -2780,7 +2786,13 @@ class Folder:
                 output[-1] = arm
             if self.jit and self.reserved_keys and self._reserved_field(output, stmt):
                 continue
-            if self.register_windows and output and self._conditional_store(output[-1], stmt):
+            if (
+                self.jit
+                and len(output) >= 2
+                and self._saved_conditional_store(output[-2], output[-1], stmt)
+            ):
+                del output[-2:]
+            elif self.register_windows and output and self._conditional_store(output[-1], stmt):
                 output.pop()
             output.append(stmt)
         # The last alternative of an elseif chain has no following
@@ -2852,6 +2864,57 @@ class Folder:
         # provides no reason to break up an existing constructor.
         return "key" if first[key] > stop else None
 
+    def _saved_conditional_store(
+        self, receiver: Statement, tmp: Statement, store: Statement
+    ) -> bool:
+        """Consume an indexed assignment's address and lazy value together."""
+        if (
+            store.kind != "assign"
+            or len(store.lhs) != 1
+            or len(store.rhs) != 1
+            or store.pc < 0
+            or store.lhs[0].kind not in ("field", "index")
+            or store.rhs[0].kind != "reg"
+            or "[" in store.rhs[0].text
+        ):
+            return False
+        op = self.ssa.cfg.code[store.pc]
+        base = store.lhs[0].args[0]
+        if (
+            op.name != "SETTABLE"
+            or len(receiver.lhs) != 1
+            or receiver.lhs[0].reg != base.reg
+            or base.kind != "reg"
+            or "[" in base.text
+            or base.pc != store.pc
+            or op.a != base.reg
+            or op.c != base.reg + 1
+            or store.rhs[0].reg != op.c
+            or op.c not in self.ssa.phis.get(store.start, {})
+            or any(node.reg == op.c for expr in tmp.rhs for node in expr.walk())
+            or not self.reclaimed(op.a, store.pc + 1)
+            or receiver.pc < 0
+            or self.ssa.cfg.code[receiver.pc].name not in ("GETUPVAL", "GETGLOBAL", "GETTABLE")
+        ):
+            return False
+        if store.lhs[0].kind == "index":
+            key = store.lhs[0].args[1]
+            if (
+                key.kind != "reg"
+                or key.pc != store.pc
+                or "[" in key.text
+                or not 0 <= key.reg == op.b < op.a
+            ):
+                return False
+        elif op.b < op.rk_base:
+            return False
+        value = self.inline_temporary(tmp, store, store.rhs[0])
+        address = self.inline_temporary(receiver, replace(store, start=tmp.start), store.lhs[0])
+        if value is None or address is None or self._field_order(tmp, store) == "value":
+            return False
+        store.lhs, store.rhs, store.start = (address,), (value,), receiver.start
+        return True
+
     def _conditional_store(self, tmp: Statement, store: Statement) -> bool:
         """Inline a private conditional result into a stable field or indexed write."""
         if (
@@ -2891,7 +2954,7 @@ class Folder:
                     or (op.a, op.b, op.c) != (base.reg, key.reg, store.rhs[0].reg)
                     or not 0 <= key.reg < op.c
                     or not 0 <= base.reg < op.c
-                    or key.text in self.captured
+                    or (self.observed(key, op.pc) if self.jit else key.text in self.captured)
                     or "[" in key.text
                     or (
                         (index := self.ssa.reads[store.pc].get(op.b)) is not None
@@ -2908,7 +2971,7 @@ class Folder:
             base.kind != "reg"
             or base.reg == store.rhs[0].reg
             or (
-                base.text in self.captured
+                (self.observed(base, op.pc) if self.jit else base.text in self.captured)
                 and not (
                     self.jit
                     and op.name == "SETTABLE"

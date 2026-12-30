@@ -178,7 +178,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--jit-live-tables",
         action="store_true",
-        help="preserve the loaded LuaJIT array border for supported sparse open lists run as source",
+        help="target loaded LuaJIT array borders and key iteration order when running source",
     )
     p.add_argument(
         "--symbols",

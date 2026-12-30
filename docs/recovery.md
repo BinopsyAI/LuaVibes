@@ -74,7 +74,7 @@ The array `lines` has one entry per physical output line, including annotations,
 
 Long tables and argument lists can include additional `field` or `argument` rows. When an argument spans a short-circuit expression, follow its full instruction range to see the alternatives. For a nested call, that range can include the callee lookup, individual argument loads and the call itself. A table field can start at the instruction loading its key. Each inline closure keeps its own child map. A `guard` row represents generated control flow, so it carries no native PC. A table allocated before a short-circuit argument can be emitted later at its list fill. In that case `related_pcs` records the earlier allocation.
 
-On a wrapped comparison, the operand range includes the comparison and its paired jump. When several callbacks are created before their table, each field can point to its closure and list the later store in `related_pcs`. Lua 5.1 inline capture descriptors belong to their closure. An immediately preceding LuaJIT `UCLO` can share the return or tail call's span. A generated `while true` header has no instruction anchor unless the dump has a corresponding loop marker. Follow the first body line for the initial call or assignment.
+On a wrapped comparison, the operand range includes the comparison and its paired jump. A callback created before its table can have a separate declaration. When the callback has one use as a field value, its declaration can point to the later store in `related_pcs`. Inline callbacks can carry this link on the field itself. Lua 5.1 inline capture descriptors belong to their closure. An immediately preceding LuaJIT `UCLO` can share the return or tail call's span. A generated `while true` header has no instruction anchor unless the dump has a corresponding loop marker. Follow the first body line for the initial call or assignment.
 
 A long concatenation may continue on `operand` rows. A `continuation` row can hold an operation following a callback or a table, such as a parent method call after a closing delimiter. These rows use the enclosing function's PCs. For a lookup after a wrapped table, the closing line starts at the operation following the constructor. An empty table allocated before its siblings can link its field to the separate store with `related_pcs`. If the key needs a separate constant load, the field includes that instruction too. A LuaJIT table row can include both the template instruction and a later field write. Loop headers can refer to native `LOOP` markers, and a closing line can list multiple live back edges through `related_pcs`.
 
@@ -95,6 +95,10 @@ print(doc["lines"][4 - 1])
 ```
 
 ## Interpreting recovered locals
+
+Some Lua 5.1 compilers supply an implicit `arg` table for a variadic function. Its slot follows the fixed parameters. When the function flags identify the table and the name is available, LuaVibes keeps that slot even in a stripped function. Introducing an extra local would shift later closure captures.
+
+In a Lua 5.1 loop, a close before the backward jump can end a captured local's lifetime on every iteration. LuaVibes checks which declaration reaches the closure and where it appears in the rebuilt loop. If the evidence cannot establish a separate local for each iteration, the output can use a helper table to keep callbacks from different iterations independent.
 
 Lua treats `_` as an ordinary variable. If a debug table identifies several unused results of the same call or vararg assignment as `_`, LuaVibes can preserve their spelling. When one of those values is read, written or captured, separate names protect the binding. A missing result still occupies its original position.
 
@@ -123,7 +127,9 @@ luavibes --jit-live-tables script.luac -o recovered.lua
 luavibes --jit-live-tables --html script.luac -o inspection.html
 ```
 
-The alternate output uses two local helpers. They return no values when the producer returns none. Otherwise they prepend the required nil slots to the full result tuple, allowing a single bulk write. They split very wide tuples into smaller ranges to stay within LuaJIT's `unpack` limit. The helpers need the standard `select` and `unpack` at chunk entry, so `--strict` declines that output. Recompilation can receive a structural grade. Multiple dynamic prefix stores, additional keyed fields and larger gaps do not use this transformation. The option is also available as `jit_live_tables=True` in `decompile`, `reconstruct` and `explorer`.
+For these open lists the alternate output uses two local helpers. They return no values when the producer returns none. Otherwise they prepend the required nil slots to the full result tuple, allowing a single bulk write. They split very wide tuples into smaller ranges to stay within LuaJIT's `unpack` limit. The helpers need the standard `select` and `unpack` at chunk entry, so `--strict` declines that output. Recompilation can receive a structural grade. Multiple dynamic prefix stores, additional keyed fields and larger gaps do not use this transformation. The option is also available as `jit_live_tables=True` in `decompile`, `reconstruct` and `explorer`.
+
+For a closed numeric template, a leading `[0] = nil` can keep the compiler from reserving positive slots that the dump discarded. For a supported constant record, `--jit-live-tables` also targets the [reader's key iteration order](dialects.md#historical-luajit-writers). These two transformations require no runtime helpers.
 
 ## Strict mode and errors
 

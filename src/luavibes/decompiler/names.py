@@ -45,6 +45,7 @@ class Names:
         self.used = chunk.reserved | bound | RESERVED | {"global", "_ENV", "error", "select"}
         self.spill = self.allocate(f"slots_{depth}")
         self.scopes: dict[str, tuple[int, int]] = {}
+        self.loop_captures: dict[str, tuple[int, int]] = {}
         self.field_slots: dict[str, int] = {}
         self.placeholders: set[str] = set()
         self.starts: dict[tuple[int, int], str] = {}

@@ -1,9 +1,8 @@
-"""Recover literal field order for older LuaJIT 2.1 string templates.
+"""Recover literal field order in LuaJIT string templates written in node order.
 
-The beta3 parser inserted constants and dynamic field names into a temporary
-table. Its writer omitted the dynamic reservations and walked nodes backwards.
-This module models that layout only for distinct string keys. Neither the
-decoded template nor any runtime expression is changed.
+LuaJIT 2.0 and 2.1 beta3 inserted constants and dynamic field names into a
+temporary table and wrote the nodes backwards. The earlier writers omitted
+dynamic reservations. Model only string keys and keep runtime stores in order.
 """
 
 from __future__ import annotations
@@ -21,8 +20,12 @@ _MAX_KEYS = 256
 
 
 def physical_order(chunk: Chunk) -> bool:
-    """Look for an unsorted 2.1 dump with no reserved nil keys."""
-    if chunk.version != "LuaJIT 2.1" or chunk.header.endian != "little":
+    """Select the known little-endian physical table order."""
+    if chunk.header.endian != "little":
+        return False
+    if chunk.version == "LuaJIT 2.0":
+        return True
+    if chunk.version != "LuaJIT 2.1":
         return False
     unsorted = False
     for _, p in chunk.main.walk():
@@ -42,7 +45,7 @@ def physical_order(chunk: Chunk) -> bool:
 
 
 def _bucket(key: bytes) -> int:
-    """Little-endian string-table index used in LuaJIT 2.1.0-beta3 (lj_str.c)."""
+    """Little-endian string-table index in LuaJIT 2.0 and 2.1 beta3 (lj_str.c)."""
 
     def mix(x: int, y: int, shift: int) -> int:
         y &= _MASK
@@ -64,9 +67,9 @@ def _bucket(key: bytes) -> int:
     return mix(h, b, 16)
 
 
-def _nodes(order: list[int], buckets: list[int]) -> list[int]:
+def _nodes(order: list[int], buckets: list[int], *, capacity: int = 2) -> list[int]:
     """Replay insertions and resizes. A displaced node yields to the home key."""
-    slots = [-1, -1]
+    slots = [-1] * capacity
     free = len(slots)
 
     def put(i: int) -> None:
@@ -112,7 +115,9 @@ def _homes(buckets: list[int], constants: list[int], count: int) -> list[int]:
     ]
 
 
-def _match(keys: list[bytes], constants: list[int]) -> list[int] | None:
+def _match(
+    keys: list[bytes], constants: list[int], saved: list[int] | None = None
+) -> list[int] | None:
     """Find a spelling that reproduces the complete serialized key sequence."""
     if not 2 <= len(constants) <= len(keys) <= _MAX_KEYS:
         return None
@@ -131,7 +136,9 @@ def _match(keys: list[bytes], constants: list[int]) -> list[int] | None:
     count = len(first)
     mask = (1 << (count - 1).bit_length()) - 1
     buckets = [_bucket(k) & mask for k in keys]
-    homes = _homes(buckets, constants, count)
+    serialized = constants if saved is None else saved
+    visible = set(serialized)
+    homes = [i for i in _homes(buckets, serialized, count) if i in static]
     occupied = set(homes)
     others = [i for i in constants if i not in occupied]
     choices = [direct]
@@ -149,33 +156,87 @@ def _match(keys: list[bytes], constants: list[int]) -> list[int] | None:
             choices.extend([homes + dynamic + others, homes + others + dynamic])
     for order in choices:
         inserted = [i for i in order if first[keys[i]] == i]
-        dumped = [i for i in _nodes(inserted, buckets) if i in static]
-        if dumped == constants:
+        dumped = [i for i in _nodes(inserted, buckets) if i in visible]
+        if dumped == serialized:
             return order
         # Equal buckets at the final capacity also coincide at every
         # earlier capacity. Only interchange whole literal key/value pairs.
-        if all(buckets[a] == buckets[b] for a, b in zip(dumped, constants, strict=True)):
-            swap = dict(zip(dumped, constants, strict=True))
+        if all(
+            a == b or (a in static and b in static and buckets[a] == buckets[b])
+            for a, b in zip(dumped, serialized, strict=True)
+        ):
+            swap = dict(zip(dumped, serialized, strict=True))
             return [swap.get(i, i) for i in order]
     return None
+
+
+def _iterated_tables(p: Prototype, ssa: SSA) -> set[Value]:
+    """Trace generic-for state and direct iteration arguments back to their producers."""
+    pending: list[Value] = []
+    sources = {
+        phi.value: tuple(phi.incoming.values())
+        for group in ssa.phis.values()
+        for phi in group.values()
+    }
+    iterators: set[Value] = set()
+    for op in ssa.cfg.code:
+        reads, writes = ssa.reads[op.pc], ssa.writes[op.pc]
+        if (
+            op.name == "GETGLOBAL"
+            and op.bx < len(p.constants)
+            and p.constants[op.bx] in (b"pairs", b"next")
+        ):
+            if op.a in writes:
+                iterators.add(writes[op.a])
+        elif op.name == "MOVE" and op.a in writes and op.b in reads:
+            sources[writes[op.a]] = (reads[op.b],)
+            if reads[op.b] in iterators:
+                iterators.add(writes[op.a])
+        elif op.name == "TFORLOOP" and op.a + 1 in reads:
+            pending.append(reads[op.a + 1])
+        elif op.name in ("CALL", "TAILCALL"):
+            arg = reads.get(op.a + 1 + p.call_gap)
+            if arg is None:
+                continue
+            if op.a in reads and reads[op.a] in iterators:
+                pending.append(arg)
+            if op.c == 4 and op.a + 1 in writes:
+                # An iterator factory provides the state as its second result.
+                sources[writes[op.a + 1]] = (arg,)
+    seen: set[Value] = set()
+    while pending:
+        entry = pending.pop()
+        if entry not in seen:
+            seen.add(entry)
+            pending.extend(sources.get(entry, ()))
+    return seen
 
 
 class LegacyOrder:
     """Check physical evidence while keeping all normal ownership and alias guards."""
 
-    def __init__(self, p: Prototype, ssa: SSA):
+    def __init__(self, p: Prototype, ssa: SSA, *, live: bool = False):
         self.p = p
         self.ssa = ssa
+        self.live = live
+        self.iterated = _iterated_tables(p, ssa)
+        self.iteration_sites: set[int] = set()
+        self.live_sites: set[int] = set()
         self.templates: dict[int, list[bytes]] = {}
+        self.reserved: dict[int, set[bytes]] = {}
         self.stores: set[int] = set()
         self.changed: set[int] = set()
         for pc, fields in p.templates.items():
             if not 2 <= len(fields) <= _MAX_KEYS or p.jit_tables[pc].capacity:
                 continue
-            keys = [k for k, v in fields if isinstance(k, bytes) and v is not None]
+            keys = [k for k, _ in fields if isinstance(k, bytes)]
             if len(keys) != len(fields) or len(set(keys)) != len(keys):
                 continue
+            reserved = {k for k, v in fields if isinstance(k, bytes) and v is None}
             self.templates[pc] = keys
+            if reserved:
+                self.reserved[pc] = reserved
+                continue
             mask = (1 << (len(keys) - 1).bit_length()) - 1
             buckets = [_bucket(k) & mask for k in keys]
             if len(_homes(buckets, list(range(len(keys))), len(keys))) < len(set(buckets)):
@@ -275,6 +336,8 @@ class LegacyOrder:
             return table
         ids = {literal(k, "5.1"): i for i, k in enumerate(keys)}
         inputs: list[bytes] = []
+        reserved = self.reserved.get(pc, set())
+        reserved_positions: dict[bytes, int] = {}
         positions = [-1] * len(keys)
         for i, field in enumerate(table.args):
             if field.kind != "pair" or (not field.text and field.args[0].kind != "literal"):
@@ -283,17 +346,57 @@ class LegacyOrder:
             if field.pc < 0:
                 if (index := ids.get(text)) is None or field.args[-1].kind != "literal":
                     return table
+                if keys[index] in reserved:
+                    return table
                 positions[index] = i
                 inputs.append(keys[index])
             else:
                 raw = self._name(field.pc)
                 if raw is None or text != literal(raw, "5.1"):
                     return table
+                if reserved:
+                    # Only a folded dynamic value proves a live parser
+                    # placeholder. An explicit nil can disappear on resize.
+                    if (
+                        raw not in reserved
+                        or raw in reserved_positions
+                        or field.args[-1].kind == "literal"
+                    ):
+                        return table
+                    reserved_positions[raw] = i
                 inputs.append(raw)
-        if -1 in positions:
+        if reserved_positions.keys() != reserved:
             return table
-        order = _match(inputs, positions)
+        constants = [positions[i] for i, key in enumerate(keys) if key not in reserved]
+        if -1 in constants:
+            return table
+        if len(constants) == len(inputs):
+            # The reader allocates the full hash part and inserts the wire
+            # pairs in order. The parser grows its table as it reads fields.
+            # A matching dump can therefore visit keys in a different order
+            # when the source is run directly. Model both allocations.
+            capacity = 1 << (len(keys) - 1).bit_length()
+            buckets = [_bucket(k) & (capacity - 1) for k in inputs]
+            loaded = _nodes(constants, buckets, capacity=capacity)
+            if loaded != constants:
+                self.iteration_sites.add(pc)
+                owner = self.ssa.writes[pc].get(self.ssa.cfg.code[pc].a)
+                if self.live or (owner is not None and owner in self.iterated):
+                    # Keep executable order when iteration is locally visible.
+                    # A consumer outside this frame can also request it.
+                    constants = loaded
+                    self.live_sites.add(pc)
+        saved = (
+            [
+                reserved_positions[key] if key in reserved else positions[i]
+                for i, key in enumerate(keys)
+            ]
+            if reserved
+            else None
+        )
+        order = _match(inputs, constants, saved)
         if order is None or order == list(range(len(inputs))):
             return table
-        self.changed.add(pc)
+        if pc not in self.live_sites:
+            self.changed.add(pc)
         return replace(table, args=tuple(table.args[i] for i in order))

@@ -30,6 +30,7 @@ def local_captures(items: list[Statement], lift: Lifter) -> set[str]:
         if 0 < first < end < len(loops) and not loops[first - 1] and not loops[end]
     }
     outside_loop.update(lift.repeat_resources.values())
+    outside_loop.update(lift.names.loop_captures)
     # The block-local pass will also require a declaration to dominate
     # every read, including the capture. Separate arms may initialize
     # the same slot before either closure is visible on that path.
@@ -55,6 +56,22 @@ def local_captures(items: list[Statement], lift: Lifter) -> set[str]:
         and name not in lift.reference_bindings
         and name not in lift.nil_slots
     }
+
+
+def declared_while_captures(items: list[Statement], lift: Lifter) -> bool:
+    """Check that each inferred iteration binding was declared in its loop body."""
+    expected = lift.names.loop_captures
+    declared = {
+        slot.text
+        for item in items
+        for loop in item.walk()
+        if loop.kind == "while" and loop.latch
+        for stmt in loop.body
+        if stmt.local
+        for slot in stmt.lhs
+        if expected.get(slot.text) == (stmt.start, loop.latch.pc - 1)
+    }
+    return declared == expected.keys()
 
 
 def capture_attributes(lift: Lifter, writes: dict[int, set[int]]) -> None:

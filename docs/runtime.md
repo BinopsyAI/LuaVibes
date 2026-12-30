@@ -111,6 +111,35 @@ The runner records lookups, writes and calls. It never resolves vendor packages.
 
 For a LuaJIT list with the [recognized sparse prefix](recovery.md#sparse-luajit-lists), pass `--jit-live-tables --libraries` to `check_runtime.py run`. The ordinary rendering must first pass strict reconstruction. The guest provides the standard `select` and `unpack` required by the additional padding helper. `jit_live_tables` in the result says whether the transformation applied. `--dump-replay` remains available to compare a separately serialized version.
 
+## Calling returned closures
+
+An input vector can include up to three `invoke` entries after one initial call. For example, suppose a function returns a table containing a counter closure.
+
+```lua
+return function(start)
+  local n = start
+  return {add = function(step) n = n + step; return n, nil end}
+end
+```
+
+Select that function with `--function main.0`. This vector calls the counter twice, first returning `12, nil` and then `15, nil`.
+
+```json
+[
+  {
+    "args": [10],
+    "invoke": [
+      {"path": ["add"], "args": [2]},
+      {"path": ["add"], "args": [3]}
+    ]
+  }
+]
+```
+
+Each entry selects a one-based `result` from the initial call, defaulting to 1. Omit `path` to call a directly returned closure. A path can contain up to four string or integer keys. The guest looks them up again before each call using raw reads on plain tables. Arguments use the same typed input format, including table references. Keep `calls` at 1 when using `invoke`.
+
+The report includes the initial result count followed by each completed invocation's return count. The comparison retains earlier returned tables so later mutations remain visible, including changes made before an exception. If a closure cannot be reached, `unavailable_call` identifies the missed call. Differences in completed calls still count. An uncalled closure in the observation keeps an otherwise matching test inconclusive. Line events continue to describe the originally selected function.
+
 ## Reading the results
 
 | Grade | Meaning |

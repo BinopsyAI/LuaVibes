@@ -34,6 +34,8 @@ class Lifter:
         ups: list[str],
         child: ChildEmitter,
         compiler_profile: str | None,
+        *,
+        while_captures: bool,
     ):
         self.p = p
         self.ssa = ssa
@@ -243,7 +245,15 @@ class Lifter:
             if version >= "5.1" and not p.stack_version and variant != "luau-ir":
                 separate.update(
                     bindings.closed_intervals(
-                        ssa, names, visible, capture_names, separate, p.params
+                        ssa,
+                        names,
+                        visible,
+                        capture_names,
+                        separate,
+                        p.params,
+                        while_captures=while_captures
+                        and version == "5.1"
+                        and (variant == "standard" or variant.startswith("lnum")),
                     )
                 )
         self.repeat_resources: dict[int, str] = {}

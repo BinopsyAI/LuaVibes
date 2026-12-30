@@ -98,9 +98,11 @@ The compiler is optional. Build it as described in the [build guide](docs/build.
 
 For older LuaJIT 2.0 and 2.1 dumps, the instructions can match even when the compiler stores different table reservations or writes fields in a different order. With [historical reference writers](docs/dialects.md#historical-luajit-writers) installed, `--verify-jit-history` checks the same recovered text with each writer. The report keeps the default result and shows which compiler, if any, reproduced the complete program.
 
-LuaJIT can also trim trailing nil slots when it writes a table template. For a supported sparse list ending in a call or varargs, `--jit-live-tables` preserves the loaded dump's array behavior when you run the recovered text directly. The default output favors exact recompilation. See [sparse LuaJIT lists](docs/recovery.md#sparse-luajit-lists) for the trade-off.
+LuaJIT can trim trailing nil slots or change the order in which a loaded table visits its keys. LuaVibes recognizes local iteration and accounts for the loader's behavior on supported templates. If a caller will iterate a returned table, use `--jit-live-tables` to target the loaded order when running recovered source. This option also handles [sparse LuaJIT lists](docs/recovery.md#sparse-luajit-lists). The [dialect guide](docs/dialects.md#historical-luajit-writers) explains when this affects recompilation.
 
 ## Compare behavior in an isolated guest
+
+A function can return a closure that holds private state. Use an [`invoke` sequence](docs/runtime.md#calling-returned-closures) to exercise that state and compare each call's results and mutations.
 
 The optional [runtime comparison tool](docs/runtime.md) runs an explicitly selected Lua function and its reconstruction in separate processes inside a disposable KVM guest. It compares typed results, return counts, argument mutations and synthetic callback traces. Use `--line-events` to link observed execution to the original instruction offsets and recovered source. The tool is available from the source tree on Linux x86-64. It does not change the behavior of `luavibes --verify`.
 

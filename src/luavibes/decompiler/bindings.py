@@ -517,6 +517,8 @@ def closed_intervals(
     slots: dict[int, set[str]],
     excluded: set[int],
     params: int,
+    *,
+    while_captures: bool,
 ) -> set[int]:
     """Separate consecutive lifetimes bounded by a capture and a complete close."""
     cfg = ssa.cfg
@@ -527,6 +529,8 @@ def closed_intervals(
     # An initialization in the first block and a close immediately before
     # the latch can belong to that scope even in a stripped chunk.
     loop_locals: dict[int, tuple[int, int]] = {}
+    # A 5.1 while loop closes its body locals immediately before jumping back.
+    while_closes: dict[int, int] = {}
     captures: dict[int, list[int]] = {}
     closes: list[tuple[int, int]] = []
     for op in cfg.code:
@@ -549,6 +553,10 @@ def closed_intervals(
                     and (previous.name == "CLOSE" or previous.target == op.pc)
                 ):
                     loop_locals[op.pc - 1] = head, first + count
+            elif while_captures and op.name == "CLOSE" and op.pc + 1 < len(cfg.code):
+                back = cfg.code[op.pc + 1]
+                if back.name == "JMP" and back.target is not None and back.target < op.pc:
+                    while_closes[op.pc] = back.target
     merged: dict[Value, set[Value]] = defaultdict(set)
     for group in ssa.phis.values():
         for phi in group.values():
@@ -576,7 +584,15 @@ def closed_intervals(
             start = ssa.lifetimes[value][0]
             if repeating[start] or repeating[end]:
                 loop_body = loop_locals.get(end)
-                if not loop_body or cfg.owner[start] != loop_body[0] or reg < loop_body[1]:
+                if loop_body:
+                    if cfg.owner[start] != loop_body[0] or reg < loop_body[1]:
+                        break
+                elif (
+                    (loop_head := while_closes.get(end)) is None
+                    or not cfg.dominates(loop_head, cfg.owner[start])
+                    or not cfg.dominates(cfg.owner[start], cfg.owner[end])
+                    or not cfg.dominates(cfg.owner[start], cfg.owner[pc])
+                ):
                     break
             elif cfg.owner[start] != cfg.owner[pc]:
                 break
@@ -628,6 +644,8 @@ def closed_intervals(
                 for value in values:
                     names.values[value] = label
                 names.scopes[label] = start + 1, end
+                if end in while_closes and (repeating[start] or repeating[end]):
+                    names.loop_captures[label] = start, end
                 labels.add(label)
             slots[reg] = labels
             result.add(reg)

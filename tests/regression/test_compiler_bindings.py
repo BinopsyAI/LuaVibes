@@ -44,6 +44,59 @@ def _exact(compiler: Compiler, text: str) -> str:
 
 
 @pytest.mark.parametrize(
+    "text",
+    [
+        "local function f(x) return x end; return {ready=f}",
+        "local k=1; local function f(x) return k+x end; "
+        "local function g(x) return x-k end; return {inc=f, dec=g}",
+        "local function f(x) return x end; return {ready=f, later=function(y) return y end}",
+        "return {ready=function(x) return x end}",
+    ],
+)
+def test_returned_table_keeps_closure_allocation_order(compiler: Compiler, text: str) -> None:
+    _exact(compiler, text)
+    chunk = compiler.compile(text)
+    result = reconstruct(chunk, strict=True)
+    assert result.source_map
+    rows = [r for r in result.source_map["lines"] if r["function"] == "main"]
+    code = listing(chunk)["functions"][0]["instructions"]
+    allocated = next(i["pc"] for i in code if i["name"] in ("NEWTABLE", "TNEW", "TDUP"))
+    for op in code[: allocated - 1]:
+        if op["name"] in ("CLOSURE", "FNEW"):
+            assert any(row["pc"] == op["pc"] and row["end_pc"] < allocated for row in rows)
+
+
+@pytest.mark.parametrize("prefix", ["", "local f,g,h,t=F,G,H,T;"])
+def test_nested_argument_reuses_a_later_capture_slot(compiler: Compiler, prefix: str) -> None:
+    _exact(
+        compiler,
+        prefix
+        + """return function(a,b,c)
+            local v=f(g(a, b or fallback, other, c))
+            local r=setmetatable({key=v},t)
+            local x=h(function() r:use() end)
+            r.close=x
+            return r
+        end""",
+    )
+
+
+def test_open_callee_capture_is_read_before_lazy_arguments(compiler: Compiler) -> None:
+    text = """
+    local function first(v) return 10 + v end
+    local function second(v) return 20 + v end
+    local callee=first
+    local function replace() callee=second; return 2 end
+    local function pair(v) return v end
+    return callee(pair(flag or replace())), callee(3)
+    """
+    result = reconstruct(compiler.compile(text), strict=True)
+    for body in (text, result.source):
+        harness = "local a,b=(function()\n" + body + "\nend)()\nassert(a==12 and b==23)"
+        assert execute(runtime(compiler), harness.encode()) == (b"", b"")
+
+
+@pytest.mark.parametrize(
     "body",
     [
         "for k,v in next,a do use(k,v) end",

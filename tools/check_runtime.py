@@ -27,11 +27,13 @@ from runtime_compare import (
     SUBSTITUTES,
     CallbackSequence,
     Input,
+    Invocation,
     KeyedTable,
     Pair,
     Returns,
     TableRef,
     compare,
+    completed_steps,
     execute_pairs,
     failure_steps,
     fingerprint,
@@ -121,6 +123,16 @@ def _object(fields: list[tuple[str, Any]]) -> Any:
     return obj
 
 
+def _invocation(item: Any) -> Invocation:
+    if not isinstance(item, dict) or set(item) - {"result", "path", "args"}:
+        raise ValueError("expected an invocation with args and optional result and path")
+    args = item.get("args")
+    path = item.get("path", [])
+    if not isinstance(args, list) or not isinstance(path, list):
+        raise ValueError("invocation args and path must be arrays")
+    return Invocation(tuple(args), item.get("result", 1), tuple(path))
+
+
 def read_vectors(data: bytes) -> list[dict[str, Any]]:
     inputs = json.loads(data, object_pairs_hook=_object)
     if not isinstance(inputs, list) or not 1 <= len(inputs) <= MAX_VECTORS:
@@ -129,8 +141,8 @@ def read_vectors(data: bytes) -> list[dict[str, Any]]:
     for item in inputs:
         if isinstance(item, list):
             item = {"args": item}
-        if not isinstance(item, dict) or set(item) - {"args", "captures", "calls"}:
-            raise ValueError("expected an argument list or an object with args, captures and calls")
+        if not isinstance(item, dict) or set(item) - {"args", "captures", "calls", "invoke"}:
+            raise ValueError("expected a list or a vector with args, captures, calls and invoke")
         args = item.get("args")
         captures = item.get("captures", [])
         calls = item.get("calls", 1)
@@ -138,7 +150,13 @@ def read_vectors(data: bytes) -> list[dict[str, Any]]:
             raise ValueError("args and captures must be arrays")
         if type(calls) is not int or not 1 <= calls <= 4:
             raise ValueError("calls must be an integer from 1 through 4")
-        vectors.append(dict(args=args, captures=captures, calls=calls))
+        row = dict(args=args, captures=captures, calls=calls)
+        if "invoke" in item:
+            steps = item["invoke"]
+            if not isinstance(steps, list) or not 1 <= len(steps) <= 3 or calls != 1:
+                raise ValueError("use one to three invocations after a single test call")
+            row["invoke"] = tuple(_invocation(step) for step in steps)
+        vectors.append(row)
     return vectors
 
 
@@ -162,7 +180,9 @@ def assessment(samples: list[tuple[Reply, Reply]]) -> dict[str, Any]:
         else:
             reason = "incomplete-observation"
     elif grade == "behavior-mismatch":
-        if outcome(a) == outcome(b) == "error":
+        if "unavailable" in (outcome(a), outcome(b)):
+            reason = "different-completed-calls"
+        elif outcome(a) == outcome(b) == "error":
             reason = "effects-before-error"
         elif "error" in (outcome(a), outcome(b)):
             reason = "one-sided-error"
@@ -175,6 +195,8 @@ def assessment(samples: list[tuple[Reply, Reply]]) -> dict[str, Any]:
     elif grade == "unsupported":
         if {outcome(a), outcome(b)} & {"output-limit", "event-limit"}:
             reason = "observation-limit"
+        elif "unavailable" in (outcome(a), outcome(b)):
+            reason = "unavailable-invocation"
         else:
             reason = (
                 "blocked-dependency"
@@ -188,13 +210,11 @@ def assessment(samples: list[tuple[Reply, Reply]]) -> dict[str, Any]:
             item: dict[str, Any] = dict(
                 status=outcome(r), exit_status=r.status, sha256=fingerprint(r)
             )
-            if outcome(r) in ("ok", "opaque"):
-                steps = r.output.partition(b"|")[2].split(b";")
-            elif (failed := failure_steps(r)) is not None:
-                steps = failed[0]
+            steps = completed_steps(r)
+            if outcome(r) == "unavailable":
+                item["unavailable_call"] = len(steps) + 1
+            elif failure_steps(r) is not None:
                 item["failed_call"] = len(steps) + 1
-            else:
-                steps = []
             if steps:
                 item["return_counts"] = [
                     int(m[1]) for step in steps if (m := re.match(rb"([0-9]{1,3}):", step))
@@ -249,6 +269,7 @@ def evaluate(
             repeats=row["calls"],
             libraries=libraries,
             substitutes=substitutes,
+            invoke=row.get("invoke", ()),
         )
         size += sum(map(len, item))
         if size > MAX_CASE_BYTES:
@@ -270,7 +291,10 @@ def evaluate(
             else:
                 rounds.append(execute_pairs(pair.profile, block))
         for index, pairs in enumerate(zip(*rounds, strict=True), start):
-            results.append(dict(index=index, **assessment(list(pairs))))
+            result = dict(index=index, **assessment(list(pairs)))
+            if follow := vectors[index].get("invoke"):
+                result["invocations"] = len(follow)
+            results.append(result)
     totals = Counter(r["grade"] for r in results)
     grade = (
         "behavior-mismatch"
@@ -340,7 +364,7 @@ def main() -> int:
     run.add_argument(
         "--jit-live-tables",
         action="store_true",
-        help="use live LuaJIT table padding for sparse open lists (requires --libraries)",
+        help="target loaded LuaJIT iteration order and sparse lists (padding needs --libraries)",
     )
     run.add_argument("--no-patterns", action="store_true")
     args = ap.parse_args()

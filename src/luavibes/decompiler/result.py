@@ -194,6 +194,26 @@ class LineMap:
                 close = max(close, stop)
         return (close, (end,)) if close + 1 < end else None
 
+    def _callback_store(self, pc: int) -> int | None:
+        """Find a precomputed closure's only use as a later table field."""
+        lift = self.lift
+        producer = lift.code[pc]
+        if producer.name != "CLOSURE":
+            return None
+        slot = producer.a
+        value = lift.ssa.writes[pc].get(slot)
+        if value is None or len(uses := lift.ssa.uses.get(value, [])) != 1:
+            return None
+        store = lift.code[uses[0]]
+        if (
+            store.name in ("SETTABLE", "SETFIELD", "SETI")
+            and store.a > slot == store.c
+            and not (store.modern and store.k)
+            and lift.ssa.reads[store.pc].get(slot) == value
+        ):
+            return native(lift.p, store.pc)
+        return None
+
     def record(self, s: Statement, text: str, role: str) -> None:
         p = self.lift.p
         pc = s.pc
@@ -263,6 +283,8 @@ class LineMap:
             if role == "field" and (field := self._separate_field(s, end)):
                 end, stores = field
                 extra += stores
+            if role == "assign" and (store := self._callback_store(pc)) is not None and store > end:
+                extra += (store,)
             if marker is not None and not first <= marker <= end:
                 extra += (marker,)
             if delayed := self.lift.folder.delayed_tables:
