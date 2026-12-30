@@ -2241,6 +2241,68 @@ class Folder:
             and first.pc > init.pc
         )
 
+    def _record_children(self, parts: list[Statement], reg: int) -> list[Statement]:
+        """Reattach private child constructors before matching a whole list batch."""
+
+        def private(tmp: Statement, ref: Expr, store: Statement) -> bool:
+            return (
+                tmp.kind == "assign"
+                and tmp.pc >= 0
+                and ref.pc == store.pc
+                and not tmp.local
+                and len(tmp.lhs) == len(tmp.rhs) == 1
+                and tmp.lhs[0].kind == ref.kind == "reg"
+                and tmp.lhs[0].reg == ref.reg > reg
+                and tmp.lhs[0].text == ref.text
+                and ref.text not in self.captured
+                and ref.text not in self.local_names
+                and (tmp.pc, store.pc) not in self.guidance.retain
+                and self._single_use(tmp, ref.reg, ref)
+            )
+
+        result: list[Statement] = []
+        for store in parts:
+            left, source = store.lhs[0], store.rhs[0]
+            if (
+                not result
+                or left.kind not in ("field", "index")
+                or left.args[0].reg != reg
+                or store.local
+                or store.start in self.targets
+            ):
+                result.append(store)
+                continue
+            child = result[-1]
+            if (
+                child.rhs[0].kind != "table"
+                or child.last + 1 != store.start
+                or not private(child, source, store)
+                or self._field_order(child, store) == "value"
+            ):
+                result.append(store)
+                continue
+            first = child.start
+            if _key(left) is None:
+                # A computed key must have its own producer just before
+                # the child. Keep the key, value and store in that order.
+                key = left.args[1]
+                if (
+                    len(result) < 2
+                    or result[-2].last + 1 != first
+                    or key.reg >= source.reg
+                    or not private(result[-2], key, store)
+                ):
+                    result.append(store)
+                    continue
+                producer = result.pop(-2)
+                first = producer.start
+                left = replace(left, args=(left.args[0], _single_value(producer)))
+            result.pop()
+            # Keep the store PC. The caller still proves ownership, the
+            # complete batch offset and the order before the list flush.
+            result.append(replace(store, start=first, lhs=(left,), rhs=(_single_value(child),)))
+        return result
+
     def _mixed_list(self, flush: Statement, output: list[Statement] | None = None) -> bool:
         """Recover list values evaluated before intervening record fields.
 
@@ -2288,7 +2350,10 @@ class Folder:
         computed = False
         cursor = part.last + 1
         contiguous = True
-        for stmt in output[start + 1 :]:
+        parts = output[start + 1 :]
+        if recovered:
+            parts = self._record_children(parts, reg)
+        for stmt in parts:
             left, value = stmt.lhs[0], stmt.rhs[0]
             contiguous &= stmt.start == cursor
             cursor = stmt.last + 1

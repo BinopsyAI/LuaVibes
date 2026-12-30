@@ -87,6 +87,39 @@ def test_quoted_record_keys_after_short_circuit_fields(version: str, mode: str) 
 
 
 @pytest.mark.parametrize("version", RELEASES)
+@pytest.mark.parametrize("key", ['"a.a"', '"end"', "1", "key(1)"])
+@pytest.mark.parametrize("first", [False, True])
+def test_private_record_child_keeps_its_list_batch(version: str, key: str, first: bool) -> None:
+    cc = Compiler("target", RELEASES[version][0], "strip")
+    record = f"[{key}]={{value=mark(2) or empty()}}"
+    items = [record, "mark(1)"] if first else ["mark(1)", record]
+    body = "return {" + ", ".join([*items, "tail(3)"]) + "}"
+    original = cc.compile(body)
+    result = reconstruct(original, strict=True)
+    assert not result.generated_functions
+    assert compare_chunks(original, cc.compile(result.source)).status == "exact"
+
+
+@pytest.mark.parametrize("version", RELEASES)
+def test_computed_key_overlap_and_escaped_child_identity(version: str) -> None:
+    compare(
+        version,
+        """
+        local function mark(n) print("field", n) return n end
+        local function key(n) print("key", n) return n end
+        local function tail() print("tail") return 7,nil,9 end
+        for i=1,5 do
+            local list={mark(1),[key(i)]={v=mark(2) or ""},tail()}
+            print(list[1],list[2],list[3],list[4],list[5] and list[5].v)
+        end
+        local child={v=mark(2) or ""}
+        local parent={mark(1),["a.a"]=child,["end"]=child,tail()}
+        print(parent["end"]==child,parent["a.a"]==parent["end"])
+        """,
+    )
+
+
+@pytest.mark.parametrize("version", RELEASES)
 def test_quoted_record_keeps_later_mutations_separate(version: str) -> None:
     compare(
         version,
