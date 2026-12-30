@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections import deque
 from collections.abc import Iterator
 from typing import Any
 
@@ -103,56 +104,82 @@ def line_report(
         hits, regular = events(r, len(code))
         # Do not include a trace when the instrumented result differs
         # from even one of the unmodified original executions.
-        accepted = bool(baseline["original"]) and all(
-            v["status"] == "ok" and v["sha256"] == fingerprint(regular)
-            for v in baseline["original"]
+        original = baseline["original"]
+        agreed = bool(original) and all(
+            v["status"] == "ok" and v["sha256"] == original[0]["sha256"] for v in original
         )
-        if (
-            regular.status == 0
-            and regular.output == b"limit"
-            and len(code) > 1
-            and baseline["original"]
-            and all(v["status"] == "ok" for v in baseline["original"])
-            and len({v["sha256"] for v in baseline["original"]}) == 1
-        ):
-            limited.append(len(trials))
-        trials.append(
-            dict(index=baseline["index"], accepted=accepted, pcs=hits if accepted else [])
+        accepted = (
+            agreed and outcome(regular) == "ok" and fingerprint(regular) == original[0]["sha256"]
         )
+        trial: dict[str, Any] = dict(
+            index=baseline["index"], accepted=accepted, pcs=hits if accepted else []
+        )
+        if regular.status == 0 and regular.output == b"limit":
+            trial["full_status"] = "timeout"
+            if not agreed:
+                trial["retry_skipped"] = "unconfirmed-original"
+            elif len(code) <= 1:
+                trial["retry_skipped"] = "single-instruction"
+            else:
+                trial["windows"] = []
+                limited.append(len(trials))
+        trials.append(trial)
+
+    def window(lo: int, hi: int, retry: list[int], depth: int) -> list[int]:
+        piece = with_pc_lines(pair.original, window=(lo, hi))
+        delta = len(piece) + len(str(len(piece))) - len(marked) - len(str(len(marked)))
+        failed = []
+        digest = hashlib.sha256(piece).hexdigest()
+        interval = dict(depth=depth, first=lo, last=hi, marked_sha256=digest)
+        indices = []
+        for i in retry:
+            if sizes[i] + delta <= MAX_PACKET:
+                indices.append(i)
+            else:
+                trials[i]["windows"].append(
+                    dict(interval, status="packet-limit", accepted=False, observed=0)
+                )
+        for i, reply in zip(indices, replies(piece, indices), strict=True):
+            hits, regular = events(reply, len(code))
+            if any(not lo <= pc <= hi for pc in hits):
+                raise ValueError("line event outside trace window")
+            accepted = (
+                outcome(regular) == "ok"
+                and fingerprint(regular) == result["vectors"][i]["original"][0]["sha256"]
+            )
+            trial = trials[i]
+            trial["windows"].append(
+                dict(
+                    interval,
+                    status=outcome(regular),
+                    accepted=accepted,
+                    observed=len(hits) if accepted else 0,
+                )
+            )
+            if accepted:
+                trial["accepted"] = True
+                trial["pcs"].extend(hits)
+            elif regular.status == 0 and regular.output == b"limit":
+                failed.append(i)
+        return failed
+
     if limited:
-        # Hook work is charged to the instruction limit. Two independent
-        # runs can observe smaller windows without increasing that limit.
-        # Never use the partial trace of a stopped run.
+        # Hook work counts against the instruction limit. Only subdivide a
+        # window that hit that same guest limit. Three levels give at most
+        # fourteen retries, with no repeated work on a successful window.
+        pending = deque([(1, len(code), limited, 0)])
+        while pending:
+            lo, hi, retry, depth = pending.popleft()
+            if depth == 3 or lo == hi:
+                continue
+            mid = (lo + hi) // 2
+            # A successful later interval can finish before earlier subdivisions.
+            for first, last in ((lo, mid), (mid + 1, hi)):
+                failed = window(first, last, retry, depth + 1)
+                if failed:
+                    pending.append((first, last, failed, depth + 1))
         for i in limited:
-            trials[i]["full_status"] = "timeout"
-            trials[i]["windows"] = []
-        mid = (len(code) + 1) // 2
-        for lo, hi in ((1, mid), (mid + 1, len(code))):
-            piece = with_pc_lines(pair.original, window=(lo, hi))
-            delta = len(piece) + len(str(len(piece))) - len(marked) - len(str(len(marked)))
-            indices = [i for i in limited if sizes[i] + delta <= MAX_PACKET]
-            digest = hashlib.sha256(piece).hexdigest()
-            for i, reply in zip(indices, replies(piece, indices), strict=True):
-                hits, regular = events(reply, len(code))
-                if any(not lo <= pc <= hi for pc in hits):
-                    raise ValueError("line event outside trace window")
-                accepted = (
-                    outcome(regular) == "ok"
-                    and fingerprint(regular) == result["vectors"][i]["original"][0]["sha256"]
-                )
-                trial = trials[i]
-                trial["windows"].append(
-                    dict(
-                        first=lo,
-                        last=hi,
-                        marked_sha256=digest,
-                        status=outcome(regular),
-                        accepted=accepted,
-                    )
-                )
-                if accepted:
-                    trial["accepted"] = True
-                    trial["pcs"].extend(hits)
+            trials[i]["pcs"].sort()
     observed = {pc for trial in trials for pc in trial["pcs"]}
     details = []
     for op in code:

@@ -120,6 +120,108 @@ def test_only_matching_windows_supply_trace_evidence(
     assert len({part["marked_sha256"] for part in trial["windows"]}) == 2
 
 
+def test_retries_only_subdivide_timed_out_intervals(
+    fixtures: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    raw = (fixtures / "dialects/luajit-v2.1-strip.luac").read_bytes()
+    pair = prepare(raw, "0_1", allow_captures=True)
+    assert len(load(pair.original).main.code) == 5
+    # Vectors have different reasons for stopping. The first succeeds on
+    # shorter intervals. The second differs in a half and the third has
+    # inconsistent ordinary observations, so neither gets another retry.
+    done, diff = b"ok|0:|0:", b"ok|1:n|0:"
+    runs = iter(
+        [
+            [b"pc|3|limit", b"pc|3|limit", b"pc|4|limit"],
+            [b"pc|2|limit", b"pc|1|" + diff],
+            [b"pc|5|" + done, b"pc|4|blocked"],
+            [b"pc|1|limit"],
+            [b"pc|3|" + done],
+            [b"pc|1|" + done],
+            [b"pc|2|" + diff],
+        ]
+    )
+
+    def simulate(profile: str, packets: list[bytes]) -> list[Reply]:
+        batch = next(runs)
+        assert len(packets) == len(batch)
+        return [Reply(0, value) for value in batch]
+
+    monkeypatch.setattr(runtime_coverage, "run_guest", simulate)
+    agreed = dict(status="ok", sha256=fingerprint(Reply(0, done)))
+    changed = dict(status="ok", sha256=fingerprint(Reply(0, diff)))
+    result = dict(
+        libraries=False,
+        vectors=[
+            dict(index=i, original=[agreed, other])
+            for i, other in enumerate((agreed, agreed, changed))
+        ],
+    )
+    vectors = [dict(args=[v], captures=[None] * pair.capture_count, calls=1) for v in range(3)]
+    report = line_report(load(raw), "main.1", pair, vectors, result)
+    a, b, c = report["trials"]
+    assert a["pcs"] == [1, 3, 5] and a["accepted"]
+    assert [x["depth"] for x in a["windows"]] == [1, 1, 2, 2, 3, 3]
+    assert [x["observed"] for x in a["windows"]] == [0, 1, 0, 1, 1, 0]
+    assert not b["pcs"] and not b["accepted"] and len(b["windows"]) == 2
+    assert not c["pcs"] and "windows" not in c
+    assert c["full_status"] == "timeout" and c["retry_skipped"] == "unconfirmed-original"
+    assert report["observed"] == 3 and next(runs, None) is None
+
+
+def test_window_that_exceeds_the_packet_limit_is_reported(
+    fixtures: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    raw = (fixtures / "dialects/luajit-v2.1-strip.luac").read_bytes()
+    pair = prepare(raw, "0_1", allow_captures=True)
+    full = runtime_coverage.with_pc_lines(pair.original)
+    launches = []
+
+    def mark(data: bytes, *, window: tuple[int, int] | None = None) -> bytes:
+        # Only the original full copy can fit. Neither synthetic oversized
+        # copy is sent to a guest, even when there are no eligible vectors.
+        return full if window is None else full + bytes(runtime_coverage.MAX_PACKET)
+
+    def simulate(profile: str, packets: list[bytes]) -> list[Reply]:
+        launches.append(len(packets))
+        return [Reply(0, b"pc|2|limit")]
+
+    monkeypatch.setattr(runtime_coverage, "run_guest", simulate)
+    monkeypatch.setattr(runtime_coverage, "with_pc_lines", mark)
+    record = dict(status="ok", sha256=fingerprint(Reply(0, b"ok|0:|0:")))
+    result = dict(libraries=False, vectors=[dict(index=0, original=[record])])
+    vector = dict(args=[], captures=[None] * pair.capture_count, calls=1)
+    trial = line_report(load(raw), "main.1", pair, [vector], result)["trials"][0]
+    assert launches == [1] and not trial["accepted"] and not trial["pcs"]
+    assert [w["status"] for w in trial["windows"]] == ["packet-limit"] * 2
+
+
+def test_position_retries_are_bounded(fixtures: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    raw = (fixtures / "dialects/luajit-v2.1-strip.luac").read_bytes()
+    chunk = load(raw)
+    target = max(chunk.main.walk(), key=lambda item: len(item[1].code))[0]
+    pair = prepare(raw, target, module=target == "main", allow_captures=True)
+    count = 0
+
+    def simulate(profile: str, packets: list[bytes]) -> list[Reply]:
+        nonlocal count
+        count += 1
+        return [Reply(0, b"pc||limit")]
+
+    monkeypatch.setattr(runtime_coverage, "run_guest", simulate)
+    record = dict(status="ok", sha256=fingerprint(Reply(0, b"ok|0:|0:")))
+    result = dict(libraries=False, vectors=[dict(index=0, original=[record])])
+    vector = dict(args=[], captures=[None] * pair.capture_count, calls=1)
+    trial = line_report(chunk, target, pair, [vector], result)["trials"][0]
+    assert not trial["accepted"] and not trial["pcs"]
+    assert 1 < count <= 15
+    if len(load(pair.original).main.code) >= 8:
+        assert count == 15
+    assert len(trial["windows"]) == count - 1
+    assert all(not w["observed"] and 1 <= w["depth"] <= 3 for w in trial["windows"])
+
+
 if os.environ.get("LUAVIBES_TEST_KVM") == "1":
     from check_runtime import evaluate
     from runtime_engines import compiler_path
