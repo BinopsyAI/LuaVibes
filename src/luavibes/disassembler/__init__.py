@@ -11,7 +11,7 @@ from ..analysis.cfg import possible_closes
 from ..chunk.prototype import Chunk, Constant, Prototype
 from ..errors import ChunkError, LuaError
 from ..inspection.selection import count_label, raw_prefix, selected
-from ..ir import Effects, check, effects, owners
+from ..ir import Effects, c_tail_results, check, effects, owners
 from ..literals import literal
 from ..opcodes import Instruction, OpcodeTable, instructions
 from ..opcodes.tables import MM
@@ -46,19 +46,6 @@ def _registers(regs: tuple[int, ...]) -> str:
     return ", ".join(f"R{r}" for r in regs)
 
 
-def _c_fallthrough(p: Prototype, i: Instruction) -> bool:
-    # In Lua 5.0 through 5.3 a C callee returns to the next instruction. A Lua
-    # callee still reuses the frame. Lowered dialects have their own VM.
-    return (
-        i.name == "TAILCALL"
-        and i.version <= "5.3"
-        and not p.native_pcs
-        and not p.stack_version
-        and i.pc + 1 < len(p.code)
-        and (i.version != "5.0" or not i.c)
-    )
-
-
 def _open_ranges(p: Prototype, i: Instruction) -> dict[str, int]:
     """Open values may extend beyond the statically addressable registers."""
     spans = {}
@@ -68,7 +55,9 @@ def _open_ranges(p: Prototype, i: Instruction) -> dict[str, int]:
         spans["open_read_from"] = i.a
     elif i.name == "SETLISTO" or (i.name == "SETLIST" and i.version != "5.0" and not i.b):
         spans["open_read_from"] = p.list_starts.get(i.pc, i.a + 1)
-    if (i.name in ("CALL", "VARARG") and not i.count) or _c_fallthrough(p, i):
+    if (i.name in ("CALL", "VARARG") and not i.count) or (
+        c_tail_results(p, i) is not None and (i.version != "5.0" or not i.c)
+    ):
         spans["open_write_from"] = i.a
     return spans
 
@@ -127,9 +116,10 @@ def describe(
         comments.append("hidden varargs")
     if i.version == "5.5" and i.name == "VARARGPREP":
         comments.append("vararg table" if p.flags & 2 else "hidden varargs, nil placeholder")
-    if _c_fallthrough(p, i):
-        e = replace(e, writes=tuple(range(i.a, p.stack)))
-        comments.append(f"C callee resumes at pc {i.pc + 2} with open results")
+    if (results := c_tail_results(p, i)) is not None:
+        e = replace(e, writes=tuple(results))
+        width = count_label(i.c - 1, "result") if i.version == "5.0" and i.c else "open results"
+        comments.append(f"C callee resumes at pc {i.pc + 2} with {width}")
     comments.extend(_register_comments(e, _open_ranges(p, i), None if i.name == "RETURN" else i.a))
     if close_reads:
         comments.append("may close " + _registers(close_reads))
@@ -227,7 +217,7 @@ def _listing(
                     **asdict(e),
                     **({"close_reads": close_reads} if close_reads else {}),
                     **_open_ranges(p, i),
-                    **({"c_return_pc": i.pc + 2} if _c_fallthrough(p, i) else {}),
+                    **({"c_return_pc": i.pc + 2} if c_tail_results(p, i) is not None else {}),
                     "comment": comment,
                 }
             )

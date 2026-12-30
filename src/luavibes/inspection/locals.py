@@ -136,6 +136,7 @@ def lifetimes(
                         start=v + 1,
                         end=b.stop,
                         reachable=v in info.cfg.idom,
+                        may_exit=not b.successors or info.cfg.code[b.stop - 1].name == "TAILCALL",
                         successors=[k + 1 for k in b.successors],
                         live_in=sorted(b.live_in),
                         live_out=sorted(b.live_out),

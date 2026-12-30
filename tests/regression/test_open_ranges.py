@@ -7,7 +7,7 @@ from build_luau import PROFILES
 from pattern_compilers import Compiler
 from targets import RELEASES
 
-from luavibes import control_flow, disassemble, listing, reconstruct, references
+from luavibes import control_flow, disassemble, lifetimes, listing, reconstruct, references
 from luavibes.inspection.flow import graphviz
 from luavibes.luau.lower import lower as lower_luau
 
@@ -96,6 +96,36 @@ def test_tailcall_result_path(compiler: Compiler) -> None:
     assert current["may_exit"] and current["ipdom"] == 0
     assert current["successors"] == ([after] if resumes else [])
     assert ("Lua callee exits this frame" in graphviz({"functions": [cfg]})) == resumes
+    blocks = lifetimes(raw, ssa=True)["functions"][0]["blocks"]
+    ssa_tail = next(b for b in blocks if b["end"] == tail["pc"])
+    assert ssa_tail["may_exit"] and ssa_tail["successors"] == current["successors"]
+    if resumes:
+        resumed = next(b for b in blocks if b["start"] == after)
+        assert resumed["reachable"]
+        writes = ssa_tail["instructions"][-1]["writes"]
+        assert writes and writes == resumed["instructions"][0]["reads"]
+
+
+@pytest.mark.parametrize("count", [0, 1, 2])
+def test_50_fixed_tail_results(count: int) -> None:
+    old = Compiler("legacy", "5.0.3", "strip")
+    try:
+        old.provenance()
+    except (OSError, ValueError):
+        pytest.skip("optional Lua 5.0 compiler unavailable")
+    c = old.compile("return f()")
+    tail = next(i for i in listing(c)["functions"][0]["instructions"] if i["name"] == "TAILCALL")
+    # The Lua 5.0 VM shares CALL's C field on this path. The compiler emits
+    # zero, so vary the field in memory without running the modified chunk.
+    c.main.code[tail["pc"] - 1] |= (count + 1) << 6
+    site = listing(c)["functions"][0]["instructions"][tail["pc"] - 1]
+    assert site["c_return_pc"] == tail["pc"] + 1
+    assert site["writes"] == tuple(range(count))
+    assert "open_write_from" not in site
+    assert f"with {count} result" in site["comment"]
+    blocks = lifetimes(c, ssa=True)["functions"][0]["blocks"]
+    assert blocks[0]["successors"] == [site["c_return_pc"]]
+    assert len(blocks[0]["instructions"][-1]["writes"]) == count
 
 
 def test_named_and_hidden_vararg_slots() -> None:

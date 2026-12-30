@@ -8,7 +8,7 @@ from itertools import pairwise
 
 from ..chunk.prototype import Prototype
 from ..errors import ChunkError, ReconstructionError
-from ..ir import Effects, check, check_owners, effects, owners
+from ..ir import Effects, c_tail_results, check, check_owners, effects, owners
 from ..opcodes import Instruction, OpcodeTable, instructions
 from ..opcodes.tables import MM, RETURNS, TESTS
 
@@ -168,6 +168,7 @@ def graph(
     bindings = {pc for pc, parent in owned.items() if code[parent].name == "CLOSURE"}
     flow: list[Effects] = []
     closes = possible_closes(code, p.stack) if vm_effects else {}
+    continuations: set[int] = set()
     for i in code:
         if not i.known:
             raise ReconstructionError(
@@ -177,6 +178,9 @@ def graph(
         check(p, code, i, e)
         if i.pc in closes:
             e = replace(e, reads=tuple(dict.fromkeys((*e.reads, *closes[i.pc]))))
+        if vm_effects and (results := c_tail_results(p, i)) is not None:
+            e = replace(e, writes=tuple(results))
+            continuations.add(i.pc)
         # The fallback metamethod is part of the preceding arithmetic instruction.
         if i.pc in bindings or i.name in MM:
             e = Effects()
@@ -198,6 +202,8 @@ def graph(
     owner: list[int] = []
     for start, stop in pairwise(boundaries):
         successors = tuple(dict.fromkeys(v for v in _successors(code[stop - 1]) if v < size))
+        if stop - 1 in continuations:
+            successors = (stop,)
         blocks[start] = Block(start, stop, successors)
         owner.extend([start] * (stop - start))
     for b in blocks.values():
@@ -206,7 +212,9 @@ def graph(
     edges = {v: b.successors for v, b in blocks.items()}
     reverse = {v: tuple(b.predecessors) for v, b in blocks.items()}
     # Synthetic exit joins distinct returns. Endless loops have no post-dominator.
-    reverse[size] = tuple(v for v, b in blocks.items() if not b.successors)
+    reverse[size] = tuple(
+        v for v, b in blocks.items() if not b.successors or b.stop - 1 in continuations
+    )
     dom = immediate_dominators(edges, 0)
     post = immediate_dominators(reverse, size)
     return Graph(code, flow, blocks, owner, dom, post, bindings)

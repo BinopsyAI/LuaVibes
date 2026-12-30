@@ -18,6 +18,22 @@ class Effects:
     upvalues: tuple[int, ...] = ()
 
 
+def c_tail_results(p: Prototype, i: Instruction) -> range | None:
+    """Slots filled if a C callee resumes this frame. None means no continuation."""
+    if (
+        i.name != "TAILCALL"
+        or i.version > "5.3"
+        or p.native_pcs
+        or p.stack_version
+        or i.pc + 1 >= len(p.code)
+    ):
+        return None
+    # Lua 5.0 shares CALL's result adjustment. The later VMs always request
+    # an open set of results from a C tail callee, regardless of field C.
+    stop = min(p.stack, i.a + i.c - 1) if i.version == "5.0" and i.c else p.stack
+    return range(i.a, stop)
+
+
 def captures(p: Prototype, code: list[Instruction], i: Instruction) -> list[Upvalue]:
     if i.bx >= len(p.children):
         raise ChunkError(f"pc {i.pc + 1}: invalid child reference {i.bx}")
