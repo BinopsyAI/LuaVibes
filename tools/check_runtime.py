@@ -25,6 +25,7 @@ from targets import ROOT, digest
 sys.path.insert(0, str(ROOT / "src"))
 from runtime_compare import (
     SUBSTITUTES,
+    CallbackSequence,
     Input,
     KeyedTable,
     Pair,
@@ -110,6 +111,13 @@ def _object(fields: list[tuple[str, Any]]) -> Any:
         if not isinstance(values, list) or len(values) > 64:
             raise ValueError("expected an array of up to 64 callback results")
         return Returns(tuple(values))
+    if set(obj) == {"$sequence"}:
+        steps = obj["$sequence"]
+        if not isinstance(steps, list) or not 1 <= len(steps) <= 64:
+            raise ValueError("expected 1 to 64 callback steps")
+        if not all(isinstance(step, list) and len(step) <= 64 for step in steps):
+            raise ValueError("expected an array of up to 64 results per callback step")
+        return CallbackSequence(tuple(tuple(step) for step in steps))
     return obj
 
 

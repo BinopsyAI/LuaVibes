@@ -145,6 +145,7 @@ local function note(event, ...)
   events[events.n]=event .. ":" .. encode({pack(...)})
 end
 local next_proxy=0
+local callback
 local function proxy()
   if next_proxy>=256 then error(unsupported,0) end
   next_proxy=next_proxy+1
@@ -176,6 +177,13 @@ local function proxy()
       if dependency==1 then return false end
       if dependency==2 then return true end
       if dependency==3 then return 1 end
+      if dependency==5 then return 0 end
+      if dependency==6 then return "" end
+      if dependency==7 then return {} end
+      if dependency==8 then
+        -- Each factory call returns a fresh one-row iterator and state.
+        return callback(nil,nil,{{n=2,1,"item"}}),{},nil
+      end
       return proxy()
     end,
   })
@@ -185,14 +193,21 @@ end
 -- A callback has a unique identity and a predetermined result. Snapshot
 -- its argument values immediately, before the caller can mutate a table.
 local callback_id = 0
-local function callback(kind,results)
+callback=function(kind,results,sequence)
   callback_id = callback_id+1
   local name = "c" .. callback_id
+  local step=0
   local function invoke(...)
     if events.n>=64 then error(unsupported,0) end
     local args=pack(...)
     events.n=events.n+1
     events[events.n]=name .. ":" .. encode({args})
+    if sequence then
+      step=step+1
+      local row=sequence[step]
+      if not row then return nil end
+      return unpack(row,1,row.n)
+    end
     if results then return unpack(results,1,results.n) end
     if kind==0 then return nil end
     if kind==1 then return true end
@@ -212,6 +227,19 @@ local function take(depth)
   local tag, data = token:sub(1,1),token:sub(2)
   if token == "e" then return env end
   if token == "o" then return proxy() end
+  if tag == "q" then
+    local count = assert(tonumber(data))
+    assert(count>=1 and count<=64 and count%1==0)
+    local steps={}
+    for i=1,count do
+      local width=assert(tonumber(read("*l")))
+      assert(width>=0 and width<=64 and width%1==0)
+      local values={n=width}
+      for j=1,width do values[j]=take(depth+1) end
+      steps[i]=values
+    end
+    return callback(nil,nil,steps)
+  end
   if tag == "u" then
     local count = assert(tonumber(data))
     assert(count>=0 and count<=64)
@@ -265,7 +293,7 @@ if options then
   for i=1,bindings.n do bindings[i]=take(0) end
   local substitute=read("*l")
   if substitute then
-    dependency=tonumber(assert(substitute:match("^D([0-4])$")))
+    dependency=tonumber(assert(substitute:match("^D([0-8])$")))
     assert(not read(1))
   end
 end

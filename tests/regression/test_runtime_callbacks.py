@@ -6,7 +6,16 @@ import os
 
 import pytest
 from check_runtime import read_vectors
-from runtime_compare import Input, Returns, compare, execute_pairs, packet, value
+from runtime_compare import (
+    CallbackSequence,
+    Input,
+    Returns,
+    TableRef,
+    compare,
+    execute_pairs,
+    packet,
+    value,
+)
 
 
 def test_read_callback_tuples_and_nested_tables() -> None:
@@ -33,7 +42,93 @@ def test_limit_callback_results_and_recursive_descriptions() -> None:
     assert value(arg).endswith(b"r1\n")
 
 
+def test_sequence_preserves_arity_and_cross_step_references() -> None:
+    (row,) = read_vectors(b'[[{"$sequence":[[],[null],[{}],[{"$ref":1},false]]}]]')
+    fixture = CallbackSequence(((), (None,), ({},), (TableRef(1), False)))
+    assert row["args"] == [fixture]
+    assert value(fixture) == b"q4\n0\n1\nn\n1\nm0\n2\nr1\nf\n"
+    with pytest.raises(ValueError, match="table reference"):
+        value(CallbackSequence(((TableRef(1),), ({},))))
+
+
+@pytest.mark.parametrize("bad", [b"null", b"[]", b"[1]", b"[{}]", b"[" + b"[]," * 64 + b"[]]"])
+def test_sequence_requires_bounded_result_rows(bad: bytes) -> None:
+    with pytest.raises(ValueError, match="callback step"):
+        read_vectors(b'[[{"$sequence":' + bad + b"}]]")
+    with pytest.raises(ValueError, match="callback step"):
+        value(CallbackSequence(((None,) * 65,)))
+    with pytest.raises(ValueError, match="callback step"):
+        value(CallbackSequence(((),) * 65))
+
+
 if os.environ.get("LUAVIBES_TEST_KVM") == "1":
+
+    @pytest.mark.parametrize("engine", ["lua51", "lua54", "lua55", "luajit-v2.0", "luajit-fr1"])
+    def test_live_sequences_and_inert_dependency_results(engine: str) -> None:
+        def request(code: bytes, *, policy: str | None = None) -> bytes:
+            args = [CallbackSequence(((1, False), (2, "value"), (), (None,)))]
+            return packet(
+                "S",
+                b"return function(f) " + code + b" end",
+                args,
+                substitutes=policy,
+                libraries=True,
+            )
+
+        cases = []
+        for policy, expr in [
+            ("zero", b"v==0"),
+            ("empty-string", b"v==''"),
+            ("empty-table", b"next(v)==nil"),
+        ]:
+            cases.append(
+                (
+                    request(b"local v=fixture(); return " + expr, policy=policy),
+                    request(b"fixture(); return true", policy=policy),
+                )
+            )
+        cases.append(
+            (
+                request(
+                    b"local a,b,c,d=f(); local k,v=f(); return a,b,k,v,select('#',f()),select('#',f()),select('#',f())"
+                ),
+                request(b"f();f();f();f();f();return 1,false,2,'value',0,1,1"),
+            )
+        )
+        cases.append(
+            (
+                request(
+                    b"local n=0; for k,v in fixture() do n=n+1;assert(k==1 and v=='item') end return n",
+                    policy="iterator",
+                ),
+                request(
+                    b"local step,t,k=fixture(); k=step(t,k);step(t,k);return 1", policy="iterator"
+                ),
+            )
+        )
+        cases.append(
+            (
+                request(b"local a,b=f();return a,b"),
+                request(b"f();return 1,true"),
+            )
+        )
+        expected = ["behavior-match"] * (len(cases) - 1) + ["behavior-mismatch"]
+        assert [compare(a, b) for a, b in execute_pairs(engine, cases)] == expected
+
+    def test_live_sequence_position_and_suppressed_dependencies() -> None:
+        seq = CallbackSequence(((1,), (2,)))
+        source = b"return function(f) return f() end"
+        pair = (
+            packet("S", source, [seq], repeats=2),
+            packet("S", source, [Returns((1,))], repeats=2),
+        )
+        blocked = [
+            packet("S", b"return function() return io end", [], substitutes=policy)
+            for policy in ("zero", "empty-string", "empty-table", "iterator")
+        ]
+        repeated, *denied = execute_pairs("lua54", [pair, *((p, p) for p in blocked)])
+        assert compare(*repeated) == "behavior-mismatch"
+        assert all(a.output == b.output == b"blocked" for a, b in denied)
 
     @pytest.mark.parametrize("engine", ["lua51", "lua54", "luajit-fr1"])
     def test_live_callback_results_and_object_effects(engine: str) -> None:

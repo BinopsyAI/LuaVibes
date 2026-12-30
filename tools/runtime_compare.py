@@ -46,7 +46,17 @@ def engine(chunk: Chunk) -> str:
     raise LuaError("no matching isolated interpreter")
 
 
-SUBSTITUTES = ("nil", "false", "true", "one", "object")
+SUBSTITUTES = (
+    "nil",
+    "false",
+    "true",
+    "one",
+    "object",
+    "zero",
+    "empty-string",
+    "empty-table",
+    "iterator",
+)
 
 
 class Input(Enum):
@@ -67,6 +77,13 @@ class Returns:
     """A recording callback with a fixed result tuple, including trailing nils."""
 
     values: tuple[Any, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class CallbackSequence:
+    """Successive result tuples. After the last tuple, each call returns nil."""
+
+    steps: tuple[tuple[Any, ...], ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,6 +109,21 @@ def value(v: Any, depth: int = 0, seen: dict[int, int] | None = None) -> bytes:
         if seen is None or type(v.index) is not int or not 1 <= v.index <= len(seen):
             raise ValueError("table reference must identify a current or previous input table")
         return f"r{v.index}\n".encode("ascii")
+    if isinstance(v, CallbackSequence):
+        if not 1 <= len(v.steps) <= 64:
+            raise ValueError("expected 1 to 64 callback steps")
+        if seen is None:
+            seen = {}
+        data = bytearray(f"q{len(v.steps)}\n".encode("ascii"))
+        for step in v.steps:
+            if not isinstance(step, tuple) or len(step) > 64:
+                raise ValueError("expected up to 64 results per callback step")
+            data.extend(f"{len(step)}\n".encode("ascii"))
+            for element in step:
+                data.extend(value(element, depth + 1, seen))
+                if len(data) > MAX_PACKET:
+                    raise ValueError("oversize callback sequence")
+        return bytes(data)
     if isinstance(v, Returns):
         if len(v.values) > 64:
             raise ValueError("too many synthetic callback results")

@@ -93,6 +93,8 @@ For inputs that represent callbacks, use `{"$input":"return-first"}`, `return-ni
 
 Use `{"$returns":[7,null,false]}` to supply a callback with an exact result tuple. An empty array means zero results. An array containing a single `null` means one nil result. A callback may have up to 64 fixed results. Returned tables retain their identity across calls. These are data fixtures and cannot contain Lua source.
 
+Use `{"$sequence":[[1,"first"],[2,"second"],[null]]}` for a callback that advances on each call. This example supplies two iterator rows and then stops. A sequence accepts 1 to 64 steps, each containing up to 64 results. An empty step returns zero results. Every call after the last step returns one nil. The position persists across repeated calls in the same vector and resets for each independent replay. Table references can point back to tables from earlier steps.
+
 The following input supplies a function that returns a table and a trailing nil. The second argument is a distinct recording object. Accessing a missing field on the object creates another recording object. Repeated lookups return the same field until it is assigned a different value. Calls return nil unless you select a different result with `--substitutes`.
 
 ```json
@@ -101,7 +103,9 @@ The following input supplies a function that returns a table and a trailing nil.
 ]
 ```
 
-By default the test environment blocks external lookups. `--libraries` exposes selected computational primitives and string, table, math and bit operations. `--substitutes nil|false|true|one|object` explicitly models unknown dependencies with inert recorders. Imports return synthetic objects. Calls on them return the chosen value. The runner records lookups, writes and calls. It never resolves vendor packages. Treat these results as evidence about the simulated interaction only. Two matching closure shapes remain inconclusive. A different visible field, a different result type or a one-sided error can still disprove agreement. File access, OS commands and dynamic loading stay unavailable to the test program.
+By default the test environment blocks external lookups. `--libraries` exposes selected computational primitives and string, table, math and bit operations. `--substitutes` explicitly models unknown dependencies with inert recorders. Imports return synthetic objects. For calls on these objects choose `nil`, `false`, `true`, `zero`, `one`, `empty-string`, `empty-table`, `object` or `iterator`. Each `empty-table` result is a fresh plain table. The `iterator` policy supplies an iterator, a fresh state table and nil control. Each iterator yields `1, "item"` once, then nil.
+
+The runner records lookups, writes and calls. It never resolves vendor packages. Treat these results as evidence about the simulated interaction only. Two matching closure shapes remain inconclusive. A different visible field, a different result type or a one-sided error can still disprove agreement. File access, OS commands and dynamic loading stay unavailable to the test program.
 
 ## Reading the results
 
