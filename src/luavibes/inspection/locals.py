@@ -137,17 +137,7 @@ def lifetimes(
                         end=b.stop,
                         reachable=v in info.cfg.idom,
                         may_exit=not b.successors or info.cfg.code[b.stop - 1].name == "TAILCALL",
-                        **(
-                            {
-                                "write_edge": dict(
-                                    kind=b.write_edge.kind,
-                                    target=b.write_edge.target + 1,
-                                    registers=b.write_edge.registers,
-                                )
-                            }
-                            if b.write_edge
-                            else {}
-                        ),
+                        **({"write_edge": b.write_edge.record()} if b.write_edge else {}),
                         successors=[k + 1 for k in b.successors],
                         live_in=sorted(b.live_in),
                         live_out=sorted(b.live_out),

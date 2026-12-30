@@ -5,7 +5,11 @@ from __future__ import annotations
 import pytest
 
 from luavibes.analysis import analyze
-from luavibes.chunk.prototype import Prototype
+from luavibes.chunk.header import Header
+from luavibes.chunk.prototype import Chunk, Prototype
+from luavibes.jit.lower import IR_TABLE, lower
+from luavibes.jit.opcodes import NAMES
+from luavibes.jit.reader import JitPrototype
 from luavibes.opcodes import TABLES
 
 
@@ -78,6 +82,30 @@ def test_entering_companion_jump_does_not_copy() -> None:
     assert not ssa.writes[3]
 
 
+@pytest.mark.parametrize("version", ["LuaJIT 2.0", "LuaJIT 2.1"])
+@pytest.mark.parametrize("copy", ["ISTC", "ISFC"])
+def test_normalized_copy_with_another_jump_entry(version: str, copy: str) -> None:
+    def word(name: str, a: int, d: int) -> int:
+        return NAMES[version].index(name) | (a << 8) | (d << 16)
+
+    words = [
+        word("IST", 0, 2),
+        word("JMP", 3, 32769),
+        word(copy, 0, 1),
+        word("JMP", 3, 32769),
+        word("RET1", 0, 2),
+        word("RET1", 0, 2),
+    ]
+    header = Header(version, "little", None, None, 4, None, 8, False, None, 0)
+    p = JitPrototype(None, 0, 0, 3, 0, 3, code=words)
+    normalized = lower(Chunk(header, p, 0, 0))
+    info = analyze(normalized.main, "5.1", IR_TABLE, vm_effects=True)
+    assert not info.writes[3]
+    assert info.phis[3][0].incoming == {1: (0, 0), 2: info.writes[2][0]}
+    assert info.reads[4][0] == (0, 0)
+    assert info.reads[5][0] == info.phis[3][0].value
+
+
 @pytest.mark.parametrize("version", ["5.1", "5.2", "5.3"])
 def test_numeric_loop_legacy_variants(version: str) -> None:
     ops = {n: k for k, (n, _) in TABLES[version].entries.items()}
@@ -86,3 +114,41 @@ def test_numeric_loop_legacy_variants(version: str) -> None:
     ssa = analyze(p, version, vm_effects=True)
     assert ssa.reads[1][3] == (3, 0)
     assert ssa.reads[2][3] == ssa.writes[0][3]
+
+
+@pytest.mark.parametrize("start", ["LOADI", "LOADF", "MOVE"])
+def test_lua54_empty_loop_preserves_only_the_float_index(start: str) -> None:
+    ops = {n: k for k, (n, _) in TABLES["5.4"].entries.items()}
+
+    def number(name: str, reg: int, value: int) -> int:
+        return ops[name] | (reg << 7) | ((65535 + value) << 15)
+
+    words = [
+        number(start, 0, 2) if start != "MOVE" else ops[start],
+        number("LOADI", 1, 1),
+        number("LOADI", 2, 1),
+        number("LOADI", 3, 42),
+        ops["FORPREP"] | (1 << 15),
+        ops["MOVE"] | (4 << 7),
+        ops["FORLOOP"] | (2 << 15),
+        ops["RETURN1"] | (3 << 7),
+    ]
+    p = Prototype(None, 0, 0, 1, 0, 5, code=words)
+    info = analyze(p, "5.4", vm_effects=True)
+    edge = info.cfg.blocks[0].write_edge
+    assert edge and edge.kind == "fallthrough" and edge.target == 5
+    initial, prepared = info.writes[3][3], info.writes[4][3]
+    assert info.phis[7][3].incoming[0] == (initial if start == "LOADF" else prepared)
+    assert (3 in edge.registers) == (start == "LOADF")
+    if start == "LOADI":
+        assert edge.registers == (1,)
+        assert set(info.writes[4]) == {1, 3}
+        assert info.reads[5][0] == info.phis[5][0].value
+        assert info.phis[5][0].incoming[0] == info.writes[0][0]
+    if start == "MOVE":
+        assert edge.integer_on_skip == (3,)
+        assert info.reads[4][3] == initial
+        p.code[-1] = ops["RETURN0"]
+        assert 3 not in analyze(p, "5.4", vm_effects=True).reads[4]
+    else:
+        assert not edge.integer_on_skip and 3 not in info.reads[4]

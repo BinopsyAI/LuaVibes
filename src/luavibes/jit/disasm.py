@@ -117,6 +117,9 @@ def _records(p: JitPrototype, chunk: Chunk) -> Iterator[tuple[Op, dict[str, Any]
                     flow="iterator",
                     specialized_target=following.target + 1,
                     exhausted_pc=i.pc + 3,
+                    write_edge=dict(
+                        kind="next-key", target=following.target + 1, registers=(i.a - 1,)
+                    ),
                 )
                 if (i.pc, i.a) in guards:
                     row["generic_pc"] = following.pc + 1
@@ -164,6 +167,9 @@ def _description(p: JitPrototype, i: Op, row: dict[str, Any]) -> str:
         return text
     if "fixed_returns" in row:
         return "return " + _values(a, row["fixed_returns"], row["open_returns"])
+    if n in ("ISTC", "ISFC"):
+        when = "truthy" if n == "ISTC" else "falsy"
+        return f"read R{i.d}, write R{a} only if {when} and execute the next jump"
     if n == "ISNEXT" and "control_register" in row:
         return (
             f"test R{a - 3} for next, table R{a - 2}, control R{a - 1}, "

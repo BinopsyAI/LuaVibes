@@ -11,7 +11,7 @@ from ..analysis.cfg import possible_closes
 from ..chunk.prototype import Chunk, Constant, Prototype
 from ..errors import ChunkError, LuaError
 from ..inspection.selection import count_label, raw_prefix, selected
-from ..ir import Effects, c_tail_results, check, effects, owners, write_edge
+from ..ir import Effects, c_tail_results, check, effects, forprep_modes, owners, write_edge
 from ..literals import literal
 from ..opcodes import Instruction, OpcodeTable, instructions
 from ..opcodes.tables import MM
@@ -114,13 +114,14 @@ def describe(
     owner: int | None = None,
     close_reads: tuple[int, ...] = (),
     scratch: tuple[int, ...] = (),
+    prep_mode: str | None = None,
 ) -> tuple[Effects, str]:
     comments: list[str] = []
     e = Effects()
     if not i.known:
         return e, f"unknown opcode {i.opcode}, raw {i.word:#010x}"
     try:
-        e = effects(p, code, i)
+        e = effects(p, code, i, prep_mode=prep_mode)
         if i.version == "5.5" and i.name == "VARARGPREP":
             # The source SSA models a named vararg as a parameter at
             # entry. The VM populates its slot during the prologue.
@@ -149,11 +150,14 @@ def describe(
         width = count_label(i.c - 1, "result") if i.version == "5.0" and i.c else "open results"
         comments.append(f"C callee resumes at pc {i.pc + 2} with {width}")
     plain = e
-    if edge := write_edge(p, i):
-        plain = replace(e, writes=tuple(r for r in e.writes if r not in edge.registers))
+    if edge := write_edge(p, i, prep_mode):
+        guarded = edge.registers + edge.integer_on_skip
+        plain = replace(e, writes=tuple(r for r in e.writes if r not in guarded))
         comments.append(
             f"write {_registers(edge.registers)} on {edge.kind} to pc {edge.target + 1}"
         )
+        for r in edge.integer_on_skip:
+            comments.append(f"write R{r} on integer setup or fallthrough")
     comments.extend(
         _register_comments(plain, _open_ranges(p, i), None if i.name == "RETURN" else i.a)
     )
@@ -230,11 +234,12 @@ def _listing(
         code = list(instructions(p, chunk.version, table))
         owned = owners(p, code)
         closes = possible_closes(code, p.stack)
+        modes = forprep_modes(p, code)
         rows = []
         for i in code:
             close_reads = closes.get(i.pc, ())
             scratch = _scratch(p, i)
-            edge = write_edge(p, i)
+            edge = write_edge(p, i, modes.get(i.pc))
             e, comment = describe(
                 p,
                 code,
@@ -243,6 +248,7 @@ def _listing(
                 owner=owned.get(i.pc),
                 close_reads=close_reads,
                 scratch=scratch,
+                prep_mode=modes.get(i.pc),
             )
             rows.append(
                 {
@@ -269,15 +275,7 @@ def _listing(
                     **asdict(e),
                     **({"close_reads": close_reads} if close_reads else {}),
                     **({"scratch_writes": scratch} if scratch else {}),
-                    **(
-                        {
-                            "write_edge": dict(
-                                kind=edge.kind, target=edge.target + 1, registers=edge.registers
-                            )
-                        }
-                        if edge
-                        else {}
-                    ),
+                    **({"write_edge": edge.record()} if edge else {}),
                     **_open_ranges(p, i),
                     **({"c_return_pc": i.pc + 2} if c_tail_results(p, i) is not None else {}),
                     "comment": comment,
@@ -360,6 +358,7 @@ def disassemble(
         code = list(instructions(p, chunk.version, table))
         owned = owners(p, code)
         closes = possible_closes(code, p.stack)
+        modes = forprep_modes(p, code)
         for i in code:
             _, comment = describe(
                 p,
@@ -369,6 +368,7 @@ def disassemble(
                 owner=owned.get(i.pc),
                 close_reads=closes.get(i.pc, ()),
                 scratch=_scratch(p, i),
+                prep_mode=modes.get(i.pc),
             )
             line = str(p.lines[i.pc]) if p.lines and p.lines[i.pc] > 0 else "-"
             row = f"{i.pc + 1:6}  [{line}]  {i.name:12} {operands(i):16}"

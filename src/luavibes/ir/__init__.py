@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from ..chunk.prototype import Prototype, Upvalue
 from ..errors import ChunkError
 from ..opcodes import Instruction
-from ..opcodes.tables import BINARY, COMPARE, STACK_COMPARE, UNARY
+from ..opcodes.tables import BINARY, COMPARE, STACK_COMPARE, TESTS, UNARY
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,15 +25,59 @@ class WriteEdge:
     target: int
     registers: tuple[int, ...]
     kind: str = "taken"
+    integer_on_skip: tuple[int, ...] = ()
+
+    def record(self) -> dict[str, object]:
+        """Use the one-based destinations of the public views."""
+        data: dict[str, object] = dict(
+            kind=self.kind, target=self.target + 1, registers=self.registers
+        )
+        if self.integer_on_skip:
+            data["integer_on_skip"] = self.integer_on_skip
+        return data
 
 
-def write_edge(p: Prototype, i: Instruction) -> WriteEdge | None:
-    """Conditional assignments at native PUC branches, in zero-based PCs."""
-    if p.native_pcs or p.stack_version or p.loop_layout:
+def forprep_modes(p: Prototype, code: list[Instruction]) -> dict[int, str]:
+    """Prove Lua 5.4 integer vs floating preparation from straight-line producers."""
+    if not code or code[0].version != "5.4" or not any(i.name == "FORPREP" for i in code):
+        return {}
+    joins = {i.target for i in code if i.target is not None}
+    # Tests may skip the following word even if it is not a normal JMP.
+    joins.update(i.pc + 2 for i in code if i.name in TESTS)
+    facts: dict[int, str] = {}
+    known: dict[int, str] = {}
+    for i in code:
+        if i.pc in joins:
+            known.clear()
+        if i.name in ("LOADI", "LOADF"):
+            known[i.a] = "integer" if i.name == "LOADI" else "float"
+        elif i.name == "LOADK" and i.bx < len(p.constants):
+            value = p.constants[i.bx]
+            known[i.a] = "integer" if type(value) is int else "float"
+        elif i.name == "MOVE":
+            known[i.a] = known.get(i.b, "unknown")
+        else:
+            if i.name == "FORPREP":
+                # The limit is converted separately. Only the initial
+                # value and the step select the integer fast path.
+                types = {known.get(i.a), known.get(i.a + 2)}
+                if types == {"integer"}:
+                    facts[i.pc] = "integer"
+                elif "float" in types:
+                    facts[i.pc] = "float"
+            known.clear()
+    return facts
+
+
+def write_edge(p: Prototype, i: Instruction, mode: str | None = None) -> WriteEdge | None:
+    """Conditional assignments in the register machine, in zero-based PCs."""
+    if p.stack_version or p.loop_layout:
         return None
     a = i.a
     if i.test_copy:
         return WriteEdge(i.pc + 1, (a,), "execute-next")
+    if p.native_pcs:
+        return None
     if i.name == "TFORLOOP":
         if i.version == "5.1":
             # The iterator always returns values. Only the continuing path
@@ -51,7 +95,13 @@ def write_edge(p: Prototype, i: Instruction) -> WriteEdge | None:
     if i.name == "FORPREP" and i.modern:
         # An empty loop skips initialization. In 5.4 the integer path can
         # still initialize A+3 before the empty-range check.
-        return WriteEdge(i.pc + 1, (a, a + 1, a + 2), "fallthrough")
+        slots = (a, a + 1, a + 2)
+        if i.version == "5.4" and mode == "integer":
+            return WriteEdge(i.pc + 1, (a + 1,), "fallthrough")
+        if i.version == "5.4" and mode == "float":
+            return WriteEdge(i.pc + 1, (*slots, a + 3), "fallthrough")
+        maybe = (a + 3,) if i.version == "5.4" and mode is None else ()
+        return WriteEdge(i.pc + 1, slots, "fallthrough", maybe)
     return None
 
 
@@ -85,7 +135,9 @@ def captures(p: Prototype, code: list[Instruction], i: Instruction) -> list[Upva
     ]
 
 
-def effects(p: Prototype, code: list[Instruction], i: Instruction) -> Effects:
+def effects(
+    p: Prototype, code: list[Instruction], i: Instruction, *, prep_mode: str | None = None
+) -> Effects:
     n, a, b, c = i.name, i.a, i.b, i.c
     reads: list[int] = []
     writes: list[int] = []
@@ -206,7 +258,11 @@ def effects(p: Prototype, code: list[Instruction], i: Instruction) -> Effects:
         # FORPREP may coerce all three operands in place. Lua 5.4 also
         # initializes a separate visible index. Lua 5.5 reuses the third
         # slot for that index and keeps the step in A+1 across iterations.
-        if n == "FORPREP" and not p.stack_version and p.loop_layout is None:
+        if n == "FORPREP" and i.version == "5.4" and prep_mode == "integer":
+            # No coercions. Only the limit becomes a counter, while the
+            # visible index is initialized even if the loop is skipped.
+            writes.extend((a + 1, a + 3))
+        elif n == "FORPREP" and not p.stack_version and p.loop_layout is None:
             writes.extend(span(a, 4 if i.version == "5.4" else 3))
         else:
             writes.append(a)

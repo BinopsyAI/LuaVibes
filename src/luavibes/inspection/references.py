@@ -172,6 +172,10 @@ def _references(f: Record, version: str) -> Iterator[Record]:
                     yield ref(role, f"{kind}{k}", may_close=True)
                 elif field == "writes" and (edge := r.get("write_edge")) and k in edge["registers"]:
                     yield ref(role, f"R{k}", condition=edge["kind"], successor_pc=edge["target"])
+                elif field == "writes" and k in r.get("write_edge", {}).get("integer_on_skip", ()):
+                    yield ref(role, f"R{k}", condition="integer-or-fallthrough")
+                elif field == "writes" and r["name"] == "ISNEXT":
+                    yield ref(role, f"R{k}", condition="specialized")
                 elif field == "writes" and k in r.get("scratch_writes", ()):
                     if "generic_pc" in r and k != r.get("scratch_register"):
                         yield ref(role, f"R{k}", scratch=True, condition="generic")
@@ -256,6 +260,10 @@ def reference_text(data: Record) -> str:
                 why += " (metamethod only)"
             if "successor_pc" in r:
                 why += f" (on {r['condition']} to PC {r['successor_pc']})"
+            elif r.get("condition") == "integer-or-fallthrough":
+                why += " (on integer setup or fallthrough)"
+            elif r.get("condition") == "specialized":
+                why += " (specialized path only)"
             if "child" in r:
                 why += f" -> {r['child']}.U{r['slot']}"
                 if "binding_label" in r:

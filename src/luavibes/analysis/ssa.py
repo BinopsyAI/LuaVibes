@@ -47,7 +47,9 @@ def _liveness(g: Graph) -> None:
         use[v], kill[v] = set(), set()
         for pc in range(b.start, b.stop):
             use[v].update(set(g.effects[pc].reads) - kill[v])
-            guarded = b.write_edge.registers if pc == b.stop - 1 and b.write_edge else ()
+            guarded: tuple[int, ...] = ()
+            if pc == b.stop - 1 and b.write_edge:
+                guarded = b.write_edge.registers + b.write_edge.integer_on_skip
             kill[v].update(reg for reg in g.effects[pc].writes if reg not in guarded)
     todo = deque(reversed(g.blocks))
     queued = set(todo)
@@ -61,7 +63,8 @@ def _liveness(g: Graph) -> None:
             live = set()
             for s in block.successors:
                 incoming = g.blocks[s].live_in
-                live.update(incoming.difference(edge.registers) if s == edge.target else incoming)
+                defined = edge.registers + edge.integer_on_skip
+                live.update(incoming.difference(defined) if s == edge.target else incoming)
         new = use[v] | (live - kill[v])
         if new != block.live_in:
             block.live_in = new
@@ -332,6 +335,17 @@ def analyze(
                     captured.update(e.reads)
                 for reg in e.reads:
                     reads[pc][reg] = use(reg, pc)
+                if pc == block.stop - 1 and block.write_edge:
+                    # Unknown numeric mode. A skipped floating-point loop
+                    # preserves the old slot. Retain the dependency only
+                    # when a consumer on the skip path can observe it.
+                    edge = block.write_edge
+                    for reg in edge.integer_on_skip:
+                        if any(
+                            s != edge.target and reg in g.blocks[s].live_in
+                            for s in block.successors
+                        ):
+                            reads[pc][reg] = use(reg, pc)
                 for reg in e.writes:
                     writes[pc][reg] = define(reg, pc)
                     if (

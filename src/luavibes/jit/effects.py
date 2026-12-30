@@ -113,6 +113,10 @@ def effects(p: JitPrototype, i: Op, flags: int) -> dict[str, Any]:
         flow = "test"
     else:
         flow = "next"
+    if n in ("ISTC", "ISFC"):
+        row["write_edge"] = dict(kind="execute-next", target=i.pc + 2, registers=(a,))
+    elif n in ("ITERL", "IITERL") and a:
+        row["write_edge"] = dict(kind="taken", target=target, registers=(a - 1,))
     row.update(
         reads=tuple(dict.fromkeys(reads)),
         writes=tuple(dict.fromkeys(writes)),

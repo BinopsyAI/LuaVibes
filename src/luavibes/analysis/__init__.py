@@ -81,6 +81,8 @@ def dump_ssa(
                     edge = b.write_edge
                     slots = ", ".join(_value(info.writes[pc][r]) for r in edge.registers)
                     expr += f"  [{slots} only on {edge.kind} to B{edge.target}]"
+                    for r in edge.integer_on_skip:
+                        expr += f"  [R{r} retained on a floating-point skip]"
                 lines.append(f"  {pc + 1:4}  " + (f"{out} = " if out else "") + expr)
         lines.append("  lifetimes")
         for var, (start, end) in sorted(info.lifetimes.items()):

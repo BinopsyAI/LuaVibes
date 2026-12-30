@@ -15,6 +15,7 @@ from ..ir import (
     check,
     check_owners,
     effects,
+    forprep_modes,
     owners,
     write_edge,
 )
@@ -179,15 +180,14 @@ def graph(
     flow: list[Effects] = []
     closes = possible_closes(code, p.stack) if vm_effects else {}
     continuations: set[int] = set()
-    native_assignments = (
-        vm_effects and not p.native_pcs and not p.stack_version and not p.loop_layout
-    )
+    native_assignments = vm_effects and not p.stack_version and not p.loop_layout
+    modes = forprep_modes(p, code) if native_assignments else {}
     for i in code:
         if not i.known:
             raise ReconstructionError(
                 f"pc {i.pc + 1}: unsupported instruction {i.name} ({i.word:#010x})"
             )
-        e = effects(p, code, i)
+        e = effects(p, code, i, prep_mode=modes.get(i.pc))
         check(p, code, i, e)
         if i.pc in closes:
             e = replace(e, reads=tuple(dict.fromkeys((*e.reads, *closes[i.pc]))))
@@ -223,7 +223,10 @@ def graph(
         if stop - 1 in continuations:
             successors = (stop,)
         block = blocks[start] = Block(start, stop, successors)
-        if native_assignments and (edge := write_edge(p, code[stop - 1])) is not None:
+        if (
+            native_assignments
+            and (edge := write_edge(p, code[stop - 1], modes.get(stop - 1))) is not None
+        ):
             if edge.target in successors and len(successors) == 2:
                 block.write_edge = edge
             elif edge.target in successors:

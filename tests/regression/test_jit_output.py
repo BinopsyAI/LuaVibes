@@ -123,6 +123,12 @@ def test_iterator_register_effects(jit: Compiler, bind: str) -> None:
     assert step["specialized_target"] == loop["target"]
     assert step["exhausted_pc"] == pc + 2
     assert step["generic_pc"] == pc + 1
+    assert step["write_edge"] == dict(kind="next-key", target=loop["target"], registers=(base - 1,))
+    assert loop["write_edge"] == dict(kind="taken", target=loop["target"], registers=(base - 1,))
+    assert (
+        next(r for r in refs if r["pc"] == first["pc"] and r["role"] == "write")["condition"]
+        == "specialized"
+    )
     expected = {("next-key", loop["target"]), ("exhausted", pc + 2), ("generic", pc + 1)}
     graph = control_flow(chunk)
     edges = graph["functions"][0]["edges"]
@@ -145,6 +151,20 @@ def test_iterator_register_effects(jit: Compiler, bind: str) -> None:
     assert ordinary["a"] - 1 not in ordinary["writes"]
     assert "generic_pc" not in ordinary
     assert "(generic path only)" not in call_text(calls(plain))
+
+
+@pytest.mark.parametrize(("op", "operator"), [("ISTC", "or"), ("ISFC", "and")])
+def test_conditional_copy_marks_the_jump_path(jit: Compiler, op: str, operator: str) -> None:
+    chunk = jit.compile(f"return function(a,b) return a {operator} b end")
+    code = listing(chunk)["functions"][1]["instructions"]
+    test, jump = code[:2]
+    assert test["name"] == op and jump["name"] == "JMP"
+    assert test["write_edge"] == dict(kind="execute-next", target=2, registers=(test["a"],))
+    assert test["comment"] in disassemble(chunk)
+    sites = references(chunk)["functions"][1]["references"]
+    selected = next(r for r in sites if r["role"] == "write" and r["pc"] == 1)
+    assert selected["condition"] == "execute-next" and selected["successor_pc"] == 2
+    assert selected["target"] == f"R{test['a']}"
 
 
 def test_iterator_without_a_specialization_guard(jit: Compiler) -> None:
