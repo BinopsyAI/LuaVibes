@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from collections import deque
+from dataclasses import dataclass, field, replace
 from itertools import pairwise
 
 from ..chunk.prototype import Prototype
@@ -98,7 +99,67 @@ def _successors(i: Instruction) -> tuple[int, ...]:
     return (dest,)
 
 
-def graph(p: Prototype, version: str, table: OpcodeTable | None = None) -> Graph:
+def possible_closes(code: list[Instruction], stack: int) -> dict[int, tuple[int, ...]]:
+    """Find resource slots a normal path can close, in reverse registration order.
+
+    Keep the set of pending resources separate from captured locals. Only
+    TBC and the hidden fourth iterator result can register a close handler.
+    A join admits a slot if any path can still carry it. Skip known nil and
+    false initializers, but do not assume a call returns a particular value.
+    """
+    if not code or not code[0].modern or not any(i.name in ("TBC", "TFORPREP") for i in code):
+        return {}
+
+    def registration(op: Instruction, prev: Instruction | None) -> int:
+        if op.name not in ("TBC", "TFORPREP"):
+            return 0
+        source = op.a if op.name == "TBC" else op.a + 3
+        if source >= stack:
+            return 0
+        if prev and (
+            (prev.name == "LOADNIL" and prev.a <= source <= prev.a + prev.b)
+            or (prev.name in ("LOADFALSE", "LFALSESKIP") and prev.a == source)
+        ):
+            return 0
+        # 5.5 swaps the closing value and the control before registering it.
+        if op.name == "TFORPREP" and op.version == "5.5":
+            source -= 1
+        return 1 << source
+
+    incoming = [-1] * len(code)
+    incoming[0] = registration(code[0], None)
+    todo = deque([0])
+    queued = {0}
+    closing: dict[int, int] = {}
+    while todo:
+        pc = todo.popleft()
+        queued.remove(pc)
+        i = code[pc]
+        active = incoming[pc]
+        if i.name == "CLOSE" or (i.name == "RETURN" and i.k):
+            keep = (1 << i.a) - 1 if i.name == "CLOSE" else 0
+            if active & ~keep:
+                closing[pc] = active & ~keep
+            active &= keep
+        for dest in _successors(i):
+            if not 0 <= dest < len(code):
+                continue
+            after = active | registration(code[dest], i)
+            old = incoming[dest]
+            if old == -1 or after & ~old:
+                incoming[dest] = after if old == -1 else old | after
+                if dest not in queued:
+                    queued.add(dest)
+                    todo.append(dest)
+    return {
+        pc: tuple(r for r in reversed(range(mask.bit_length())) if mask & (1 << r))
+        for pc, mask in closing.items()
+    }
+
+
+def graph(
+    p: Prototype, version: str, table: OpcodeTable | None = None, *, vm_effects: bool = False
+) -> Graph:
     code = list(instructions(p, version, table))
     size = len(code)
     starts = {0, size}
@@ -106,6 +167,7 @@ def graph(p: Prototype, version: str, table: OpcodeTable | None = None) -> Graph
     check_owners(code, owned)
     bindings = {pc for pc, parent in owned.items() if code[parent].name == "CLOSURE"}
     flow: list[Effects] = []
+    closes = possible_closes(code, p.stack) if vm_effects else {}
     for i in code:
         if not i.known:
             raise ReconstructionError(
@@ -113,6 +175,8 @@ def graph(p: Prototype, version: str, table: OpcodeTable | None = None) -> Graph
             )
         e = effects(p, code, i)
         check(p, code, i, e)
+        if i.pc in closes:
+            e = replace(e, reads=tuple(dict.fromkeys((*e.reads, *closes[i.pc]))))
         # The fallback metamethod is part of the preceding arithmetic instruction.
         if i.pc in bindings or i.name in MM:
             e = Effects()

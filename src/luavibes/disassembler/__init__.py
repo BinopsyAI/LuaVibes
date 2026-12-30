@@ -7,6 +7,7 @@ import math
 from dataclasses import asdict, replace
 from typing import Any
 
+from ..analysis.cfg import possible_closes
 from ..chunk.prototype import Chunk, Constant, Prototype
 from ..errors import ChunkError, LuaError
 from ..inspection.selection import count_label, raw_prefix, selected
@@ -95,6 +96,7 @@ def describe(
     variant: str = "standard",
     *,
     owner: int | None = None,
+    close_reads: tuple[int, ...] = (),
 ) -> tuple[Effects, str]:
     comments: list[str] = []
     e = Effects()
@@ -129,6 +131,9 @@ def describe(
         e = replace(e, writes=tuple(range(i.a, p.stack)))
         comments.append(f"C callee resumes at pc {i.pc + 2} with open results")
     comments.extend(_register_comments(e, _open_ranges(p, i), None if i.name == "RETURN" else i.a))
+    if close_reads:
+        comments.append("may close " + _registers(close_reads))
+        e = replace(e, reads=tuple(dict.fromkeys((*e.reads, *close_reads))))
     for index in e.upvalues:
         name = p.upvalues[index].name
         comments.append(f"U{index}" + ("=" + literal(name, i.version) if name else ""))
@@ -190,9 +195,13 @@ def _listing(
     for path, p in selected(chunk, function, children):
         code = list(instructions(p, chunk.version, table))
         owned = owners(p, code)
+        closes = possible_closes(code, p.stack)
         rows = []
         for i in code:
-            e, comment = describe(p, code, i, chunk.header.variant, owner=owned.get(i.pc))
+            close_reads = closes.get(i.pc, ())
+            e, comment = describe(
+                p, code, i, chunk.header.variant, owner=owned.get(i.pc), close_reads=close_reads
+            )
             rows.append(
                 {
                     "pc": i.pc + 1,
@@ -216,6 +225,7 @@ def _listing(
                     "sj": i.sj,
                     "target": i.target + 1 if i.target is not None else None,
                     **asdict(e),
+                    **({"close_reads": close_reads} if close_reads else {}),
                     **_open_ranges(p, i),
                     **({"c_return_pc": i.pc + 2} if _c_fallthrough(p, i) else {}),
                     "comment": comment,
@@ -297,8 +307,16 @@ def disassemble(
         )
         code = list(instructions(p, chunk.version, table))
         owned = owners(p, code)
+        closes = possible_closes(code, p.stack)
         for i in code:
-            _, comment = describe(p, code, i, chunk.header.variant, owner=owned.get(i.pc))
+            _, comment = describe(
+                p,
+                code,
+                i,
+                chunk.header.variant,
+                owner=owned.get(i.pc),
+                close_reads=closes.get(i.pc, ()),
+            )
             line = str(p.lines[i.pc]) if p.lines and p.lines[i.pc] > 0 else "-"
             row = f"{i.pc + 1:6}  [{line}]  {i.name:12} {operands(i):16}"
             if raw:

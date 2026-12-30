@@ -97,7 +97,7 @@ def lifetimes(
         functions.append(f)
         if chunk.inspection_only or ((chunk.is_luau or chunk.is_stack) and p is original):
             continue
-        info = analyze(p, header.version, table, header=header)
+        info = analyze(p, header.version, table, header=header, vm_effects=True)
         definitions = {
             value: pc for pc, writes in enumerate(info.writes) for value in writes.values()
         }

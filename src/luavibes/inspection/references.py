@@ -168,7 +168,10 @@ def _references(f: Record, version: str) -> Iterator[Record]:
             if field == "upvalues" and r["name"].startswith(("USET", "SETUPVAL")):
                 role = "write"
             for k in dict.fromkeys(r.get(field, ())):
-                yield ref(role, f"{kind}{k}")
+                if field == "reads" and k in r.get("close_reads", ()):
+                    yield ref(role, f"{kind}{k}", may_close=True)
+                else:
+                    yield ref(role, f"{kind}{k}")
         if child := r.get("child_path"):
             yield ref("instantiate", child)
         for b in r.get("bindings", ()):
@@ -220,6 +223,8 @@ def reference_text(data: Record) -> str:
         lines.append(f"{f['path']} ({len(f['references'])} references)")
         for r in f["references"]:
             why = f"{r['role']} {r['target']}"
+            if r.get("may_close"):
+                why += " (may close)"
             if "child" in r:
                 why += f" -> {r['child']}.U{r['slot']}"
                 if r["binding_pc"] != r["pc"]:

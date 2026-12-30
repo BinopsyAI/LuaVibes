@@ -56,7 +56,7 @@ def dump_ssa(
     else:
         entries = dict(selected(chunk, function, children))
     for path, p in entries.items():
-        info = analyze(p, header.version, table, header=header)
+        info = analyze(p, header.version, table, header=header, vm_effects=True)
         g = info.cfg
         lines.append(f"function {path} ({p.stack} registers)")
         for v, b in g.blocks.items():

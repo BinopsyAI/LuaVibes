@@ -228,13 +228,16 @@ def analyze(
     *,
     header: Header | None = None,
     inactive: bool = False,
+    vm_effects: bool = False,
 ) -> SSA:
     """Analyze the entry path, optionally naming values in disconnected source.
 
     Inactive blocks are isolated from live definitions and constant propagation.
     The original CFG and its reachability information remain authoritative.
     """
-    g = graph(p, version, table)
+    # Inspection includes implicit VM uses. Source recovery models resource
+    # lifetime through the lexical scope, not extra operands of a return.
+    g = graph(p, version, table, vm_effects=vm_effects)
     _liveness(g)
     starts: dict[int, list[int]] = defaultdict(list)
     bindings: dict[int, set[int]] = defaultdict(set)
