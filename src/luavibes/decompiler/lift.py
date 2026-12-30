@@ -1138,7 +1138,36 @@ class Lifter:
                 and all((0, r) not in self.names.starts for r in range(a, a + count))
             ):
                 return Statement("return", pc, rhs=(Expr("literal", "nil"),) * count)
-            return Statement("return", pc, rhs=self.values(a, count))
+            values = self.values(a, count)
+            if (
+                self.v == "5.1"
+                and not self.p.native_pcs
+                and not self.p.locals
+                and a == self.p.params + int(bool(self.p.flags & 1))
+                and self.ssa.cfg.owner[pc] == 0
+                and self.entry_slots
+            ):
+                # Initial nil results need no LOADNIL. They occupy the first
+                # free slots before the first evaluated result.
+                assigned = {reg for writes in self.ssa.writes for reg in writes}
+                width = 0
+                for value in values:
+                    reg = value.reg
+                    if (
+                        value.kind != "reg"
+                        or reg in self.captured
+                        or reg in self.spilled
+                        or self.ssa.reads[pc].get(reg) != (reg, 0)
+                        or self.ssa.uses.get((reg, 0)) != [pc]
+                        or reg in assigned
+                        or value.text not in self.entry_slots
+                    ):
+                        break
+                    self.entry_slots.remove(value.text)
+                    self.nil_slots.discard(value.text)
+                    width += 1
+                values = (Expr("literal", "nil"),) * width + values[width:]
+            return Statement("return", pc, rhs=values)
         if n in ("CALL", "TAILCALL", "VARARG"):
             return self.call(i)
         if n == "CLOSE":

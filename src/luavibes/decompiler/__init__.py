@@ -408,7 +408,16 @@ def _declarations(
     if fixed:
         prelude.append("local " + ", ".join(lift.names.regs[:fixed]))
         declared.update(lift.names.regs[:fixed])
-    if ((lift.v == "5.1" and lift.p.flags & 4) or (lift.v == "5.0" and lift.p.flags)) and any(
+    implicit_arg = lift.v == "5.1" and (
+        lift.p.flags & 4
+        or (
+            lift.p.flags == 3
+            and not lift.p.locals
+            and lift.p.params < lift.p.stack
+            and lift.names.params[lift.p.params] == "arg"
+        )
+    )
+    if (implicit_arg or (lift.v == "5.0" and lift.p.flags)) and any(
         lift.p.params in (*e.reads, *e.writes) for e in lift.ssa.cfg.effects
     ):
         var = lift.names.params[lift.p.params]
@@ -1061,18 +1070,25 @@ def _reconstruct(
             bound_names.update(name.removeprefix("%") for name in bindings)
             bound_names.update(occupied)
         names = Names(p, ssa, scope, bound_names, depth)
-        # Lua 5.1's compatibility parser already reserves the implicit
-        # argument table directly after the fixed parameters. Copying it
-        # to a new local shifts every later register, including captures.
+        # Lua 5.1's compatibility parser reserves arg after the fixed
+        # parameters. A function using ... keeps the slot but enters with nil.
+        restored_arg = False
         if (
             version == "5.1"
-            and p.flags == 7
             and not p.native_pcs
             and not p.locals
             and p.params < p.stack
             and "arg" not in names.used
         ):
-            names.regs[p.params] = names.params[p.params] = names.allocate("arg")
+            if p.flags == 3 and p.stack <= 145 and (path, p.params) not in excluded:
+                uses = ssa.uses.get((p.params, 0), ())
+                restored_arg = (
+                    bool(uses)
+                    and not any(p.params in writes for writes in ssa.writes)
+                    and all(ssa.cfg.code[pc].name != "CLOSURE" for pc in uses)
+                )
+            if p.flags == 7 or restored_arg:
+                names.regs[p.params] = names.params[p.params] = names.allocate("arg")
         aliases = {}
         specialized_iterators: set[int] = set()
         if original.is_jit:
@@ -1105,6 +1121,7 @@ def _reconstruct(
                 if (path, reg) not in excluded
                 and reg not in aliases
                 and reg not in specialized_iterators
+                and not (restored_arg and reg == p.params)
             }
             if infer_names
             else {}
@@ -1470,6 +1487,16 @@ def _reconstruct(
                     "info",
                 )
             )
+        if restored_arg and not any(
+            part.kind == "vararg"
+            for item in items
+            for stmt in item.walk()
+            for expr in (*stmt.lhs, *stmt.rhs)
+            for part in expr.walk()
+        ):
+            # Without ... in this function, recompilation initializes arg
+            # as a table. Keep the explicit nil binding in that case.
+            excluded.add((path, p.params))
         if names.loop_captures and not declared_loop_captures(items, lift):
             # Hoisting would share a mutable upvalue between iterations.
             # Re-render with fresh cells when lexical placement fails.

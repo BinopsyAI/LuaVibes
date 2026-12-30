@@ -819,9 +819,25 @@ class Folder:
             if (
                 key.kind == "reg"
                 and key.pc == op.pc
-                and 0 <= key.reg == op.b < ref.reg < op.c < op.rk_base
+                and 0 <= key.reg == op.b < ref.reg
                 and key.text not in self.captured
                 and "[" not in key.text
+                and (
+                    ref.reg < op.c < op.rk_base
+                    or (
+                        not self.jit
+                        and (
+                            (right.kind == "literal" and op.c >= op.rk_base)
+                            or (
+                                right.kind == "reg"
+                                and right.pc == op.pc
+                                and 0 <= right.reg == op.c < ref.reg
+                                and right.text not in self.captured
+                                and "[" not in right.text
+                            )
+                        )
+                    )
+                )
             ):
                 # The receiver was fetched before the RHS. The key
                 # is still read directly from an unmodified local.
@@ -2786,12 +2802,9 @@ class Folder:
                 output[-1] = arm
             if self.jit and self.reserved_keys and self._reserved_field(output, stmt):
                 continue
-            if (
-                self.jit
-                and len(output) >= 2
-                and self._saved_conditional_store(output[-2], output[-1], stmt)
-            ):
-                del output[-2:]
+            saved = self._saved_conditional_store(output, stmt) if self.paired_tests else 0
+            if saved:
+                del output[-saved:]
             elif self.register_windows and output and self._conditional_store(output[-1], stmt):
                 output.pop()
             output.append(stmt)
@@ -2864,12 +2877,11 @@ class Folder:
         # provides no reason to break up an existing constructor.
         return "key" if first[key] > stop else None
 
-    def _saved_conditional_store(
-        self, receiver: Statement, tmp: Statement, store: Statement
-    ) -> bool:
+    def _saved_conditional_store(self, pending: list[Statement], store: Statement) -> int:
         """Consume an indexed assignment's address and lazy value together."""
         if (
-            store.kind != "assign"
+            len(pending) < 2
+            or store.kind != "assign"
             or len(store.lhs) != 1
             or len(store.rhs) != 1
             or store.pc < 0
@@ -2877,9 +2889,25 @@ class Folder:
             or store.rhs[0].kind != "reg"
             or "[" in store.rhs[0].text
         ):
-            return False
-        op = self.ssa.cfg.code[store.pc]
-        base = store.lhs[0].args[0]
+            return 0
+        code = self.ssa.cfg.code
+        op = code[store.pc]
+        left = store.lhs[0]
+        base = left.args[0]
+        key = left.args[1] if left.kind == "index" else None
+        receiver, tmp = pending[-2:]
+        key_init = None
+        if (
+            not self.jit
+            and len(pending) >= 3
+            and key is not None
+            and key.kind == "reg"
+            and op.b == op.a + 1
+            and 0 <= receiver.pc < len(code)
+            and code[receiver.pc].name in ("GETUPVAL", "GETGLOBAL", "GETTABLE")
+        ):
+            receiver, key_init = pending[-3:-1]
+        width = 3 if key_init is not None else 2
         if (
             op.name != "SETTABLE"
             or len(receiver.lhs) != 1
@@ -2888,32 +2916,40 @@ class Folder:
             or "[" in base.text
             or base.pc != store.pc
             or op.a != base.reg
-            or op.c != base.reg + 1
+            or op.c != base.reg + width - 1
             or store.rhs[0].reg != op.c
             or op.c not in self.ssa.phis.get(store.start, {})
             or any(node.reg == op.c for expr in tmp.rhs for node in expr.walk())
             or not self.reclaimed(op.a, store.pc + 1)
             or receiver.pc < 0
-            or self.ssa.cfg.code[receiver.pc].name not in ("GETUPVAL", "GETGLOBAL", "GETTABLE")
+            or code[receiver.pc].name not in ("GETUPVAL", "GETGLOBAL", "GETTABLE")
         ):
-            return False
-        if store.lhs[0].kind == "index":
-            key = store.lhs[0].args[1]
+            return 0
+        if key is not None and (key.kind != "literal" or self.jit):
             if (
                 key.kind != "reg"
                 or key.pc != store.pc
                 or "[" in key.text
-                or not 0 <= key.reg == op.b < op.a
+                or key.reg != op.b
+                or not (key_init is not None or 0 <= key.reg < op.a)
             ):
-                return False
+                return 0
         elif op.b < op.rk_base:
-            return False
+            return 0
         value = self.inline_temporary(tmp, store, store.rhs[0])
-        address = self.inline_temporary(receiver, replace(store, start=tmp.start), store.lhs[0])
-        if value is None or address is None or self._field_order(tmp, store) == "value":
-            return False
+        if value is None or self._field_order(tmp, store) == "value":
+            return 0
+        if key_init is None:
+            address = self.inline_temporary(receiver, replace(store, start=tmp.start), left)
+        else:
+            assert key is not None
+            index = self.inline_temporary(key_init, replace(store, start=tmp.start), key)
+            table = self.inline_temporary(receiver, replace(store, start=key_init.start), base)
+            address = None if index is None or table is None else replace(left, args=(table, index))
+        if address is None:
+            return 0
         store.lhs, store.rhs, store.start = (address,), (value,), receiver.start
-        return True
+        return width
 
     def _conditional_store(self, tmp: Statement, store: Statement) -> bool:
         """Inline a private conditional result into a stable field or indexed write."""

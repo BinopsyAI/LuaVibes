@@ -559,6 +559,79 @@ def _condition(test: Expr) -> Expr:
     return choices[id(test)][0]
 
 
+def _truth_leaves(test: Expr) -> list[tuple[Expr, int]]:
+    """The parser emits NOT only for the last operand of a negated chain."""
+    leaves = []
+    pending = [(test, 0)]
+    while pending:
+        part, count = pending.pop()
+        if part.kind == "un" and part.text == "not ":
+            pending.append((part.args[0], count + 1))
+        elif part.kind == "bin" and part.text in ("and", "or"):
+            pending.extend(((part.args[1], count), (part.args[0], 0)))
+        else:
+            leaves.append((part, count))
+    return leaves
+
+
+def _leaf_negation(test: Expr, reverse: bool = False) -> Expr:
+    if test.kind == "un" and test.text == "not ":
+        return _leaf_negation(test.args[0], not reverse)
+    if test.kind == "bin" and test.text in ("and", "or"):
+        op = ("or" if test.text == "and" else "and") if reverse else test.text
+        return replace(test, text=op, args=tuple(_leaf_negation(a, reverse) for a in test.args))
+    return invert(test) if reverse else test
+
+
+def _jit_truth_frames(stmt: Statement, folder: Folder) -> Expr:
+    """Distribute a Boolean negation only when every test's jump frame agrees."""
+    test = stmt.rhs[0]
+    jit = folder.jit
+    ssa = folder.ssa
+    code = ssa.cfg.code
+    if (
+        jit is None
+        or stmt.last - stmt.start > 64
+        or any(op.name == "NOT" for op in code[stmt.start : stmt.last])
+    ):
+        return test
+    leaves = _truth_leaves(test)
+    tests = [
+        op for op in code[stmt.pc : stmt.last] if op.name in ("TEST", "TESTSET", "EQ", "LT", "LE")
+    ]
+    if len(leaves) != len(tests) or len(tests) < 2 or tests[-1].pc + 1 != stmt.last:
+        return test
+    needed = {}
+    for i, ((leaf, _), op) in enumerate(zip(leaves, tests, strict=True)):
+        if code[op.pc + 1].name != "JMP":
+            return test
+        if op.name in ("EQ", "LT", "LE"):
+            if leaf.kind != "bin" or leaf.text not in ("==", "~=", "<", "<=", ">", ">="):
+                return test
+            continue  # NOT swaps the comparison without reserving a slot.
+        if op.name != "TEST":
+            return test
+        if leaf.kind == "reg" and leaf.reg == op.a:
+            continue
+        if leaf.kind not in ("name", "field", "index", "call", "method") or op.pc <= stmt.start:
+            return test
+        owner = ssa.writes[op.pc - 1].get(op.a)
+        base = jit.jit_jump_bases.get(jit.native_pcs[op.pc + 1])
+        if owner is None or ssa.uses.get(owner) != [op.pc] or base not in (op.a, op.a + 1):
+            return test
+        needed[i] = int(base == op.a)
+    if not any(leaves[i][1] != count for i, count in needed.items()):
+        return test
+    for result in (_leaf_negation(test), invert(_leaf_negation(invert(test)))):
+        restored = _truth_leaves(result)
+        if all(
+            count == needed.get(i, count) and (op.name != "TEST" or count <= 1)
+            for i, ((_, count), op) in enumerate(zip(restored, tests, strict=True))
+        ):
+            return result
+    return test
+
+
 def _jit_negations(stmt: Statement, folder: Folder) -> Expr:
     """Recover negated test groups using LuaJIT's live slot at each jump."""
     test = stmt.rhs[0]
@@ -589,6 +662,9 @@ def _jit_negations(stmt: Statement, folder: Folder) -> Expr:
             for _ in range(count):
                 test = Expr("un", "not ", (test,))
         return test
+    restored = _jit_truth_frames(stmt, folder)
+    if restored is not test:
+        return restored
     if test.kind != "un" or test.text != "not ":
         return test
     root = test.args[0]
