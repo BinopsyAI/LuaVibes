@@ -364,7 +364,8 @@ def disassemble(
             binding = (
                 ("R" if u.instack else "U") + str(u.index) if u.index is not None else "inline"
             )
-            lines.append(f"  U{j} {name} <- {binding} (kind {u.kind})")
+            kind = f" (kind {u.kind})" if chunk.version in ("5.4", "5.5") else ""
+            lines.append(f"  U{j} {name} <- {binding}{kind}")
         for local in p.locals:
             lines.append(
                 f"  local {literal(local.name, chunk.version)} [{local.start + 1}, {local.end + 1})"

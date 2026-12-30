@@ -96,6 +96,7 @@ pre{background:#193341;color:#d6f4e8;border:none}
 .binding{display:flex;align-items:baseline;flex-wrap:wrap;gap:3px;font:12px var(--mono)}
 .binding span{overflow-wrap:anywhere}
 .binding .inline{margin-left:auto}
+.binding small{flex-basis:100%;font-size:12px;margin-bottom:4px}
 .two{align-items:baseline;margin:6px 0;font-size:12px;color:var(--dim);gap:12px}
 .two b{font:13px/1.5 var(--mono);color:var(--ink);text-align:right;overflow-wrap:anywhere}
 #details .inline{text-decoration:none;font:600 12px system-ui;white-space:normal;text-align:left}

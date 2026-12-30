@@ -223,6 +223,7 @@
             button(binding,r.target,()=>showRef(r.target));
             element("span","","→ "+r.child+".U"+r.slot,binding);
             button(binding,"PC "+r.binding_pc,()=>open(frame.path,r.binding_pc),"inline");
+            if(r.binding_label)element("small","muted",r.binding_label,binding);
           }
           continue;
         }
@@ -444,12 +445,21 @@
       else cell(tr,state,"comment");
     }
   }
-  const localOrigin=item=>item.reason?"Inferred":item.id?"SSA":doc.symbols?"Metadata¹":"Recorded";
-  const localSlot=item=>item.register!=null?"R"+item.register:"–";
+  const localOrigin=item=>item.origin?"Capture":item.reason?"Inferred":item.id?"SSA":doc.symbols?"Metadata¹":"Recorded";
+  const localSlot=item=>item.origin?"U"+item.slot:item.register!=null?"R"+item.register:"–";
   function locals(items){
     const t=table("",["Origin","Slot","Identifier","PC span","Used at"]);
     for(const item of items){
       const tr=t.insertRow();
+      if(item.origin){
+        cell(tr,localOrigin(item),"comment");
+        cell(tr,localSlot(item),"mn");
+        const from=item.parent+"."+item.origin;
+        cell(tr,item.binding_label?from+" ("+item.binding_label+")":from,"value");
+        pcCell(tr,item.binding_pc,item.parent);
+        jumpList(cell(tr,""),(targets.get(localSlot(item))||[]).map(r=>r.pc));
+        continue;
+      }
       if(item.reason){
         pick(tr,item.pc);
         cell(tr,localOrigin(item),"comment");
@@ -548,7 +558,7 @@
       Patterns:[patterns,patternView,"patterns",patternIndex.get(pc)?.[0]],
       Constants:[frame.pool,constants,"constants"],
       Calls:[frame.calls,calls,"calls",frame.calls.find(x=>x.pc===pc)],
-      Locals:[[...doc.hints.filter(v=>v.function===frame.path),...(frame.scopes?.locals||[]),...(frame.scopes?.events||[]),...(frame.scopes?.values||[])],locals,"records"],
+      Locals:[[...frame.captures,...doc.hints.filter(v=>v.function===frame.path),...(frame.scopes?.locals||[]),...(frame.scopes?.events||[]),...(frame.scopes?.values||[])],locals,"records"],
     };
     const [all,display,noun,anchor]=sets[tab];
     get("query").placeholder=tab==="Constants"?"Filter values, hex, slots or PC":"Filter "+noun;

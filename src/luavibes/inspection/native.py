@@ -34,12 +34,28 @@ def _puc(c: Chunk, row: Record, rows: list[Record]) -> None:
     row["flow"] = flow
 
 
-def _bind(owner: Record, child: str, slot: int, up: Upvalue, pc: int) -> None:
+def binding_details(version: str, kind: int) -> Record:
+    """Describe only metadata present in the input's capture encoding."""
+    if version.startswith("LuaJIT"):
+        status = "immutable" if kind else "immutable bit clear"
+        return dict(binding_kind=kind, immutable=bool(kind), binding_label=f"kind {kind}, {status}")
+    if version in ("5.4", "5.5"):
+        names = ["regular", "constant", "to-be-closed", "compile-time constant"]
+        if version == "5.5":
+            names.insert(2, "vararg parameter")
+        label = "kind " + str(kind)
+        if 0 <= kind < len(names):
+            label += ", " + names[kind]
+        return dict(binding_kind=kind, binding_label=label)
+    return {}
+
+
+def _bind(owner: Record, child: str, slot: int, up: Upvalue, pc: int, details: Record) -> None:
     if up.index is None:
         return
     source = "R" if up.instack else "U"
     owner.setdefault("bindings", []).append(
-        dict(pc=pc, target=child, slot=slot, source=source + str(up.index))
+        dict(pc=pc, target=child, slot=slot, source=source + str(up.index), **details)
     )
     field = "reads" if up.instack else "upvalues"
     if up.index not in owner.get(field, ()):
@@ -69,6 +85,7 @@ def _children(
         inline = c.version in ("5.0", "5.1") or c.is_luau
         for slot, uv in enumerate(child.upvalues):
             at = pc
+            details = binding_details(c.version, uv.kind)
             if inline:
                 at = pc + slot + 1
                 if at > len(rows):
@@ -78,12 +95,15 @@ def _children(
                     if binding["name"] != "CAPTURE" or binding["a"] > 2:
                         raise ChunkError(f"pc {at}: expected CAPTURE")
                     uv = Upvalue(binding["a"] != 2, binding["b"])
+                    mode = binding["a"]
+                    label = ("value", "reference", "upvalue")[mode]
+                    details = dict(capture_mode=mode, binding_label=f"mode {mode}, {label}")
                 else:
                     if binding["name"] not in ("MOVE", "GETUPVAL"):
                         raise ChunkError(f"pc {at}: expected inline binding")
                     uv = Upvalue(binding["name"] == "MOVE", binding["b"])
                 binding["owner"] = pc
-            _bind(r, path, slot, uv, at)
+            _bind(r, path, slot, uv, at, details)
 
 
 def native(

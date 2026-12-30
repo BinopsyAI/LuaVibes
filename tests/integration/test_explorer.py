@@ -13,7 +13,7 @@ import pytest
 from pattern_compilers import Compiler
 from targets import RELEASES
 
-from luavibes import explorer, load, load_luau
+from luavibes import disassemble, explorer, load, load_luau, references
 from luavibes.cli import main
 from luavibes.inspection.references import reference_text
 
@@ -75,7 +75,60 @@ def test_closure_binding_locations() -> None:
     for i, r in enumerate(captures):
         at = r["pc"] + 1 + i
         assert r["binding_pc"] == at
+        assert "binding_kind" not in r
         assert f"capture R{i} -> main.0.U{i} (bound at PC {at})" in rendered
+
+
+@pytest.mark.parametrize(
+    ("path", "kind", "label"),
+    [
+        ("chunks/ppc64-5.2-strip", None, None),
+        ("chunks/aarch64-5.3-debug", None, None),
+        ("chunks/x86_64-5.4-debug", 0, "kind 0, regular"),
+        ("chunks/x86_64-5.5-debug", 0, "kind 0, regular"),
+        ("luau/v03-capture", None, "mode 1, reference"),
+    ],
+)
+def test_capture_encoding(fixtures: Path, path: str, kind: int | None, label: str | None) -> None:
+    chunk = (load_luau if path.startswith("luau") else load)(fixtures / (path + ".luac"))
+    frames = unpack(explorer(chunk))["frames"]
+    parent = frames[0]
+    site = next(r for r in parent["refs"] if r["role"] == "capture")
+    assert site.get("binding_kind") == kind and site.get("binding_label") == label
+    child = next(f for f in frames if f["path"] == site["child"])
+    record = child["captures"][0]
+    assert record["origin"] == site["target"]
+    assert record["binding_label"] == label and record["binding_pc"] == site["binding_pc"]
+    if chunk.is_luau:
+        assert site["capture_mode"] == 1
+    elif kind is None:
+        assert "(kind 0)" not in disassemble(chunk)
+
+
+def test_jit_immutable_flag_in_both_directions(fixtures: Path) -> None:
+    chunk = load(fixtures / "dialects/luajit-v2.0-debug.luac")
+    doc = references(chunk)
+    rows = [s for f in doc["functions"] for s in f["references"] if s["role"] == "capture"]
+    assert {s["immutable"] for s in rows} == {False, True}
+    for site in rows:
+        assert site["binding_kind"] == int(site["immutable"])
+        assert site["binding_label"] in reference_text(doc)
+        assert site["binding_label"] in disassemble(chunk)
+        frame = unpack(explorer(chunk, function=site["child"]))["frames"][0]
+        binding = frame["captures"][site["slot"]]
+        assert binding["binding_pc"] is None
+        assert binding["binding_label"] == site["binding_label"]
+        assert binding["origin"] == site["target"]
+
+
+@pytest.mark.parametrize(("version", "kind"), [("5.4", 2), ("5.5", 3)])
+def test_capture_kind_depends_on_vm(version: str, kind: int) -> None:
+    compiler = Compiler("target", RELEASES[version][0], "strip")
+    chunk = compiler.compile("local x <close> = acquire() return function() return x end")
+    rows = references(chunk)["functions"][0]["references"]
+    capture = next(s for s in rows if s["role"] == "capture")
+    assert capture["binding_kind"] == kind
+    assert capture["binding_label"] == f"kind {kind}, to-be-closed"
 
 
 def test_explorer_navigation(tmp_path: Path) -> None:

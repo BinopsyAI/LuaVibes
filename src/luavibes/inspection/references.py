@@ -182,7 +182,19 @@ def _references(f: Record, version: str) -> Iterator[Record]:
         if child := r.get("child_path"):
             yield ref("instantiate", child)
         for b in r.get("bindings", ()):
-            yield ref("capture", b["source"], binding_pc=b["pc"], child=b["target"], slot=b["slot"])
+            details = {
+                k: b[k]
+                for k in ("binding_kind", "binding_label", "immutable", "capture_mode")
+                if k in b
+            }
+            yield ref(
+                "capture",
+                b["source"],
+                binding_pc=b["pc"],
+                child=b["target"],
+                slot=b["slot"],
+                **details,
+            )
         if r["flow"] in ("jump", "branch", "test", "arithmetic", "tailcall", "iterator"):
             for relation, target in transfers(r, pc + 1 + int(r.get("aux") is not None)):
                 if relation != "fallthrough":
@@ -242,6 +254,8 @@ def reference_text(data: Record) -> str:
                 why += " (metamethod only)"
             if "child" in r:
                 why += f" -> {r['child']}.U{r['slot']}"
+                if "binding_label" in r:
+                    why += f" ({r['binding_label']})"
                 if r["binding_pc"] != r["pc"]:
                     why += f" (bound at PC {r['binding_pc']})"
             lines.append(f"  {r['pc']:6}  {r['offset']:#010x}  {r['op']:14} {why}")

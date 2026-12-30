@@ -350,8 +350,10 @@ def disassemble(
         for j, obj in enumerate(p.objects):
             lines.append(f"  GC{j} = {_object(obj)}")
         for j, u in enumerate(p.upvalues):
+            flag = "immutable" if u.kind else "immutable bit clear"
             lines.append(
                 f"  U{j} {_quote(u.name) if u.name else '?'} <- {'R' if u.instack else 'U'}{u.index}"
+                f" (kind {u.kind}, {flag})"
             )
         for v in p.locals:
             lines.append(f"  local {_quote(v.name)} [{v.start + 1}, {v.end + 1})")

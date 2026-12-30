@@ -18,7 +18,7 @@ from ..patterns.policy import Evidence
 from ..patterns.report import report
 from .flow import graph_for
 from .locals import lifetimes
-from .native import Record, native
+from .native import Record, binding_details, native
 from .references import call_view, pool_view, reference_view
 from .selection import functions
 
@@ -74,6 +74,19 @@ def _model(
             )
     pools = pool_view(data)["functions"]
     refs = reference_view(data)["functions"]
+    incoming: dict[str, list[Record]] = defaultdict(list)
+    for parent in refs:
+        for site in parent["references"]:
+            if site["role"] == "capture":
+                incoming[site["child"]].append(
+                    dict(
+                        parent=parent["path"],
+                        slot=site["slot"],
+                        origin=site["target"],
+                        binding_pc=site["binding_pc"],
+                        binding_label=site.get("binding_label"),
+                    )
+                )
     for i, f in enumerate(data["functions"]):
         frame = frames[i]
         path = frame["path"]
@@ -113,6 +126,23 @@ def _model(
                 )
             )
         frame["refs"] = refs[i]["references"]
+        frame["captures"] = incoming[path]
+        if not frame["captures"] and frame["parent"]:
+            # A selected subtree may exclude the owner. Descriptor-based
+            # formats still encode the source slot inside the child.
+            for slot, up in enumerate(f.get("upvalues", ())):
+                if isinstance(up, dict) and up.get("index") is not None:
+                    label = binding_details(chunk.version, up["kind"]).get("binding_label")
+                    origin = ("R" if up["instack"] else "U") + str(up["index"])
+                    frame["captures"].append(
+                        dict(
+                            parent=frame["parent"],
+                            slot=slot,
+                            origin=origin,
+                            binding_pc=None,
+                            binding_label=label,
+                        )
+                    )
         frame["sourceRows"] = lines[path]
         frame["scopes"] = scopes[i] if scopes else None
         try:
