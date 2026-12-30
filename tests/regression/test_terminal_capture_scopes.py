@@ -15,6 +15,8 @@ SHAPES = (
     f"do {PAIRED} end; do {PAIRED} end; {PAIRED}; return t",
     f"if tag then {CAPTURE} else {CAPTURE} end; {FINAL}",
     f"do {CAPTURE} end; do {CAPTURE} end; if tag then {FINAL} else {FINAL} end",
+    f"do {CAPTURE} end; {CAPTURE}; for i=1,2 do assert(t) end; return t",
+    f"for i=1,2 do assert(i) end; do {CAPTURE} end; do {CAPTURE} end; {FINAL}",
 )
 
 
@@ -70,3 +72,30 @@ end
     for text in source, result.source:
         data = ("local run = (function()\n" + text + "\nend)()\n" + program).encode()
         assert execute([str(lua), "-"], data) == (b"", b"")
+
+
+def test_loop_can_still_write_the_last_binding() -> None:
+    compiler = Compiler("target", "5.1.5", "strip")
+    try:
+        compiler.provenance()
+    except OSError:
+        pytest.skip("optional 5.1 compiler unavailable")
+    source = f"""return function(send)
+      do {CAPTURE} end
+      do {CAPTURE} end
+      {CAPTURE}
+      for i=1,2 do t={{}} end
+      return t
+    end"""
+    result = reconstruct(compiler.compile(source), strict=True)
+    for text in (source, result.source):
+        harness = f"""
+        local saved = {{}}
+        function use() end
+        local run=(function() {text} end)()
+        local final=run(function(f) saved[#saved+1]=f end)
+        for i,f in ipairs(saved) do f(i) end
+        assert(final[1]==nil and final[2]==nil and final[3]==3)
+        """
+        lua = ARTIFACTS / "x86_64" / "5.1" / "lua"
+        assert execute([str(lua), "-"], harness.encode()) == (b"", b"")

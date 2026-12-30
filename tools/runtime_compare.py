@@ -383,7 +383,8 @@ def prepare(
     # live-layout helper can additionally use the guest's select and unpack.
     padded = jit_live_tables and any(d.code == "jit-open-holes" for d in r.diagnostics)
     live = padded or (
-        jit_live_tables and any(d.code == "template-iteration" for d in r.diagnostics)
+        jit_live_tables
+        and any(d.code in ("template-iteration", "template-nesting") for d in r.diagnostics)
     )
     if live:
         r = reconstruct(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import replace
 
 from ..analysis import SSA
@@ -152,7 +153,9 @@ def template_layout(p: Prototype, pc: int, table: Expr, *, complete: bool) -> Ex
     return result
 
 
-def private_arguments(p: Prototype, ssa: SSA) -> set[int]:
+def private_arguments(
+    p: Prototype, ssa: SSA, private_fill: Callable[[int, int, int], bool]
+) -> set[int]:
     """Find unreserved TDUPs in private argument and result slots.
 
     A dump can omit the placeholder hash slots of dynamic fields. A
@@ -168,9 +171,12 @@ def private_arguments(p: Prototype, ssa: SSA) -> set[int]:
         if value is None:
             continue
         uses = ssa.uses.get(value, [])
-        if len(uses) < 2 or any(ssa.cfg.owner[k] != ssa.cfg.owner[pc] or k <= pc for k in uses):
+        if len(uses) < 2 or any(k <= pc for k in uses):
             continue
         last = code[uses[-1]]
+        split = ssa.cfg.owner[last.pc] != ssa.cfg.owner[pc]
+        if split and last.name not in ("CALL", "TAILCALL"):
+            continue
         first = last.a + 1 + p.call_gap
         if any(t >= uses[-1] for t in uses[:-1]):
             continue
@@ -208,7 +214,7 @@ def private_arguments(p: Prototype, ssa: SSA) -> set[int]:
         # A saved local would be copied into the argument window.
         # A direct argument can also have a nonempty constant prefix
         # in writers that omit the other named fields from TDUP.
-        if all(
+        if not all(
             op.name == "SETTABLE"
             and op.a == reg
             and op.c != reg
@@ -216,6 +222,10 @@ def private_arguments(p: Prototype, ssa: SSA) -> set[int]:
             and isinstance(p.constants[op.b - op.rk_base], bytes)
             for op in (code[k] for k in uses[:-1])
         ):
+            continue
+        # A guarded field or later argument can split the window. Each
+        # path must still reach the call without exposing the allocation.
+        if not split or private_fill(pc, last.pc, reg):
             result.add(pc)
     return result
 

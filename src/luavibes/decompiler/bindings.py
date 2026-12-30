@@ -526,7 +526,10 @@ def closed_intervals(
     # A loop may update the same cell on every iteration. It must not
     # repeat the declaration: that would require a fresh cell each time.
     repeating = loop_depth(ssa)
-    terminal_captures = terminal_captures and not any(repeating)
+    has_loop = any(repeating)
+    last_write = (
+        {reg: pc for pc, row in enumerate(ssa.writes) for reg in row} if terminal_captures else {}
+    )
     # A for loop gives its body a fresh lexical scope on every trip.
     # An initialization in the first block and a close immediately before
     # the latch can belong to that scope even in a stripped chunk.
@@ -572,7 +575,7 @@ def closed_intervals(
         ends = _close_boundaries(cfg.code, closes, reg)
         if not ends:
             continue
-        terminal_tail = terminal_captures and len(ends) > 1 and sites[-1] > ends[-1]
+        terminal_tail = terminal_captures and sites[-1] > ends[-1]
         if len(names.scopes) + len(names.regs) + len(ends) > 145:
             continue
         groups: dict[int, tuple[int, set[Value]]] = {}
@@ -584,10 +587,20 @@ def closed_intervals(
                 break
             if terminal:
                 end = cfg.blocks[cfg.owner[pc]].stop
-                # A Lua 5.1 return closes live captures implicitly.
-                # Keep this final definition and all its uses in one block.
-                if not terminal_tail or cfg.code[end - 1].name != "RETURN":
+                if not terminal_tail:
                     break
+                # A Lua 5.1 return closes live captures implicitly. If
+                # control continues after this block, require a single
+                # final definition outside any repeating region. An
+                # unrelated loop elsewhere cannot reopen this binding.
+                if has_loop or len(ends) == 1 or cfg.code[end - 1].name != "RETURN":
+                    incoming = ssa.reads[pc].get(reg)
+                    if not incoming or not incoming[1]:
+                        break
+                    init_pc = ssa.lifetimes[incoming][0]
+                    if repeating[init_pc] or repeating[pc] or last_write.get(reg) != init_pc:
+                        break
+                    end = len(cfg.code)
             else:
                 end = ends[at]
             if end in groups:

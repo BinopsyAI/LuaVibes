@@ -244,6 +244,7 @@ class LegacyOrder:
         self.live_sites: set[int] = set()
         self.unmatched_live_sites: set[int] = set()
         self.insertions: set[int] = set()
+        self.nested_sites: set[int] = set()
         self.templates: dict[int, list[bytes]] = {}
         self.reserved: dict[int, set[bytes]] = {}
         self.stores: set[int] = set()

@@ -193,7 +193,6 @@ class Folder:
             if end and end.modern and end.name in ("RETURN0", "RETURN") and end.b == 1
             else None
         )
-        self.private_arguments = private_arguments(jit, ssa) if jit else set()
         self.string_templates = (
             {
                 pc
@@ -234,6 +233,7 @@ class Folder:
         self._upvalue_first_use: dict[int, int] | None = None
         self.published_values: set[int] = set()
         self._recursive_inputs: Counter[tuple[Value, int]] | None = None
+        self.private_arguments = private_arguments(jit, ssa, self._private_fill) if jit else set()
 
     def _recursive_uses(self) -> Counter[tuple[Value, int]]:
         """Identify phi edges feeding only a closure's self-reference."""
@@ -1661,13 +1661,24 @@ class Folder:
             and first == ref.reg + 1
             and first < op.rk_base
             and tmp.last + 1 == branch.start
-            and left.kind not in ("reg", "literal")
+            and left.kind != "reg"
             and (value := self.ssa.reads[ref.pc].get(first)) is not None
             and self.ssa.lifetimes[value][0] >= branch.start
         ):
             # Both operands were computed, in increasing slot order,
             # yet the comparison consumes them in decreasing order.
-            if self.jit:
+            if left.kind == "literal":
+                # A large immediate occupies a second register. Its
+                # load follows the field lookup or call on the left of
+                # the original > or >= expression.
+                swap = (
+                    op.modern
+                    and ref.pc == branch.start + 1
+                    and self.ssa.cfg.code[branch.start].name in ("LOADI", "LOADF", "LOADK")
+                    and self.ssa.lifetimes[value] == (branch.start, ref.pc)
+                    and self.ssa.uses.get(value) == [ref.pc]
+                )
+            elif self.jit:
                 jump = self.jit.native_pcs[ref.pc + 1]
                 swap = self.jit.jit_jump_bases.get(jump, ref.reg + 1) <= ref.reg
             else:
@@ -2132,7 +2143,7 @@ class Folder:
     def _embedded_record(self, init: Statement, store: Statement) -> bool:
         """Was this template interned while parsing an enclosing field?"""
         jit = self.jit
-        if not jit or jit.jit_tables[init.pc].dump_nil_keys:
+        if not jit:
             return False
         # An empty child table may introduce no new constant. Look for
         # the outer name immediately before this template in the pool,
@@ -2152,6 +2163,11 @@ class Folder:
                 continue
             if op.c != reg or op.a >= reg:
                 break
+            if hint.dump_nil_keys:
+                if self.legacy_order and self._late_parent_template(init, pc):
+                    self.legacy_order.nested_sites.add(init.pc)
+                    return not self.legacy_order.live
+                return False
             if (
                 hint.previous_object_pc == jit.native_pcs[pc]
                 or self._constant_order(replace(init, last=pc - 1), pc) == "key"
@@ -2168,6 +2184,66 @@ class Folder:
                     )
             break
         return False
+
+    def _late_parent_template(self, init: Statement, store: int) -> bool:
+        """A v2.0 parent template can be interned only after parsing its child."""
+        jit = self.jit
+        if jit is None:
+            return False
+        ssa = self.ssa
+        op = ssa.cfg.code[store]
+        child = ssa.writes[init.pc].get(op.c)
+        parent = ssa.reads[store].get(op.a)
+        if (
+            op.c != op.a + 1
+            or child is None
+            or ssa.reads[store].get(op.c) != child
+            or ssa.uses.get(child, [])[-1:] != [store]
+            or not parent
+            or not parent[1]
+        ):
+            return False
+        start = ssa.lifetimes[parent][0]
+        fields = jit.templates.get(start)
+        if (
+            start >= init.pc
+            or fields is None
+            or any(not isinstance(key, bytes) or value is None for key, value in fields)
+            or ssa.cfg.owner[start] != ssa.cfg.owner[store]
+        ):
+            return False
+        hint = jit.jit_tables[start]
+        if (
+            hint.capacity
+            or not jit.native_pcs[init.pc] <= hint.previous_object_pc < jit.native_pcs[store]
+            or hint.next_object_pc != jit.native_pcs[store]
+        ):
+            return False
+        uses = ssa.uses.get(parent, ())
+        if len(uses) != 2 or uses[0] != store:
+            return False
+        escape = ssa.cfg.code[uses[1]]
+        if escape.name == "RETURN":
+            return True
+        # Also allow the parent as one field of a later return value.
+        # Any alias, intervening lookup or observation keeps the child
+        # writes explicit, including local iteration of the nested table.
+        if escape.name != "SETTABLE" or escape.c != op.a or escape.a == op.a:
+            return False
+        result = ssa.reads[escape.pc].get(escape.a)
+        if not result or not result[1]:
+            return False
+        alloc = ssa.lifetimes[result][0]
+        if not store < alloc < escape.pc or ssa.cfg.code[alloc].name != "NEWTABLE":
+            return False
+        result_uses = ssa.uses[result]
+        return ssa.cfg.code[result_uses[-1]].name == "RETURN" and all(
+            ssa.cfg.code[use].name == "SETTABLE"
+            and ssa.cfg.code[use].a == escape.a
+            and ssa.cfg.code[use].c != escape.a
+            and ssa.cfg.owner[use] == ssa.cfg.owner[alloc]
+            for use in result_uses[:-1]
+        )
 
     def _unreserved_field(self, init: Statement, store: Statement) -> bool:
         """Some LuaJIT writers omit nil reservations for named fields."""
@@ -2738,6 +2814,28 @@ class Folder:
             before == reg + 1 and any(reg in row for row in self.ssa.writes[arm.start : incoming])
         )
 
+    def _upvalue_field_value(self, tmp: Statement, store: Statement) -> Expr | None:
+        """Recover a private RHS when the upvalue-field key was interned first."""
+        if store.kind != "assign" or len(store.lhs) != 1 or len(store.rhs) != 1 or store.pc < 0:
+            return None
+        op = self.ssa.cfg.code[store.pc]
+        left, value = store.lhs[0], store.rhs[0]
+        if (
+            op.version != "5.4"
+            or op.name != "SETTABUP"
+            or op.k
+            or value.kind != "reg"
+            or op.c != value.reg
+            or left.kind not in ("field", "index")
+            or left.args[0].kind != "name"
+            or "[" in left.args[0].text
+            or (tmp.pc, store.pc) in self.retained_slots
+            or self._field_order(tmp, store) != "key"
+        ):
+            return None
+        # SETTABUP reads the upvalue after evaluation of the RHS.
+        return self.inline_temporary(tmp, store, value)
+
     def guarded_calls(self, items: list[Statement]) -> None:
         """Retry calls after their short-circuit arguments have been structured."""
         if self.stack_version or self.delayed_method:
@@ -2800,6 +2898,9 @@ class Folder:
             # a local initializer. Keep explicit arms for an older binding.
             if arm and choice and output and output[-1] is choice and not self._choice_slot(arm):
                 output[-1] = arm
+            if output and (value := self._upvalue_field_value(output[-1], stmt)) is not None:
+                stmt.start = output.pop().start
+                stmt.rhs = (value,)
             if self.jit and self.reserved_keys and self._reserved_field(output, stmt):
                 continue
             saved = self._saved_conditional_store(output, stmt) if self.paired_tests else 0

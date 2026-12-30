@@ -97,6 +97,8 @@ The parser grows a table as it reads fields. The dump reader knows the field cou
 
 If no matching literal field order is found, a supported record can use keys such as `[("name" .. "")]`. This generated expression keeps the key bytes intact. It makes the compiler allocate the hash part before inserting the fields in the order used by the reader. LuaVibes identifies these generated concatenations in the diagnostic. It retains the literal form if the transformation would exceed its slot or constant budget.
 
+Older writers can also omit the reserved keys of a nested record. A parent `TDUP` can refer to a later object slot than its child because the compiler finished parsing the child before interning the parent template. LuaVibes checks the surrounding object slots and the uses of both tables before nesting the fields. The `template-nesting` diagnostic identifies this case. Use `--jit-live-tables` to keep those dynamic writes separate when another function will iterate the returned table.
+
 This model covers string records of up to 256 fields. Mixed numeric keys, erased nil fields, unknown runtime keys and other writer versions can remain ambiguous. The [verification report](recovery.md#compiler-selection) lists every compiler attempt, including unavailable builds.
 
 ## Numeric values and global names

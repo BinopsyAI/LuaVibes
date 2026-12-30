@@ -1382,6 +1382,16 @@ def _reconstruct(
                 )
         if source_order := lift.folder.legacy_order:
             source_order.restore_insertions(items)
+            for site in sorted(source_order.nested_sites):
+                message = (
+                    "kept nested LuaJIT field writes separate for direct execution"
+                    if source_order.live
+                    else "object order indicates a nested LuaJIT constructor. "
+                    "Use --jit-live-tables to keep dynamic writes separate"
+                )
+                issues.append(
+                    Diagnostic("template-nesting", message, path, native(p, site) + 1, "info")
+                )
             for site in sorted(source_order.iteration_sites):
                 if site in source_order.insertions:
                     message = (

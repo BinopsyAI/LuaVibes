@@ -200,6 +200,18 @@ def _guarded_values(items: list[Statement], counts: Counter[int], folder: Folder
         else:
             label, fallback = rest
         op, dst = cfg.code[gate.pc], chosen.lhs[0]
+        terminal = (
+            not folder.jit
+            and 0 <= chosen.pc < fallback.pc < len(cfg.code)
+            and cfg.code[chosen.pc].version == "5.4"
+            and cfg.code[chosen.pc].name == "LFALSESKIP"
+            and cfg.code[fallback.pc].name == "LOADTRUE"
+            and chosen.rhs[0].kind == "literal"
+            and chosen.rhs[0].text == "false"
+            and chosen.start == chosen.last == chosen.pc
+            and fallback.start == fallback.last == fallback.pc == chosen.pc + 1
+            and label.start == fallback.pc
+        )
         if (
             label.kind != "label"
             or label.dest is None
@@ -214,24 +226,33 @@ def _guarded_values(items: list[Statement], counts: Counter[int], folder: Folder
             or not _same(dst, fallback.lhs[0])
             or (dst.reg, ref.reg) != (op.a, op.b)
             or fallback.rhs[0].kind != "literal"
-            or fallback.rhs[0].text != ("true" if positive else "false")
+            or fallback.rhs[0].text != ("true" if terminal or positive else "false")
             or folder.observed(dst, skip.pc)
             or gate.start != outer.last + 1
             or test.start != gate.last + 1
             or chosen.start != test.last + 1
-            or chosen.last + 1 != skip.pc
-            or join.start != skip.pc + (4 if folder.jit else 3)
+            or chosen.last + int(not terminal) != skip.pc
+            or join.start != skip.pc + (4 if folder.jit else 2 if terminal else 3)
             or any(
                 close_level(cfg.code[pc]) >= 0 for pc in (outer.last, gate.last, test.last, skip.pc)
             )
         ):
             continue
-        first, second = ("or", "and") if positive else ("and", "or")
-        left = outer.rhs[0] if positive else invert(outer.rhs[0])
-        comparison = test.rhs[0] if positive else invert(test.rhs[0])
-        inner = Expr("bin", first, (ref, truth(_condition(comparison))))
-        predicate = Expr("bin", second, (_condition(left), inner))
-        value = Expr("bin", first, (predicate, _single_value(chosen)))
+        if terminal:
+            phi = folder.ssa.phis.get(join.start, {}).get(dst.reg)
+            if not phi or not folder.ssa.private_join(phi, outer.start, join.start):
+                continue
+            # The tail comparison already supplies the two Boolean
+            # values. Keep the TESTSET's copied operand on its own edge.
+            inner = Expr("bin", "or" if positive else "and", (ref, truth(_condition(test.rhs[0]))))
+            value = Expr("bin", "and", (truth(_condition(outer.rhs[0])), inner))
+        else:
+            first, second = ("or", "and") if positive else ("and", "or")
+            left = outer.rhs[0] if positive else invert(outer.rhs[0])
+            comparison = test.rhs[0] if positive else invert(test.rhs[0])
+            inner = Expr("bin", first, (ref, truth(_condition(comparison))))
+            predicate = Expr("bin", second, (_condition(left), inner))
+            value = Expr("bin", first, (predicate, _single_value(chosen)))
         out[-width:] = [replace(chosen, rhs=(value,), start=outer.start, last=join.start - 1)]
         counts[label.dest] = counts[join.dest] = 0
     items[:] = out

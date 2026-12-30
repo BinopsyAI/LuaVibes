@@ -96,6 +96,8 @@ print(doc["lines"][4 - 1])
 
 ## Interpreting recovered locals
 
+An apparent temporary can preserve the order of a table write. For example, the Lua 5.4 compiler can evaluate `obj.key` before reading the captured table in `t[obj.key] = value`. A metatable lookup could rebind `t`. LuaVibes checks the native key lookup, table read and store together before combining them. If the original saved a separate receiver, the recovered code may need that local too.
+
 Some Lua 5.1 compilers supply an implicit `arg` table for a variadic function. Its slot follows the fixed parameters. When the function flags identify the table and the name is available, LuaVibes keeps that slot even in a stripped function. Introducing an extra local would shift later closure captures.
 
 In a Lua 5.1 loop, a close before the backward jump can end a captured local's lifetime on every iteration. LuaVibes checks which declaration reaches the closure and where it appears in the rebuilt loop. If the evidence cannot establish a separate local for each iteration, the output can use a helper table to keep callbacks from different iterations independent.

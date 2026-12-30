@@ -23,7 +23,13 @@ def _binding(stmt: Statement) -> bool:
 
 
 def _private_value(
-    folder: Folder, part: Statement, ref: Expr, end: int, *, paired: bool = False
+    folder: Folder,
+    part: Statement,
+    ref: Expr,
+    end: int,
+    *,
+    paired: bool = False,
+    receiver: bool = False,
 ) -> bool:
     """Require a unique definition, or a closed join whose only reader is ref."""
     slot = part.lhs[0]
@@ -66,11 +72,24 @@ def _private_value(
         # This join updates an existing local in place. Substitution
         # may both delete the write and change TEST into TESTSET.
         return False
+    uses = ssa.uses.get(phi.value)
+    # The method renderer already absorbed the saved receiver. Both
+    # native reads denote the single receiver in the source expression.
+    saved_receiver = (
+        receiver
+        and folder.jit is not None
+        and ref.pc == end + 1
+        and uses == [end, ref.pc]
+        and (end, ref.reg) in folder.consumed
+        and ssa.cfg.code[end].name == "MOVE"
+        and ssa.cfg.code[ref.pc].name == "GETTABLE"
+        and ssa.cfg.code[ref.pc].a == ref.reg
+    )
     return (
         value.kind == "bin"
         and value.text in ("and", "or", "==", "~=", "<", "<=", ">", ">=")
         and ssa.reads[ref.pc].get(ref.reg) == phi.value
-        and ssa.uses.get(phi.value) == [ref.pc]
+        and (uses == [ref.pc] or saved_receiver)
         and ssa.private_join(phi, part.start, end)
     )
 
@@ -144,6 +163,7 @@ def _operands(
         )
     order = {id(e): i for i, e in enumerate(nodes)}
     refs = {e.reg: e for e in nodes if e.kind == "reg"}
+    receivers = {id(e.args[0]) for e in nodes if e.kind == "method"}
     counts = Counter(e.reg for e in nodes if e.reg >= 0)
     end = stmt.start
     previous = len(order)
@@ -217,7 +237,9 @@ def _operands(
             or reg < base
             or counts[reg] != 1
             or order[id(ref)] >= previous
-            or not _private_value(folder, part, ref, end, paired=paired)
+            or not _private_value(
+                folder, part, ref, end, paired=paired, receiver=id(ref) in receivers
+            )
             or folder.ssa.cfg.code[ref.pc].name == "MOVE"
             or (value.kind == "reg" and value.text in folder.captured)
             or not _before(root, ref, volatile, folder.delayed_method)
@@ -447,6 +469,107 @@ def _allocation(folder: Folder, out: list[Statement], base: Expr, pc: int) -> in
     ):
         return None
     return at
+
+
+def _upvalue_key_store(folder: Folder, out: list[Statement], store: Statement) -> None:
+    """Recover an indexed write whose key runs before the captured-table read."""
+    if (
+        len(out) < 2
+        or store.kind != "assign"
+        or len(store.lhs) != 1
+        or store.lhs[0].kind != "index"
+        or len(store.rhs) != 1
+    ):
+        return
+    lookup, receiver = out[-2:]
+    left = store.lhs[0]
+    table, key = left.args
+    code = folder.ssa.cfg.code
+    op = code[store.pc]
+    if (
+        not op.modern
+        or op.name != "SETTABLE"
+        or (table.reg, key.reg) != (op.a, op.b)
+        or op.b != op.a + 1
+        or not _binding(lookup)
+        or not _binding(receiver)
+        or lookup.start != lookup.last
+        or receiver.start != receiver.last
+        or code[lookup.pc].name not in ("GETFIELD", "GETI", "GETTABLE")
+        or lookup.rhs[0].kind not in ("field", "index")
+        or any(operand.reg >= op.a for operand in lookup.rhs[0].walk())
+        or code[receiver.pc].name != "GETUPVAL"
+        or receiver.rhs[0].kind != "name"
+        or "[" in receiver.rhs[0].text
+        or not _private_value(folder, lookup, key, receiver.start)
+        or not _private_value(folder, receiver, table, store.start)
+    ):
+        return
+    # The compiler emits the relocatable lookup before GETUPVAL, then
+    # assigns the lower register to the upvalue. Separate locals swap
+    # those registers, and evaluating the receiver early changes a rebind.
+    store.lhs = (replace(left, args=(receiver.rhs[0], _single_value(lookup))),)
+    store.start = lookup.start
+    folder.consumed.update(((store.pc, table.reg), (store.pc, key.reg)))
+    del out[-2:]
+
+
+def _upvalue_store_guard(folder: Folder, out: list[Statement], stmt: Statement) -> None:
+    """Release a tested scratch slot reused by a recovered upvalue store."""
+    if (
+        not out
+        or stmt.kind != "if"
+        or len(stmt.rhs) != 1
+        or stmt.pc < 0
+        or stmt.start != stmt.pc
+        or stmt.last != stmt.pc + 1
+        or not stmt.body
+        or stmt.body[0].start != stmt.last + 1
+    ):
+        return
+    guard, body = out[-1], stmt.body[0]
+    test = stmt.rhs[0]
+    ref = test.args[0] if test.kind == "un" and test.text == "not " else test
+    code = folder.ssa.cfg.code
+    op = code[stmt.pc]
+    if op.name in ("EQK", "EQI") and ref.kind == "bin" and ref.text in ("==", "~="):
+        # An immediate or constant comparison consumes just one register.
+        # The literal may have been parsed before the table lookup.
+        left, right = ref.args
+        if right.kind == "literal":
+            ref = left
+        elif left.kind == "literal":
+            ref = right
+    elif op.name != "TEST":
+        return
+    if (
+        ref.kind != "reg"
+        or ref.pc != stmt.pc
+        or op.a != ref.reg
+        or body.pc < body.start + 2
+        or not code[body.pc].modern
+        or code[body.pc].name != "SETTABLE"
+        or code[body.pc].a != ref.reg
+        or (body.pc, ref.reg) not in folder.consumed
+        or (body.pc, code[body.pc].b) not in folder.consumed
+        or code[body.start + 1].name != "GETUPVAL"
+        or code[body.start + 1].a != ref.reg
+        or not _binding(guard)
+        or guard.start != guard.last
+        or guard.last + 1 != stmt.start
+        or guard.lhs[0].text in folder.local_names
+        or guard.rhs[0].kind not in ("field", "index")
+        or code[guard.pc].name not in ("GETFIELD", "GETI", "GETTABLE")
+        or (guard.pc, ref.pc) in folder.guidance.retain
+        or not folder._single_use(guard, ref.reg, ref)
+    ):
+        return
+    # The first statement in the arm reclaims the condition's register
+    # without reading it. A persistent guard local would shift that window.
+    if op.name == "EQK":
+        test = folder._ordered_test(guard, stmt, ref)
+    stmt.rhs = (test.substitute(ref, _single_value(guard)),)
+    stmt.start = out.pop().start
 
 
 def _indexed_assignment(folder: Folder, out: list[Statement], store: Statement) -> None:
@@ -821,7 +944,7 @@ def _jit_record(folder: Folder, out: list[Statement], store: Statement) -> bool:
     init = out[at]
     if (
         init.pc not in folder.string_templates
-        or jit.jit_tables[init.pc].dump_nil_keys
+        or (jit.jit_tables[init.pc].dump_nil_keys and init.pc not in folder.private_arguments)
         or jit.jit_tables[init.pc].capacity
     ):
         return False
@@ -1118,6 +1241,8 @@ def recover_values(folder: Folder, items: list[Statement], helper: str | None) -
                     # Joining a table or expression may have made its
                     # final temporary private only after the first pass.
                     stmt.start = out.pop().start
+                _upvalue_key_store(folder, out, stmt)
+                _upvalue_store_guard(folder, out, stmt)
                 _indexed_assignment(folder, out, stmt)
                 if _field_expression(folder, out, stmt):
                     continue
