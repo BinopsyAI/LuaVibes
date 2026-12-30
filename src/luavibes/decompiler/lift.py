@@ -252,7 +252,10 @@ class Lifter:
                         capture_names,
                         separate,
                         p.params,
-                        infer_loop_captures=infer_loop_captures and puc51,
+                        # A LuaJIT UCLO with a backward displacement
+                        # normalizes to the same close and latch pair.
+                        infer_loop_captures=infer_loop_captures
+                        and (puc51 or variant == "normalized"),
                         terminal_captures=puc51,
                     )
                 )

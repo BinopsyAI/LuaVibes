@@ -719,6 +719,57 @@ def test_single_result_iterator_fast_write_edges(jit: Compiler) -> None:
     assert all(row["condition"] == "next-key" for row in writes)
 
 
+@pytest.mark.parametrize(
+    ("body", "boxed"),
+    [
+        ("while more() do local y=read(); BODY end", False),
+        ("for k,v in ipairs(values) do if v then local y=read(v); BODY end end", False),
+        ("for k,v in ipairs(values) do local y; if v then y=read(v) end; BODY end", True),
+    ],
+)
+def test_later_iteration_storage_preserves_earlier_capture(
+    jit: Compiler, body: str, boxed: bool
+) -> None:
+    callback = "keep(function(n) y=y+n; return y end)"
+    source = (
+        "local x=mark(); local function before() return x end; "
+        + body.replace("BODY", callback)
+        + "; return before()"
+    )
+    original = jit.compile(source)
+    result = reconstruct(original, strict=True)
+    rebuilt = jit.compile(result.source)
+    assert [u.index for u in original.main.children[0].upvalues] == [0]
+    assert [u.index for u in rebuilt.main.children[0].upvalues] == [0]
+    assert result.source_map
+    rows = result.source_map["lines"]
+    if boxed:
+        # The conditional initialization needs a separate cell. It must
+        # be available before the loop, after the earlier closure.
+        helper = next(i for i, row in enumerate(rows) if row["kind"] == "prelude")
+        loop = next(i for i, row in enumerate(rows) if row["kind"] == "forin")
+        assert any(row["function"] == "main.0" for row in rows[:helper])
+        assert helper < loop and rows[helper]["pc"] is None
+    else:
+        assert result.generated_functions == 0
+        assert compare_chunks(original, rebuilt).status == "exact"
+    for text in (source, result.source):
+        harness = f"""
+local values, saved = {{1,2}}, {{}}
+local i=0
+local function mark() return 9 end
+local function more() return i<2 end
+local function read() i=i+1; return i*10 end
+local function keep(f) saved[#saved+1]=f end
+local got=(function()
+{text}
+end)()
+assert(got==9 and #saved==2)
+assert(saved[2](5)==25 and saved[1](1)==11 and saved[2](0)==25)
+"""
+        assert execute(runtime(jit), harness.encode()) == (b"", b"")
+
+
 def test_stripped_iterator_spellings(jit: Compiler) -> None:
     def iterator_steps(chunk: Chunk) -> list[str]:
         return [

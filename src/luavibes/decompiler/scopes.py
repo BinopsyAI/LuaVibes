@@ -58,6 +58,56 @@ def local_captures(items: list[Statement], lift: Lifter) -> set[str]:
     }
 
 
+def defer_storage(items: list[Statement], lift: Lifter, top: list[str], prelude: list[str]) -> None:
+    """Place scratch locals and fresh cells after earlier captured bindings."""
+    if lift.p.locals or lift.spilled or lift.compact or lift.entry_slots:
+        return
+    slots = {name: reg for reg, name in enumerate(lift.names.regs)}
+    if any(name not in slots for name in top):
+        return
+    bound = set(lift.cells) | {slots[name] for name in top}
+    floor = min(bound)
+    if floor <= lift.p.params or not any(r < floor for r in lift.captured):
+        return
+    # Retain the original initialization point of parameters and all
+    # entry values. A later binding must precede every native use of its
+    # slot, even an earlier, unrelated use as a temporary.
+    first = min(
+        (lift.folder.first_capture.get(r, len(lift.code)) for r in bound),
+        default=len(lift.code),
+    )
+    for pc in range(first):
+        if bound.intersection(lift.ssa.reads[pc]) or bound.intersection(lift.ssa.writes[pc]):
+            first = pc
+            break
+    if first == 0:
+        return
+    names = set(lift.cells.values()) | set(top)
+    earlier = False
+    for pos, item in enumerate(items):
+        # Keep the declarations in the same outer scope, including
+        # when only one arm of the next statement needs them.
+        if any(
+            max(stmt.start, stmt.pc, stmt.last) >= first
+            or (stmt.latch is not None and stmt.latch.last >= first)
+            or any(
+                e.reg in bound
+                or (e.kind in ("reg", "name", "capture") and e.text.partition("[")[0] in names)
+                for expr in (*stmt.lhs, *stmt.rhs)
+                for e in expr.walk()
+            )
+            for stmt in item.walk()
+        ):
+            if earlier:
+                items[pos:pos] = [
+                    Statement("raw", -1, rhs=(Expr("prelude", line),)) for line in prelude
+                ]
+                prelude.clear()
+            return
+        if item.local and any(0 <= e.reg < floor and e.reg in lift.captured for e in item.lhs):
+            earlier = True
+
+
 def declared_loop_captures(items: list[Statement], lift: Lifter) -> bool:
     """Check that each inferred iteration binding was declared in its loop body."""
     expected = lift.names.loop_captures

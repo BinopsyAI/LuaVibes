@@ -27,6 +27,7 @@ from .result import Diagnostic, LineMap, Origin, Reconstruction, make_map, nativ
 from .scopes import (
     capture_attributes,
     declared_loop_captures,
+    defer_storage,
     jit_skips,
     local_captures,
     ordered_fields,
@@ -529,6 +530,7 @@ def _declarations(
         top = initial + [n for n in top if n not in initial]
     if not jumps:
         top = _close_reused_slots(items, lift, top)
+    only_cells = len(prelude) == len(lift.cells)
     if top:
         if lift.folder.jit and not lift.p.locals:
             # Preserve the numeric order of hoisted stripped registers
@@ -540,6 +542,8 @@ def _declarations(
     if not jumps:
         restore_scopes(items, lift)
         ordered_fields(items, lift)
+        if only_cells and prelude and lift.folder.jit:
+            defer_storage(items, lift, top, prelude)
     return prelude
 
 

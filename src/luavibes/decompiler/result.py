@@ -223,6 +223,9 @@ class LineMap:
         if role == "raw" and s.rhs[0].kind == "unreachable":
             role = "unreachable"
             start = last = pc
+        elif role == "raw" and s.rhs[0].kind == "prelude":
+            role = "prelude"
+            start = last = pc = -1
         elif role in ("delimiter", "raw", "do", "repeat"):
             pc = -1
         elif role in ("end", "until"):
