@@ -33,6 +33,7 @@ ERROR = Reply(0, b"error|index")
         (OK, Reply(301, b""), "timeout", "execution-limit"),
         (OK, Reply(0, b"limit"), "timeout", "execution-limit"),
         (OK, Reply(0, b"blocked"), "unsupported", "blocked-dependency"),
+        (OK, Reply(0, b"event-limit"), "unsupported", "observation-limit"),
         (OK, Reply(0, b"unsupported"), "unsupported", "unsupported-value"),
         (OK, Reply(0, b"opaque|1:opaque1|0:"), "behavior-mismatch", "different-visible-fields"),
         (ERROR, Reply(0, b"opaque|1:opaque1|0:"), "behavior-mismatch", "one-sided-error"),

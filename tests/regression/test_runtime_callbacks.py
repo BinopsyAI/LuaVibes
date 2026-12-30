@@ -49,6 +49,8 @@ def test_sequence_preserves_arity_and_cross_step_references() -> None:
     assert value(fixture) == b"q4\n0\n1\nn\n1\nm0\n2\nr1\nf\n"
     with pytest.raises(ValueError, match="table reference"):
         value(CallbackSequence(((TableRef(1),), ({},))))
+    with pytest.raises(ValueError, match="callback steps"):
+        value(CallbackSequence(None))  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize("bad", [b"null", b"[]", b"[1]", b"[{}]", b"[" + b"[]," * 64 + b"[]]"])
@@ -129,6 +131,16 @@ if os.environ.get("LUAVIBES_TEST_KVM") == "1":
         repeated, *denied = execute_pairs("lua54", [pair, *((p, p) for p in blocked)])
         assert compare(*repeated) == "behavior-mismatch"
         assert all(a.output == b.output == b"blocked" for a, b in denied)
+
+    def test_live_sequence_can_reach_exhaustion_after_64_steps() -> None:
+        seq = CallbackSequence(tuple((i,) for i in range(1, 65)))
+        code = b"return function(f) for i=1,64 do assert(f()==i) end return f() end"
+        req = packet("S", code, [seq], libraries=True)
+        many = packet("S", b"return function(f) for i=1,65 do f() end end", [Input.RETURN_ONE])
+        done, limited = execute_pairs("lua54", [(req, req), (many, many)])
+        assert compare(*done) == "behavior-match"
+        assert all(r.output == b"event-limit" for r in limited)
+        assert compare(*limited) == "unsupported"
 
     @pytest.mark.parametrize("engine", ["lua51", "lua54", "luajit-fr1"])
     def test_live_callback_results_and_object_effects(engine: str) -> None:

@@ -173,7 +173,7 @@ def assessment(samples: list[tuple[Reply, Reply]]) -> dict[str, Any]:
     elif grade == "timeout":
         reason = "execution-limit"
     elif grade == "unsupported":
-        if "output-limit" in (outcome(a), outcome(b)):
+        if {outcome(a), outcome(b)} & {"output-limit", "event-limit"}:
             reason = "observation-limit"
         else:
             reason = (

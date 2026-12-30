@@ -110,7 +110,7 @@ def value(v: Any, depth: int = 0, seen: dict[int, int] | None = None) -> bytes:
             raise ValueError("table reference must identify a current or previous input table")
         return f"r{v.index}\n".encode("ascii")
     if isinstance(v, CallbackSequence):
-        if not 1 <= len(v.steps) <= 64:
+        if not isinstance(v.steps, tuple) or not 1 <= len(v.steps) <= 64:
             raise ValueError("expected 1 to 64 callback steps")
         if seen is None:
             seen = {}
@@ -387,6 +387,8 @@ def outcome(r: Reply) -> str:
         return "opaque"
     if r.output == b"blocked":
         return "blocked"
+    if r.output == b"event-limit":
+        return "event-limit"
     if r.output == b"limit":
         return "timeout"
     if r.output == b"unsupported":
@@ -430,7 +432,7 @@ def compare(left: Reply, right: Reply) -> str:
         return "behavior-mismatch"
     if "timeout" in (a, b):
         return "timeout"
-    if "unsupported" in (a, b) or "blocked" in (a, b) or "output-limit" in (a, b):
+    if {a, b} & {"unsupported", "blocked", "output-limit", "event-limit"}:
         return "unsupported"
     return "inconclusive"
 

@@ -13,7 +13,7 @@ local body = assert(read(size))
 assert(#body == size)
 if jit then assert(not jit.status()) end
 
-local denied, exhausted, unsupported = {}, {}, {}
+local denied, exhausted, unsupported, event_limit = {}, {}, {}, {}
 local blocked = false
 local dependency, opaque, anonymous = nil, false, 0
 local env, mocks = {}, {}
@@ -140,7 +140,7 @@ local function watch(name, t)
   return original
 end
 local function note(event, ...)
-  if events.n>=256 then error(unsupported,0) end
+  if events.n>=256 then error(event_limit,0) end
   events.n=events.n+1
   events[events.n]=event .. ":" .. encode({pack(...)})
 end
@@ -198,7 +198,9 @@ callback=function(kind,results,sequence)
   local name = "c" .. callback_id
   local step=0
   local function invoke(...)
-    if events.n>=64 then error(unsupported,0) end
+    -- A 64-step iterator must be able to make its terminating call.
+    -- Charge sequences to the same bounded log as dependency events.
+    if events.n>=(sequence and 256 or 64) then error(event_limit,0) end
     local args=pack(...)
     events.n=events.n+1
     events[events.n]=name .. ":" .. encode({args})
@@ -503,6 +505,7 @@ if trace then
 end
 if blocked or result==denied then write("blocked")
 elseif result==exhausted then write("limit")
+elseif result==event_limit then write("event-limit")
 elseif result==unsupported then write("unsupported")
 elseif ok and mode=="C" then write(result)
 elseif ok then write(opaque and "opaque|" or "ok|",result)

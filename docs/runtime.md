@@ -95,6 +95,8 @@ Use `{"$returns":[7,null,false]}` to supply a callback with an exact result tupl
 
 Use `{"$sequence":[[1,"first"],[2,"second"],[null]]}` for a callback that advances on each call. This example supplies two iterator rows and then stops. A sequence accepts 1 to 64 steps, each containing up to 64 results. An empty step returns zero results. Every call after the last step returns one nil. The position persists across repeated calls in the same vector and resets for each independent replay. Table references can point back to tables from earlier steps.
 
+The event log is shared across a vector's calls. Fixed-result callbacks stop recording at 64 events. Sequences and dependency recorders use a 256-event limit, which leaves room for a terminating call after 64 steps. Reaching a limit makes the comparison unsupported and records `observation-limit` as the reason.
+
 The following input supplies a function that returns a table and a trailing nil. The second argument is a distinct recording object. Accessing a missing field on the object creates another recording object. Repeated lookups return the same field until it is assigned a different value. Calls return nil unless you select a different result with `--substitutes`.
 
 ```json
@@ -116,7 +118,7 @@ For a LuaJIT list with the [recognized sparse prefix](recovery.md#sparse-luajit-
 | `behavior-match` | The captured return tuples, mutations and recorded effects agreed on each replay. |
 | `behavior-mismatch` | Repeated results disagreed, or only one side raised a runtime error. |
 | `inconclusive` | A side varied between runs, or a partial observation such as two exceptions or opaque callbacks showed no definite difference. |
-| `unsupported` | A dependency was blocked, a value could not be represented or a worker exceeded its response limit (`observation-limit`). |
+| `unsupported` | A dependency was blocked, a value could not be represented or a worker reached an event or response limit (`observation-limit`). |
 | `timeout` | A test hit its instruction or time budget. |
 
 The default is three rounds, alternating which side runs first. Set `--samples` between 2 and 8. Repeated trials can expose unordered table traversal and values containing temporary addresses. LuaVibes preserves the individual digests for review. Results include the arity of every call, type-sensitive scalar values in hashed observations, shared table identity, plain-table length, and mutations to input tables even if a call detached them. A failure preserves prior completed calls and records the one-based `failed_call`. A difference in earlier returns, argument mutations or callback order still counts if both sides later raise errors. The driver also records the final state of mutable library fields and objects retained by the simulated dependencies. Stack locations and diagnostic names are outside the comparison.
