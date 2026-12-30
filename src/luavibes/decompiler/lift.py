@@ -91,7 +91,7 @@ class Lifter:
         # in a private table. Put helpers there too, leaving local slots
         # for the parameters. At the 200-local limit reuse an unused
         # formal, or save the last argument in the table before replacing it.
-        self.compact = p.params >= 155 and not p.stack_version
+        self.compact = p.params >= 155 and not p.stack_version and not names.wide_constructor
         self.auxiliary_table = False
         self.spill_parameter: int | None = None
         implicit = (
@@ -200,7 +200,11 @@ class Lifter:
         # temporary range at the top of the compiler's register frame.
         width = max((i.b for i in self.code if i.name in ("CALL", "TAILCALL", "RETURN")), default=0)
         threshold = (
-            p.stack if names.module_frame else min(155, max(0, 225 - width - names.extra_slots))
+            # At most 199 local slots, leaving the last one for the spill
+            # table if a large expression still needs out-of-line storage.
+            min(p.stack, 199)
+            if names.module_frame
+            else min(155, max(0, 225 - width - names.extra_slots))
         )
         # After a spill, distinct names for a reused slot would both emit
         # slots[reg]. Only split lifetimes when each binding gets a local.

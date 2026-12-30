@@ -8,6 +8,7 @@ from typing import Literal
 
 from ..analysis import SSA, Value
 from ..chunk.prototype import Prototype
+from ..ir import list_width_55
 from ..literals import global_identifier, identifier, literal
 from ..opcodes import Instruction
 from ..opcodes.tables import BINARY, COMPARE, UNARY
@@ -2377,10 +2378,7 @@ class Folder:
         count = flush.dest + len(flush.rhs) - int(final)
         width = 50
         if alloc.version == "5.5":
-            # maxtostore uses the free frame after reserving the
-            # table itself. The all-ones A operand is not a register.
-            free = 255 - (alloc.a + 1)
-            width = free // 5 if free >= 160 else 10 if free >= 80 else 1
+            width = list_width_55(alloc.a)
         if flush.dest % width or len(flush.rhs) > width:
             return False
         if alloc.modern:

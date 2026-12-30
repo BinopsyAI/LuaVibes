@@ -269,6 +269,12 @@ def delayed_lookup(p: Prototype, code: list[Instruction], pc: int, base: int) ->
     )
 
 
+def list_width_55(base: int) -> int:
+    """Lua 5.5 maxtostore after reserving the table's own slot."""
+    free = 255 - (base + 1)
+    return free // 5 if free >= 160 else 10 if free >= 80 else 1
+
+
 def list_offset(p: Prototype, code: list[Instruction], i: Instruction) -> tuple[int, int]:
     """Number of preceding list slots and final word of a SETLIST flush."""
     if i.version == "5.0":

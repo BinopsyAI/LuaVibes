@@ -440,10 +440,13 @@ def _declarations(
         )
         prefix = "local " if lift.spill_parameter is None else ""
         prelude.insert(0, f"{prefix}{lift.names.spill} = {{{saved}}}")
-    if lift.helper and lift.v == "5.0":
+    if lift.helper and lift.v in ("5.0", "5.5"):
+        # Both versions provide a counted argument table, implicit in 5.0
+        # and explicitly named in 5.5. Preserve holes without a global lookup.
+        varargs = "..." if lift.v == "5.0" else "...arg"
         prelude.extend(
             [
-                f"{local}function {lift.helper}(t, offset, ...)",
+                f"{local}function {lift.helper}(t, offset, {varargs})",
                 "  for i = 1, arg.n do",
                 "    t[offset + i] = arg[i]",
                 "  end",

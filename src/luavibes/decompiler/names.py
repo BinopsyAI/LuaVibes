@@ -7,6 +7,7 @@ from bisect import bisect_right
 from ..analysis import SSA
 from ..analysis.ssa import Value, local_slots
 from ..chunk.prototype import Prototype
+from ..ir import list_width_55
 from ..literals import RESERVED, identifier
 
 
@@ -87,7 +88,19 @@ class Names:
             and len(p.children) >= p.stack // 2
             and all(i.name not in ("JMP", "SETLIST") for i in ssa.cfg.code)
         )
-        self.module_frame = (
+        # A spill table can move a mixed constructor across a SETLIST
+        # boundary in either direction. R94 becomes a ten-slot batch at
+        # R95, and R174 becomes a one-slot batch at R175. Preserve locals
+        # unless the parameters already force the smallest possible batch.
+        self.wide_constructor = (
+            p.stack > 155
+            and list_width_55(p.params) > 1
+            and any(
+                i.version == "5.5" and i.name == "NEWTABLE" and i.a >= 94 and i.b and (i.c or i.k)
+                for i in ssa.cfg.code
+            )
+        )
+        self.module_frame = self.wide_constructor or (
             not p.params
             and not p.stack_version
             and (
