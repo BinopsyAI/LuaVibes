@@ -12,7 +12,11 @@ luavibes -d --raw -f main.0 "$sample"
 
 Open `program.html` locally. The left panel selects a function. Select an instruction to see its file bytes, branch destinations, register and constant references, and matching source line. Use `J` and `K` for adjacent instructions, `/` to filter the current tab and the back button to revisit a location with its filter, page, reference and scroll position. On a phone, open **Functions** or **Inspect** above the title.
 
-The **Source** tab shows the complete reconstruction of the selected input, including nested bodies. Follow a PC to the owning function. Click a generated line to inspect that specific occurrence when a Luau function was inlined multiple times. The **Flow** tab links blocks to their first instruction. Orange edges return to a dominating block. An edge leading off the filtered page is still visible in the inspector. Each graph page contains at most 48 blocks. Use DOT for a complete unpaginated graph. The **Constants** tab searches displayed values and their raw string hex data. **Calls** distinguishes a known closure from a dynamic target. **Locals** separates recorded names from inferred value spans.
+The **Source** tab shows the complete reconstruction of the selected input, including nested bodies. Follow a PC to the owning function. When several lines map to the same instruction, the inspector offers a link to each occurrence. A closure's capture list shows the receiving child, upvalue slot and binding PC for each value.
+
+The **Flow** tab links blocks to their first instruction. Orange edges marked ↺ return to a dominating block and retain their branch labels. An edge leading off the filtered page is still visible in the inspector. Each graph page contains at most 48 blocks. Use DOT for a complete unpaginated graph.
+
+The **Constants** tab searches displayed values and their raw string hex data. Type `PC 37` to see the entries used at exactly that instruction. **Inspect** opens the matching use. **Show more** expands long lists of references. **Calls** distinguishes a known closure from a dynamic target. **Locals** separates recorded names from inferred value spans.
 
 The **Patterns** tab links each compiler observation to its native instructions. It distinguishes encodings, ambiguous source forms and rules used by source recovery. Use `luavibes --pattern-catalog --html -o patterns.html` to compare the reference compilers without opening a chunk. The [pattern guide](patterns.md) explains the examples and matching criteria.
 
@@ -66,6 +70,8 @@ luavibes --ssa-dump --json "$sample" -o values.json
 ```
 
 If Graphviz is installed, `dot -Tsvg blocks.dot -o blocks.svg` renders a local copy. The JSON uses one-based native instruction numbers and zero-based absolute file offsets. Blocks include both endpoints. `idom` and `ipdom` denote immediate dominators and post-dominators. The synthetic exit has ID zero. A missing post-dominator can indicate a loop without a terminating path. A back edge targets a block that dominates its source.
+
+`may_exit` means that a block can finish the current frame directly. In Lua 5.0 through 5.3, a tail call can replace the frame for a Lua callee or resume at the following instruction for a C callee. The graph retains the `c-return` edge and accounts for both outcomes when computing post-dominators. The synthetic exit never appears as an instruction or reference.
 
 A conditional test that consumes or skips the following instruction has two possible edges. An arithmetic operation can enter its metamethod companion or skip it. LuaJIT's loop hotness hint does not imply a control transfer. Luau `AUX` words, capture descriptors and PUC data extensions stay attached to the owning instruction. The basic blocks used internally for SSA can group operations differently. A Lua 5.4 or 5.5 arithmetic fallback writes the same slot as the preceding arithmetic instruction. SSA counts the pair as one definition. Custom opcodes with unknown semantics are available in listings and assembly. Flow, call sites and SSA require known instruction semantics.
 

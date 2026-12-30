@@ -93,6 +93,9 @@ pre{background:#193341;color:#d6f4e8;border:none}
 .pill{display:inline-block;background:#fff;color:#305766;margin:2px 5px 2px 0;font:12px var(--mono);padding:5px 7px;border-color:#d5e1e4;border-radius:5px;max-width:100%;overflow-wrap:anywhere;white-space:normal}
 .pill.on{background:var(--teal);color:white;border-color:var(--teal)}
 .chips{display:flex;flex-wrap:wrap;align-items:center}
+.binding{display:flex;align-items:baseline;flex-wrap:wrap;gap:3px;font:12px var(--mono)}
+.binding span{overflow-wrap:anywhere}
+.binding .inline{margin-left:auto}
 .two{align-items:baseline;margin:6px 0;font-size:12px;color:var(--dim);gap:12px}
 .two b{font:13px/1.5 var(--mono);color:var(--ink);text-align:right;overflow-wrap:anywhere}
 #details .inline{text-decoration:none;font:600 12px system-ui;white-space:normal;text-align:left}

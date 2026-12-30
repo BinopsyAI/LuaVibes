@@ -97,6 +97,9 @@ def graph_for(f: Record) -> Record:
             offset=row["offset"],
             line=row.get("line"),
             successors=dests,
+            # A PUC 5.0 through 5.3 Lua callee replaces the frame. Only a C callee
+            # resumes at the following instruction. Keep exit out of the PC set.
+            may_exit=not dests or rows[tail - 1]["flow"] == "tailcall",
             operations=[
                 dict(pc=i["pc"], name=i["name"], operands=i["operands"], owner=i.get("owner"))
                 for i in rows[start - 1 : after - 1]
@@ -104,7 +107,7 @@ def graph_for(f: Record) -> Record:
         )
     dom = immediate_dominators(successors, 1)
     reverse = {k: tuple(pred[k]) for k in blocks}
-    reverse[0] = tuple(k for k, group in successors.items() if not group)
+    reverse[0] = tuple(k for k, b in blocks.items() if b["may_exit"])
     post = immediate_dominators(reverse, 0)
     for start, b in blocks.items():
         b.update(
@@ -160,6 +163,8 @@ def graphviz(doc: Record) -> str:
                 text.append(
                     f"{r['pc']:4}  {r['name']} {r['operands']}".rstrip() if r else "    ..."
                 )
+            if b.get("may_exit") and b["successors"]:
+                text.append("Lua callee exits this frame")
             label = "\\l".join(map(_escape, text)) + "\\l"
             color = "#edeff1" if not b["reachable"] else "#d4ede9" if start == 1 else "#f3fafa"
             lines.append(f'    {prefix}{start} [fillcolor="{color}",label="{label}"];')

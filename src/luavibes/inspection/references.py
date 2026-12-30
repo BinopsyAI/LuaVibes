@@ -222,6 +222,8 @@ def reference_text(data: Record) -> str:
             why = f"{r['role']} {r['target']}"
             if "child" in r:
                 why += f" -> {r['child']}.U{r['slot']}"
+                if r["binding_pc"] != r["pc"]:
+                    why += f" (bound at PC {r['binding_pc']})"
             lines.append(f"  {r['pc']:6}  {r['offset']:#010x}  {r['op']:14} {why}")
     return "\n".join(lines)
 

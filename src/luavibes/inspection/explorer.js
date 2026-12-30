@@ -160,14 +160,27 @@
   function chips(parent,items,action,limit=36){
     if(!items.length)return;
     const list=element("div","chips",undefined,parent);
-    for(const t of items.slice(0,limit)){
-      const b=button(list,t,()=>action(t));
-      if(t===selected)b.classList.add("on");
+    let at=0;
+    function more(){
+      const stop=Math.min(at+limit,items.length);
+      while(at<stop){
+        const t=items[at++];
+        const b=button(list,t,()=>action(t));
+        if(t===selected)b.classList.add("on");
+      }
+      if(at<items.length){
+        const reveal=button(list,"Show more ("+(items.length-at)+")",()=>{
+          reveal.remove();
+          more();
+        },"inline");
+      }
     }
-    if(items.length>limit)element("span","muted",plural(items.length-limit,"more"),list);
+    more();
   }
-  function jumpList(parent,uses){
-    chips(parent,[...new Set(uses)].map(x=>"PC "+x),v=>open(frame.path,Number(v.slice(3))));
+  function jumpList(parent,uses,preferred=null){
+    const places=new Set(uses);
+    const order=places.delete(preferred)?[preferred,...places]:[...places];
+    chips(parent,order.map(x=>"PC "+x),v=>open(frame.path,Number(v.slice(3))));
   }
   function inspect(){
     const row=frame.rows[pc-1], details=get("details");
@@ -197,10 +210,20 @@
     if(row.owner!==null)button(loc,"Owner at PC "+row.owner,()=>open(frame.path,row.owner),"inline");
     if(row.child && functions.has(row.child))button(loc,"Open "+row.child+" →",()=>open(row.child),"inline");
     const list=refs.get(pc)||[];
-    const refsHere=[...new Set(list.map(r=>r.target).filter(t=>/^(GC|K|U|R)\d+$/.test(t)))];
+    const refsHere=[...new Set(list.map(r=>r.target).filter(t=>/^(GC|K|U|R|B)\d+$/.test(t)))];
     if(refsHere.length){
       const items=panel(details,"References");
       for(const [role,words]of byKey(list,"role")){
+        if(role==="capture"){
+          element("p","muted","Captures",items);
+          for(const r of words){
+            const binding=element("div","binding",undefined,items);
+            button(binding,r.target,()=>showRef(r.target));
+            element("span","","→ "+r.child+".U"+r.slot,binding);
+            button(binding,"PC "+r.binding_pc,()=>open(frame.path,r.binding_pc),"inline");
+          }
+          continue;
+        }
         const ids=[...new Set(words.map(w=>w.target).filter(v=>refsHere.includes(v)))];
         if(!ids.length)continue;
         element("p","muted",role[0].toUpperCase()+role.slice(1),items);
@@ -220,13 +243,15 @@
           element("div","hash",data.hex,raw);
         }
       }
-      jumpList(info,(targets.get(focus)||[]).map(x=>x.pc));
+      jumpList(info,(targets.get(focus)||[]).map(x=>x.pc),pc);
     }
     const active=block[pc];
     if(active){
       const flow=panel(details,"Control flow");
       pair(flow,"Block",active.start_pc+"–"+active.end_pc);
       if(!active.reachable)element("p","muted","Unreachable from entry",flow);
+      if(active.may_exit && active.successors.length)
+        element("p","muted","A Lua callee exits this frame. A C callee resumes at the indicated successor.",flow);
       for(const e of frame.flow.edges.filter(e=>e.source===active.start_pc)){
         button(flow,e.kind+" → "+e.target,()=>open(frame.path,e.target,tab==="Flow"?"Flow":"Bytecode"));
       }
@@ -241,7 +266,17 @@
     if(link){
       const code=panel(details,"Recovered source");
       element("pre","",source[link.generated_line-1],code);
-      button(code,"Line "+link.generated_line+" →",()=>open(frame.path,pc,"Source"),"inline");
+      button(code,"Line "+link.generated_line+" →",()=>open(frame.path,link.pc,"Source",null,link),"inline");
+      const others=frame.sourceRows.filter(r=>r!==link && r.pc!==null &&
+        (r.pc===pc || (r.start_pc<=pc && pc<=r.end_pc) || r.related_pcs.includes(pc)));
+      if(others.length){
+        element("p","muted","Also mapped to this PC",code);
+        const at=new Map(others.map(r=>["Line "+r.generated_line,r]));
+        chips(code,[...at.keys()],label=>{
+          const line=at.get(label);
+          open(frame.path,line.pc,"Source",null,line);
+        });
+      }
     }
     if(tab!=="Bytecode"){
       const box=panel(details);
@@ -331,6 +366,7 @@
   }
   function constants(items){
     const t=table("",["Slot","Type","Value","Uses"]);
+    const queryPC=pcQuery();
     for(const x of items){
       const tr=t.insertRow();
       cell(tr,x.id,"mn");
@@ -339,13 +375,15 @@
       if(x.hex!=null)val.title=x.hex;
       const uses=cell(tr,"");
       if(x.uses.length){
-        jumpList(uses,x.uses);
+        const first=x.uses.includes(queryPC)?queryPC:x.uses[0];
+        jumpList(uses,x.uses,queryPC);
         button(uses,"Inspect",()=>{
-          if(pc!==x.uses[0]||selected!==x.id)remember();
-          pc=x.uses[0];sourceLine=getSource(pc);showRef(x.id);if(small())drawer("detail");
+          if(pc!==first||selected!==x.id)remember();
+          pc=first;sourceLine=getSource(pc);showRef(x.id);if(small())drawer("detail");
         },"inline");
-      } else if(x.via.length)uses.textContent="via "+x.via.map(n=>"K"+n).join(", ");
-      else uses.textContent="Unused";
+      }
+      if(x.via.length)element("div","muted","via "+x.via.map(n=>"K"+n).join(", "),uses);
+      else if(!x.uses.length)uses.textContent="Unused";
     }
   }
   function callFields(c){
@@ -471,7 +509,8 @@
         x=(ax+bx)/2;
       }
       svgNode("path",{d,"marker-end":"url(#"+(e.back?"cycle":"target")+")"},group);
-      svgNode("text",{x,y:y+3,"text-anchor":"middle",transform:backwards||far?"rotate(-90 "+x+" "+y+")":""},group,e.back?"loop":e.kind);
+      svgNode("title",{},group,"PC "+e.pc+" → "+e.target+" ("+e.kind+(e.back?", back edge":"")+")");
+      svgNode("text",{x,y:y+3,"text-anchor":"middle",transform:backwards||far?"rotate(-90 "+x+" "+y+")":""},group,e.kind+(e.back?" ↺":""));
     }
     for(const b of items){
       const p=slots.get(b.start_pc);
@@ -487,6 +526,10 @@
       node.onkeydown=e=>{if(e.key==="Enter")node.onclick()};
     }
   }
+  function pcQuery(){
+    const match=/^pc\s*(\d+)$/i.exec(get("query").value.trim());
+    return match?Number(match[1]):null;
+  }
   function draw(locate=false){
     const q=lo(get("query").value.trim());
     for(const b of get("tabs").children)b.setAttribute("aria-pressed",String(b.textContent===tab));
@@ -501,7 +544,8 @@
       Locals:[[...doc.hints.filter(v=>v.function===frame.path),...(frame.scopes?.locals||[]),...(frame.scopes?.events||[]),...(frame.scopes?.values||[])],locals,"records"],
     };
     const [all,display,noun,anchor]=sets[tab];
-    get("query").placeholder=tab==="Constants"?"Filter values, hex or slots":"Filter "+noun;
+    get("query").placeholder=tab==="Constants"?"Filter values, hex, slots or PC":"Filter "+noun;
+    const queryPC=pcQuery();
     perPage=tab==="Flow"?48:100;
     const matches=item=>{
       if(!q)return true;
@@ -516,8 +560,10 @@
       if(tab==="Calls")fields.push(...callFields(item));
       if(tab==="Locals")fields.push(localOrigin(item),localSlot(item));
       if(tab==="Constants"){
-        if(item.uses.length)fields.push(...item.uses.slice(0,36).map(pc=>"PC "+pc));
-        else fields.push(item.via.length?"via "+item.via.map(n=>"K"+n).join(", "):"Unused");
+        if(queryPC!==null)return item.uses.includes(queryPC);
+        if(item.uses.length)fields.push("PC");
+        if(item.via.length)fields.push("via "+item.via.map(n=>"K"+n).join(", "));
+        if(!item.uses.length&&!item.via.length)fields.push("Unused");
       }
       return lo(fields.join(" ")).includes(q);
     };

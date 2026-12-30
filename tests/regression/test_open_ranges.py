@@ -8,6 +8,7 @@ from pattern_compilers import Compiler
 from targets import RELEASES
 
 from luavibes import control_flow, disassemble, listing, reconstruct, references
+from luavibes.inspection.flow import graphviz
 from luavibes.luau.lower import lower as lower_luau
 
 COMPILERS = [
@@ -91,6 +92,10 @@ def test_tailcall_result_path(compiler: Compiler) -> None:
     assert any(e["kind"] == "c-return" and e["target"] == after for e in cfg["edges"]) == resumes
     assert any(r["role"] == "c-return" and r["target"] == f"PC{after}" for r in refs) == resumes
     assert any(b["start_pc"] == after and b["reachable"] for b in cfg["blocks"]) == resumes
+    current = next(b for b in cfg["blocks"] if b["end_pc"] == tail["pc"])
+    assert current["may_exit"] and current["ipdom"] == 0
+    assert current["successors"] == ([after] if resumes else [])
+    assert ("Lua callee exits this frame" in graphviz({"functions": [cfg]})) == resumes
 
 
 def test_named_and_hidden_vararg_slots() -> None:
