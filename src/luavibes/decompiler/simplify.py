@@ -798,20 +798,46 @@ def _self_fallback(out: list[Statement], arm: Statement, folder: Folder) -> Stat
 
 def _copied_alternative(arm: Statement, folder: Folder) -> Statement | None:
     """Retry a TESTSET pair after its nested alternative became one value."""
-    if (
-        arm.pc < 0
-        or len(arm.body) != 1
-        or len(arm.other) != 1
-        or not _assignment(arm.body[0])
-        or not _assignment(arm.other[0])
-    ):
+    if arm.pc < 0 or not arm.body or not arm.other:
         return None
     code = folder.ssa.cfg.code
     test = code[arm.pc]
     if not test.test_copy or test.a == test.b or arm.last != arm.pc + 1:
         return None
-    yes, no = arm.body[0], arm.other[0]
-    copy, alternative = (yes, no) if yes.pc == arm.pc else (no, yes)
+    yes = arm.body[0]
+    copies, fallback = (arm.body, arm.other) if yes.pc == arm.pc else (arm.other, arm.body)
+    if len(copies) != 1 or len(fallback) not in (1, 2):
+        return None
+    copy, alternative = copies[0], fallback[-1]
+    if not _assignment(copy) or not _assignment(alternative):
+        return None
+    if len(fallback) == 2:
+        if not 0 <= alternative.pc < len(code) - 1:
+            return None
+        inner = code[alternative.pc]
+        value = alternative.rhs[0]
+        # The tests share a scratch slot for their operands and take the same
+        # result edge. The nested test's operand can stay inside the arm.
+        if (
+            not inner.test_copy
+            or (inner.a, inner.b) != (test.a, test.b)
+            or inner.b <= inner.a
+            or value.kind != "bin"
+            or value.text not in ("and", "or")
+            or value.args[0].pc != inner.pc
+            or value.args[0].reg != inner.b
+            or code[alternative.pc + 1].name != "JMP"
+            or code[alternative.pc + 1].target != code[arm.last].target
+        ):
+            return None
+        pending = fallback[:1]
+        gate = replace(alternative, last=alternative.pc + 1)
+        operand, start = _fallback_operand(pending, gate, value.args[0], folder)
+        if pending:
+            return None
+        alternative = replace(
+            alternative, start=start, rhs=(replace(value, args=(operand, value.args[1])),)
+        )
     src, positive = _as_test(arm.rhs[0])
     dest = copy.lhs[0]
     if (
@@ -972,6 +998,7 @@ def _group(
 ) -> None:
     volatile = folder.captured
     result: list[Statement] = []
+    assigned_before: set[str] = set()
     for s in items:
         s = _explicit_fallback(s, folder)
         if s.kind == "if" and not s.other and len(s.body) == 1 and _assignment(s.body[0]):
@@ -1039,7 +1066,15 @@ def _group(
             and not (
                 result[-1].pc >= 0
                 and folder.ssa.cfg.code[result[-1].pc].test_copy
-                and initial.get(s.rhs[0].text, s.start) <= result[-1].start
+                and (
+                    initial.get(s.rhs[0].text, s.start) <= result[-1].start
+                    or (
+                        # A copy down into an earlier binding stays below
+                        # the result window of a direct return.
+                        s.rhs[0].text in assigned_before
+                        and folder.ssa.cfg.code[result[-1].pc].b > s.rhs[0].reg
+                    )
+                )
             )
             and not (historical and result[-1].rhs[0].kind in ("call", "method"))
             and (result[-1].pc, s.pc) not in retained
@@ -1056,6 +1091,8 @@ def _group(
             s.rhs = (_condition(s.rhs[0]),)
         elif not historical and s.kind in ("assign", "return"):
             s.rhs = tuple(_logical_value(e) for e in s.rhs)
+        if result and _assignment(result[-1]):
+            assigned_before.add(result[-1].lhs[0].text)
         result.append(s)
     items[:] = result
 

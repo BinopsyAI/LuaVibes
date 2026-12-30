@@ -1053,6 +1053,18 @@ def _reconstruct(
             bound_names.update(name.removeprefix("%") for name in bindings)
             bound_names.update(occupied)
         names = Names(p, ssa, scope, bound_names, depth)
+        # Lua 5.1's compatibility parser already reserves the implicit
+        # argument table directly after the fixed parameters. Copying it
+        # to a new local shifts every later register, including captures.
+        if (
+            version == "5.1"
+            and p.flags == 7
+            and not p.native_pcs
+            and not p.locals
+            and p.params < p.stack
+            and "arg" not in names.used
+        ):
+            names.regs[p.params] = names.params[p.params] = names.allocate("arg")
         aliases = {}
         if iterator_globals:
             blocked = bound_names | nested_globals.get(path, set())

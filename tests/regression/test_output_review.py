@@ -264,13 +264,36 @@ def test_prefix_arguments_before_short_circuit(compiler: Compiler) -> None:
         assert compare_chunks(plain, compiler.compile(call.source)).status == "exact"
 
 
-def test_legacy_arg_copy_only_for_observed_slots() -> None:
+def test_legacy_arg_does_not_add_a_slot_for_unused_varargs() -> None:
     c = Compiler("target", "5.1.5", "strip")
     unused = c.compile("return function(x,...) return x end")
     code = reconstruct(unused).source
-    assert " = arg\n" not in code and compare_chunks(unused, c.compile(code)).passed
-    used = c.compile("return function(x,...) return arg.n,x end")
-    assert " = arg\n" in reconstruct(used).source
+    assert " = arg\n" not in code and compare_chunks(unused, c.compile(code)).status == "exact"
+
+
+@pytest.mark.parametrize("profile", ["5.1.5", "lnum32", "lnum64"])
+@pytest.mark.parametrize("mode", ["strip", "debug"])
+@pytest.mark.parametrize(
+    "body",
+    [
+        "return arg.n, x",
+        "arg = x; return arg",
+        "local first = table.remove(arg, 1); return function() return first, arg end",
+        "return arg, function(...) return arg.n end",
+        "return ...",
+    ],
+)
+def test_implicit_argument_table_keeps_its_compiler_slot(
+    profile: str, mode: str, body: str
+) -> None:
+    c = Compiler("lnum" if profile.startswith("lnum") else "target", profile, mode)
+    try:
+        c.provenance()
+    except OSError:
+        pytest.skip("optional compiler unavailable")
+    chunk = c.compile(f"return function(x, ...) {body} end")
+    result = reconstruct(chunk, strict=True)
+    assert compare_chunks(chunk, c.compile(result.source)).status == "exact"
 
 
 def test_iterator_bindings_and_reused_control_slots(compiler: Compiler) -> None:

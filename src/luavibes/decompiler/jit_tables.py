@@ -69,6 +69,18 @@ def _trimmed_template(p: Prototype, pc: int, table: Expr) -> Expr:
         ):
             return replace(table, args=(nil, *table.args[:i], *table.args[i + 1 :]))
         return table
+    if hint.previous_object_pc <= p.native_pcs[pc] and all(
+        (index := _numeric_key(field)) is not None
+        and 0 < index <= 255
+        and field.pc >= 0
+        and field.args[-1].kind != "literal"
+        for field in table.args
+    ):
+        # A slot-zero nil creates TDUP before the dynamic values without
+        # reserving positive array slots. Positional syntax would reserve
+        # them in live source, although the dump trims the same slots.
+        seed = Expr("pair", args=(Expr("literal", "0"), nil))
+        return replace(table, args=(seed, *table.args))
     indices: list[int] = []
     for field in table.args:
         index = _numeric_key(field)
@@ -262,6 +274,33 @@ def place_constants(p: Prototype, pc: int, table: Expr, offset: int | None = Non
             if constants:
                 return replace(table, args=(*before, item, *constants, *fields[i + 1 :]))
             break
+    return table
+
+
+def mixed_tnew(table: Expr, capacity: int, hash_bits: int) -> Expr:
+    """Retain both parts of a closed TNEW with dynamic numeric stores."""
+    if not hash_bits or not 3 <= capacity <= 256:
+        return table
+    keys = set()
+    for field in table.args:
+        key = _numeric_key(field)
+        if key is None or not 0 < key <= 255 or field.args[-1].kind == "literal":
+            return table
+        keys.add(key)
+    if len(keys) != len(table.args):
+        return table
+    # The two smallest list widths share the minimum array allocation.
+    widths = (2, 1) if capacity == 3 else (capacity - 1,)
+    for width in widths:
+        records = len(keys) - width
+        if (
+            records > 0
+            and max(1, (records - 1).bit_length()) == hash_bits
+            and all(slot in keys for slot in range(1, width + 1))
+        ):
+            fixed = positional(table, offset=width)
+            if fixed is not None:
+                return fixed
     return table
 
 

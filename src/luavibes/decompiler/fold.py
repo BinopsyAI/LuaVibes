@@ -16,6 +16,7 @@ from ..patterns.policy import Guidance
 from .ast import Expr, Statement, invert
 from .jit_order import LegacyOrder
 from .jit_tables import (
+    mixed_tnew,
     open_constructor,
     ordered_tail,
     place_constants,
@@ -752,6 +753,18 @@ class Folder:
                 # before loading the callee back into that lower slot.
                 if (base := self.method_base(after)) is not None:
                     return base == reg + 1
+        if (
+            self.jit
+            and op.name == "SETTABLE"
+            and op.a == reg
+            and first.a == reg + 1
+            and first.name in ("CLOSURE", "VARARG")
+            and (binding := self.ssa.writes[after].get(first.a)) is not None
+            and any(cfg.code[use].name == "CLOSURE" for use in self.ssa.uses.get(binding, ()))
+        ):
+            # The next statement allocates a captured local above the store's
+            # receiver. Folding that receiver loses the lower frame slot.
+            return True
         return first.a == reg + 1 and first.name in (
             "GETGLOBAL",
             "GETTABUP",
@@ -1859,7 +1872,7 @@ class Folder:
 
     def complete_table(self, pc: int, table: Expr) -> Expr:
         table = self._place_table(pc, table)
-        if not self.jit or pc not in self.jit.templates:
+        if not self.jit or (hint := self.jit.jit_tables.get(pc)) is None:
             return table
         reg = self.ssa.cfg.code[pc].a
         owner = self.ssa.writes[pc].get(reg)
@@ -1871,6 +1884,8 @@ class Folder:
             and self.ssa.cfg.code[use].a == reg
             for use in self.ssa.uses.get(owner, ())
         )
+        if complete and pc not in self.jit.templates:
+            return mixed_tnew(table, hint.capacity, hint.hash_bits)
         return template_layout(self.jit, pc, table, complete=complete)
 
     def _place_table(self, pc: int, table: Expr) -> Expr:
