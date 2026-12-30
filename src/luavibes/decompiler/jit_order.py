@@ -171,7 +171,7 @@ def _match(
     return None
 
 
-def _iterated_tables(p: Prototype, ssa: SSA) -> set[Value]:
+def _iterated_tables(p: Prototype, ssa: SSA, *, named_only: bool = False) -> set[Value]:
     """Trace generic-for state and direct iteration arguments back to their producers."""
     pending: list[Value] = []
     sources = {
@@ -183,6 +183,16 @@ def _iterated_tables(p: Prototype, ssa: SSA) -> set[Value]:
     calls: list[tuple[Value, Value]] = []
     states: dict[Value, tuple[Value, ...]] = {}
     code = ssa.cfg.code
+    rebound: set[bytes] = set()
+    if named_only:
+        # Independent phi arms can associate a function with a table it
+        # never receives. Keep direct aliases for this diagnostic.
+        sources.clear()
+        rebound.update(
+            key
+            for instr in code
+            if instr.name == "SETGLOBAL" and isinstance(key := p.constants[instr.bx], bytes)
+        )
     for op in code:
         reads, writes = ssa.reads[op.pc], ssa.writes[op.pc]
         if (
@@ -190,6 +200,7 @@ def _iterated_tables(p: Prototype, ssa: SSA) -> set[Value]:
             and op.a in writes
             and op.bx < len(p.constants)
             and p.constants[op.bx] in (b"pairs", b"next")
+            and p.constants[op.bx] not in rebound
         ):
             iterators.add(writes[op.a])
         elif op.name == "MOVE" and op.a in writes and op.b in reads:
@@ -199,7 +210,11 @@ def _iterated_tables(p: Prototype, ssa: SSA) -> set[Value]:
             if test.a in writes and test.b in reads:
                 sources[writes[test.a]] = (reads[test.b],)
         elif op.name == "TFORLOOP" and op.a + 1 in reads:
-            pending.append(reads[op.a + 1])
+            if not named_only:
+                pending.append(reads[op.a + 1])
+            elif op.a in reads:
+                # The direct iterator form "for k in next, t do".
+                calls.append((reads[op.a], reads[op.a + 1]))
         elif op.name in ("CALL", "TAILCALL"):
             arg = reads.get(op.a + 1 + p.call_gap)
             if arg is None:
@@ -222,7 +237,8 @@ def _iterated_tables(p: Prototype, ssa: SSA) -> set[Value]:
                 iterators.add(alias)
                 queue.append(alias)
     pending.extend(arg for callee, arg in calls if callee in iterators)
-    sources.update(states)
+    if not named_only:
+        sources.update(states)
     seen: set[Value] = set()
     while pending:
         entry = pending.pop()
@@ -230,6 +246,40 @@ def _iterated_tables(p: Prototype, ssa: SSA) -> set[Value]:
             seen.add(entry)
             pending.extend(sources.get(entry, ()))
     return seen
+
+
+def iterated_records(p: Prototype, ssa: SSA) -> list[int]:
+    """Locate records with multiple named keys reaching a known traversal call."""
+    if not p.jit_tables or not any(k in (b"pairs", b"next") for k in p.constants):
+        return []
+    observed = _iterated_tables(p, ssa, named_only=True)
+    sites = []
+    for pc in p.jit_tables:
+        reg = ssa.cfg.code[pc].a
+        owner = ssa.writes[pc].get(reg)
+        if owner is None or owner not in observed:
+            continue
+        names = {k for k, v in p.templates.get(pc, ()) if isinstance(k, bytes) and v is not None}
+        for at in ssa.uses.get(owner, ()):
+            op = ssa.cfg.code[at]
+            # Later writes can postdate the traversal. Only examine the
+            # initial writes before the first read or escape of this value.
+            if (
+                op.name != "SETTABLE"
+                or op.a != reg
+                or ssa.reads[at].get(reg) != owner
+                or ssa.cfg.owner[at] != ssa.cfg.owner[pc]
+            ):
+                break
+            if op.b >= op.rk_base and isinstance(key := p.constants[op.b - op.rk_base], bytes):
+                value = ssa.reads[at].get(op.c)
+                if value is not None and value in ssa.constants and ssa.constants[value] is None:
+                    names.discard(key)
+                else:
+                    names.add(key)
+        if len(names) >= 2:
+            sites.append(pc)
+    return sorted(sites)
 
 
 class LegacyOrder:

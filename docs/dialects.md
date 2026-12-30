@@ -107,6 +107,10 @@ Older writers can also omit the reserved keys of a nested record. A parent `TDUP
 
 This model covers string records of up to 256 fields. Mixed numeric keys, erased nil fields, unknown runtime keys and other writer versions can remain ambiguous. A LuaJIT 2.1 dump containing only sorted keys may also lack the evidence needed to identify the older writer. The [verification report](recovery.md#compiler-selection) lists every compiler attempt, including unavailable builds.
 
+For LuaJIT 2.1, `jit-traversal` marks a possible use of a record with several named fields through `pairs` or `next`. The check follows direct aliases and counts initial field writes within the allocation block. Unknown values can turn out to be nil. Calls through upvalues, merged aliases and later field writes can escape this check. The note is informational, so strict mode still accepts the source when there are no warnings. The source map and explorer point to the original allocation.
+
+For example, a loop might collect the keys of a table of functions and join them into a string. The same keys can appear in a different sequence when running text directly, loading a dump or starting a new interpreter. An exact recompile can still show that difference. The live table option cannot guarantee a fixed sequence. If the sequence affects the result, compare several runs and a [separate dump replay](runtime.md). Keep the actual observed output when deciding whether two runs agree.
+
 ## Numeric values and global names
 
 LNUM distinguishes integer `2` from floating-point `2.0`. The text listing and reconstructed source retain that distinction. The JSON constant type is `integer` or `number` respectively. The difference can affect arithmetic at large magnitudes.

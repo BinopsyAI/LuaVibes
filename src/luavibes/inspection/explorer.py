@@ -74,6 +74,7 @@ def _model(
                     "jit-record-order",
                     "jit-record-tail",
                     "jit-record-limit",
+                    "jit-traversal",
                     "template-iteration",
                     "template-nesting",
                 )

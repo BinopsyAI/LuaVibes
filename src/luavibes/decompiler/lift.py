@@ -881,8 +881,14 @@ class Lifter:
         written = {op.a for op in moves if op.name == "MOVE"}
         if not self.p.stack_version and (written & self.spilled or written & self.cells.keys()):
             return None
+
         # Only the VM's own reverse commit order is eligible. Each
         # result must be private and read by its corresponding store.
+        # A slot captured later is still private here. The cutoff also
+        # accounts for backward edges carrying a capture into this block.
+        def exposed(reg: int, pc: int) -> bool:
+            return reg in self.captured and pc >= self.folder.first_capture.get(reg, 0)
+
         for reg, op in enumerate(reversed(moves), i.a):
             if op.name == "MOVE":
                 if op.a >= i.a or op.b != reg:
@@ -908,7 +914,7 @@ class Lifter:
                         return None
                 for r in self.ssa.cfg.effects[op.pc].reads:
                     if r != reg and (
-                        r >= i.a or r in written or r in self.captured or r in self.spilled
+                        r >= i.a or r in written or exposed(r, op.pc) or r in self.spilled
                     ):
                         return None
                 if op.name != "SETTABUP" and op.a >= i.a:
@@ -925,7 +931,7 @@ class Lifter:
             if (
                 definition is None
                 or self.ssa.uses.get(definition) != [op.pc]
-                or reg in self.captured
+                or exposed(reg, op.pc)
                 or reg in self.spilled
                 or self.names.at(i.pc, reg, True) in self.names.scopes
                 or (i.pc, op.pc) in self.guidance.retain

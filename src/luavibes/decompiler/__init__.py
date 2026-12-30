@@ -20,7 +20,7 @@ from .hints import NameHint, suggestions, surviving_slots
 from .iterators import iterator_aliases, restore_initializers, stripped_iterators
 from .jit_borders import preserve_iterated_hashes, preserve_sparse_tables, trimmed_open_lists
 from .jit_layout import ERASED_VALUE
-from .jit_order import LegacyOrder, physical_order
+from .jit_order import LegacyOrder, iterated_records, physical_order
 from .jit_records import RecordHelpers, record_layouts
 from .lift import Lifter
 from .names import ChunkNames, Names
@@ -1464,6 +1464,18 @@ def _reconstruct(
         if lift.shared_definitions:
             items[:0] = lift.shared_definitions
         sparse_tables, open_templates, closed_templates = preserve_sparse_tables(lift.folder, items)
+        if original.version == "LuaJIT 2.1":
+            for pc in iterated_records(p, ssa):
+                issues.append(
+                    Diagnostic(
+                        "jit-traversal",
+                        "possible traversal through pairs or next. Direct source, a loaded dump "
+                        "and separate LuaJIT runs can visit the same keys in different orders",
+                        path,
+                        native(p, pc) + 1,
+                        "info",
+                    )
+                )
         for pc in sorted(preserve_iterated_hashes(lift.folder, items)):
             issues.append(
                 Diagnostic(
