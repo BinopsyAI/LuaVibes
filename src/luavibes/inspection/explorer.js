@@ -231,8 +231,9 @@
     const refsHere=[...new Set(list.map(r=>r.target).filter(t=>/^(GC|K|U|R|B)\d+$/.test(t)))];
     if(refsHere.length){
       const items=panel(details,"References");
-      const grouped=list.map(r=>r.scratch?{...r,role:"scratch write"+(r.condition?" ("+r.condition+" only)":"")}:
-        r.successor_pc?{...r,role:"write ("+r.condition+" to PC "+r.successor_pc+")"}:
+      const grouped=list.map(r=>r.successors?{...r,role:(r.scratch?"scratch write":"write")+" ("+r.successors.map(e=>e.kind+" to PC "+e.target).join(" or ")+")"}:
+        r.successor_pc?{...r,role:(r.scratch?"scratch write":"write")+" ("+r.condition+" to PC "+r.successor_pc+")"}:
+        r.scratch?{...r,role:"scratch write"+(r.condition?" ("+r.condition+" only)":"")}:
         r.condition==="integer-or-fallthrough"?{...r,role:"write (integer setup or fallthrough)"}:
         r.condition==="specialized"?{...r,role:"write (specialized path only)"}:
         r.may_close?{...r,role:"read (may close)"}:r);

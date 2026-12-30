@@ -66,7 +66,9 @@ The constant index includes unused entries. `uses` holds direct instruction PCs.
 
 The call analysis identifies direct closure loads and register copies within a basic block. It discards the association at possible side effects. A call through a table, global, callback or unknown register remains dynamic. The graph represents reachable sites and groups unresolved calls by caller. The table includes unreachable sites and marks them. The analysis does not execute calls or resolve external modules.
 
-In LuaJIT, `ITERN` reads the following loop word's displacement. Its specialized path jumps to the loop body (`next-key`) or skips that word when iteration ends (`exhausted`). A matching `ISNEXT` can replace the specialized step with a generic iterator call. Only that path resumes at the loop word (`generic`). Call sites and cross-references label the call with `condition: "generic"`. The `next-key` write edge includes the registers written only by the specialized path. This can include the scratch value in a key-only loop. Both native words remain in the listing.
+In LuaJIT, `ITERN` reads the following loop word's displacement. Its specialized path jumps to the loop body (`next-key`) or skips that word when iteration ends (`exhausted`). A matching `ISNEXT` can replace the specialized step with a generic iterator call. Only that path resumes at the loop word (`generic`). Call sites and cross-references label the call with `condition: "generic"`. Both native words remain in the listing.
+
+For a guarded step, `write_edges` lists the registers each path can write. The existing `write_edge` lists only registers exclusive to `next-key`. A shared register has one cross-reference with `condition: "next-key-or-generic"` and both entries in `successors`. Exhaustion leaves those registers untouched. Check the edge kind even when two edges lead to the same PC.
 
 ## Analyze control flow and lifetimes
 

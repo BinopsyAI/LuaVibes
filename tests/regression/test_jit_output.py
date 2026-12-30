@@ -703,7 +703,9 @@ def test_single_result_iterator_fast_write_edges(jit: Compiler) -> None:
         if row["op"] == "ITERN" and row["role"] == "write" and row["target"] == scratch
     )
     assert write["scratch"]
-    assert write.get("condition") == ("next-key" if chunk.header.dump_flags & FR2 else None)
+    assert write["condition"] == (
+        "next-key" if chunk.header.dump_flags & FR2 else "next-key-or-generic"
+    )
 
     # This modified self-authored dump is used only for static inspection.
     # Without ISNEXT, ITERN has no generic fallback edge.
@@ -717,6 +719,35 @@ def test_single_result_iterator_fast_write_edges(jit: Compiler) -> None:
     xrefs = references(chunk)["functions"][1]["references"]
     writes = [row for row in xrefs if row["op"] == "ITERN" and row["role"] == "write"]
     assert all(row["condition"] == "next-key" for row in writes)
+
+
+@pytest.mark.parametrize("names", ["key", "key, value"])
+def test_iterator_shared_writes_preserve_successor_kinds(jit: Compiler, names: str) -> None:
+    chunk = jit.compile(f"return function(t) for {names} in pairs(t) do observe(key) end end")
+    rows = listing(chunk)["functions"][1]["instructions"]
+    step = next(row for row in rows if row["name"] == "ITERN")
+    loop = rows[step["pc"]]
+    # Share the continuation with exhaustion. The branch kind still determines
+    # whether the writes happen. This fixture is for static inspection only.
+    chunk.main.children[0].code[loop["pc"] - 1] = (loop["word"] & 65535) | (32768 << 16)
+    writes = [
+        ref
+        for ref in references(chunk)["functions"][1]["references"]
+        if ref["pc"] == step["pc"] and ref["role"] == "write"
+    ]
+    assert len(writes) == len({ref["target"] for ref in writes})
+    key = next(ref for ref in writes if ref["target"] == f"R{step['a']}")
+    assert key["successors"] == [
+        dict(kind="next-key", target=step["exhausted_pc"]),
+        dict(kind="generic", target=step["generic_pc"]),
+    ]
+    assert key["condition"] == "next-key-or-generic"
+    assert any(
+        ref["target"] == f"R{step['a'] - 1}"
+        and ref["condition"] == "next-key"
+        and ref["successor_pc"] == step["exhausted_pc"]
+        for ref in writes
+    )
 
 
 @pytest.mark.parametrize(

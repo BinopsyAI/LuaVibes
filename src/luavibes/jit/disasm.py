@@ -148,10 +148,26 @@ def _records(p: JitPrototype, chunk: Chunk) -> Iterator[tuple[Op, dict[str, Any]
         if row["flow"] == "iterator":
             fast = set(range(i.a - 1, i.a + 2)).intersection(row["writes"])
             if "generic_pc" in row:
-                # The generic call can also write the visible results and its
-                # frame arguments, including the fast scratch on single-slot VMs.
+                # Both paths may write the results, and their scratch areas may
+                # overlap. Exhaustion on the fast path does not write either.
                 args = i.a + 1 + int(bool(chunk.header.dump_flags & FR2))
-                fast.difference_update(range(i.a, i.a + i.b - 1), (args, args + 1))
+                result_stop = min(p.stack, i.a + i.b - 1) if i.b else p.stack
+                generic = set(row["writes"]).intersection(
+                    (*range(i.a, result_stop), i.a, args, args + 1)
+                )
+                row["write_edges"] = (
+                    dict(
+                        kind="next-key",
+                        target=row["specialized_target"],
+                        registers=tuple(sorted(fast)),
+                    ),
+                    dict(
+                        kind="generic",
+                        target=row["generic_pc"],
+                        registers=tuple(sorted(generic)),
+                    ),
+                )
+                fast.difference_update(generic)
             row["write_edge"]["registers"] = tuple(sorted(fast))
         yield i, row
 

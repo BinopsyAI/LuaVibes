@@ -170,6 +170,21 @@ def _references(f: Record, version: str) -> Iterator[Record]:
             for k in dict.fromkeys(r.get(field, ())):
                 if field == "reads" and k in r.get("close_reads", ()):
                     yield ref(role, f"{kind}{k}", may_close=True)
+                elif field == "writes" and "write_edges" in r:
+                    edges = [
+                        dict(kind=edge["kind"], target=edge["target"])
+                        for edge in r["write_edges"]
+                        if k in edge["registers"]
+                    ]
+                    condition = "-or-".join(edge["kind"] for edge in edges)
+                    write = ref(role, f"R{k}", condition=condition)
+                    if len(edges) == 1:
+                        write["successor_pc"] = edges[0]["target"]
+                    else:
+                        write["successors"] = edges
+                    if k in r.get("scratch_writes", ()):
+                        write["scratch"] = True
+                    yield write
                 elif field == "writes" and (edge := r.get("write_edge")) and k in edge["registers"]:
                     write = ref(role, f"R{k}", condition=edge["kind"], successor_pc=edge["target"])
                     if k in r.get("scratch_writes", ()):
@@ -257,12 +272,17 @@ def reference_text(data: Record) -> str:
                 why += " (may close)"
             if r.get("scratch"):
                 why += " (scratch)"
-            if r.get("condition") == "generic":
+            if r.get("condition") == "generic" and "successor_pc" not in r:
                 why += " (generic path only)"
             if r.get("condition") == "metamethod":
                 why += " (metamethod only)"
             if "successor_pc" in r:
                 why += f" (on {r['condition']} to PC {r['successor_pc']})"
+            elif "successors" in r:
+                exits = " or ".join(
+                    f"{edge['kind']} to PC {edge['target']}" for edge in r["successors"]
+                )
+                why += f" (on {exits})"
             elif r.get("condition") == "integer-or-fallthrough":
                 why += " (on integer setup or fallthrough)"
             elif r.get("condition") == "specialized":
