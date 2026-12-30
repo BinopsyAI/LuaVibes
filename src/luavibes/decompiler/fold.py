@@ -1662,11 +1662,49 @@ class Folder:
         restored = replace(comparison, text=symbol, args=(right, left))
         return test.substitute(comparison, restored)
 
+    def _nil_fields(self, prev: Statement, flush: Statement, offset: int) -> tuple[Expr, ...]:
+        """Match consecutive private nils against one physical list batch."""
+        width = len(prev.lhs)
+        if (
+            prev.kind != "assign"
+            or prev.local
+            or prev.pc < 0
+            or len(prev.rhs) != 1
+            or prev.rhs[0].kind != "literal"
+            or prev.rhs[0].text != "nil"
+            or self.ssa.cfg.code[prev.pc].name != "LOADNIL"
+            or flush.pc < 0
+            or self.ssa.cfg.code[flush.pc].name not in ("SETLIST", "SETLISTO")
+            or self.jit
+            or self.delayed_method
+            or self.stack_version
+            or not 0 <= offset <= len(flush.rhs) - width
+            or (prev.pc, flush.pc) in self.guidance.retain
+        ):
+            return ()
+        slots = flush.rhs[offset : offset + width]
+        if any(
+            dest.kind != "reg"
+            or dest.text in self.captured
+            or dest.text in self.local_names
+            or ref.reg != dest.reg
+            or ref.pc != flush.pc
+            or not self._single_use(prev, dest.reg, ref)
+            for ref, dest in zip(slots, prev.lhs, strict=True)
+        ):
+            return ()
+        return (replace(prev.rhs[0], pc=prev.pc),) * width
+
     def _nil_arguments(self, prev: Statement, s: Statement) -> bool:
-        """A single LOADNIL can supply many fixed slots of one argument list."""
+        """A single LOADNIL can supply consecutive arguments, results or list fields."""
         if any(x.text in self.captured or x.text in self.local_names for x in prev.lhs):
             return False
         first, width = prev.lhs[0].reg, len(prev.lhs)
+        if s.kind == "setlist" and s.pc >= 0:
+            offset = first - self.ssa.cfg.code[s.pc].a - 1
+            if fields := self._nil_fields(prev, s, offset):
+                s.rhs = (*s.rhs[:offset], *fields, *s.rhs[offset + width :])
+                return True
         if s.kind == "return" and self.register_windows and s.pc >= 0:
             # One LOADNIL can supply adjacent fixed results, even in
             # front of an open final call. Preserve their exact arity.
@@ -2223,7 +2261,11 @@ class Folder:
         while start:
             start -= 1
             part = output[start]
-            if len(part.lhs) != 1 or len(part.rhs) != 1:
+            if not part.lhs or len(part.rhs) != 1:
+                return False
+            if len(part.lhs) != 1 and (
+                part.kind != "assign" or part.pc < 0 or self.ssa.cfg.code[part.pc].name != "LOADNIL"
+            ):
                 return False
             if part.kind == "assign" and part.lhs[0].reg == reg:
                 break
@@ -2249,6 +2291,13 @@ class Folder:
             left, value = stmt.lhs[0], stmt.rhs[0]
             contiguous &= stmt.start == cursor
             cursor = stmt.last + 1
+            if len(stmt.lhs) > 1:
+                nils = self._nil_fields(stmt, flush, pending)
+                if not nils:
+                    return False
+                fields.extend(nils)
+                pending += len(nils)
+                continue
             if any(e.reg == reg for e in value.walk()) or stmt.local:
                 return False
             if stmt.kind == "store" or (recovered and left.kind in ("field", "index")):
@@ -2478,16 +2527,24 @@ class Folder:
         """Recover consecutive producers in the same order as their list slots."""
         if not pending or len(pending) > len(flush.rhs) or flush.start in self.targets:
             return False
-        entries = []
+        entries: list[Expr] = []
         next_pc = init.last + 1
-        for index, item in enumerate(pending):
+        for item in pending:
+            index = len(entries)
+            if index >= len(flush.rhs) or item.start != next_pc or item.start in self.targets:
+                return False
+            if len(item.lhs) > 1:
+                nils = self._nil_fields(item, flush, index)
+                if not nils:
+                    return False
+                entries.extend(nils)
+                next_pc = item.last + 1
+                continue
             ref = flush.rhs[index]
             if (
                 item.kind != "assign"
                 or len(item.lhs) != 1
                 or len(item.rhs) != 1
-                or item.start != next_pc
-                or item.start in self.targets
                 or item.lhs[0].reg < 0
                 or item.lhs[0].reg != ref.reg
                 or item.lhs[0].text != ref.text
@@ -2500,7 +2557,7 @@ class Folder:
             next_pc = item.last + 1
         if next_pc != flush.start:
             return False
-        entries.extend(flush.rhs[len(pending) :])
+        entries.extend(flush.rhs[len(entries) :])
         table = init.rhs[0]
         init.rhs = (replace(table, args=(*table.args, *entries)),)
         init.last = flush.last
