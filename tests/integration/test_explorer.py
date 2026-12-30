@@ -176,6 +176,15 @@ def test_explorer_navigation(tmp_path: Path) -> None:
     get("#go").click();
     click("#details","Line "+frame.sourceRows.at(-1).generated_line);
     check(+get("#view [aria-selected=true] td").textContent===frame.sourceRows.at(-1).generated_line);
+    const url = get(".bookmark").hash;
+    check(url.includes("view=Source") && url.includes("line="+frame.sourceRows.at(-1).generated_line));
+    const visit = hash => {location.hash=hash; window.dispatchEvent(new HashChangeEvent("hashchange"))};
+    visit("#function=main.0&pc=1&view=Bytecode");
+    check(get("#current").textContent.startsWith("main.0")&&get("#pcBadge").textContent==="PC 1");
+    visit("#function=main.0&pc=99999");
+    check(get("#pcBadge").textContent==="PC 1" && !get("#status").hidden);
+    visit(url);
+    check(get("#status").hidden && +get("#view [aria-selected=true] td").textContent===frame.sourceRows.at(-1).generated_line);
     document.documentElement.dataset.testResult="passed";
     """
 
@@ -195,7 +204,9 @@ def test_explorer_navigation(tmp_path: Path) -> None:
             "--host-resolver-rules=MAP * ~NOTFOUND",
             f"--user-data-dir={tmp_path / 'profile'}",
             "--dump-dom",
-            file.as_uri(),
+            file.as_uri()
+            + "#function=main&pc="
+            + str(next(row["pc"] for row in frame["rows"] if row["name"] == "CLOSURE")),
         ],
         check=True,
         capture_output=True,

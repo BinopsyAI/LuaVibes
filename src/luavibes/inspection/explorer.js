@@ -119,6 +119,18 @@
       get("tree").scrollTop=restore.treeTop;
     }
   }
+  function fromFragment(){
+    if(!location.hash)return null;
+    const query=new URLSearchParams(location.hash.slice(1));
+    const path=query.get("function")??doc.frames[0].path;
+    const target=functions.get(path),mode=query.get("view")??"Bytecode";
+    const raw=query.get("pc")??"1", number=Number(raw);
+    if(!target||!tabs.includes(mode)||!/^\d+$/.test(raw)||
+       !Number.isSafeInteger(number)||number<1||number>target.rows.length)return null;
+    const line=Number(query.get("line"));
+    const row=target.sourceRows.find(r=>r.generated_line===line&&r.pc===number);
+    return {path,number,mode,row};
+  }
   function drawTree(){
     const tree=get("tree"), query=lo(get("filter").value.trim());
     tree.replaceChildren();
@@ -207,6 +219,12 @@
     pair(loc,"Source line",row.line);
     pair(loc,"Format",row.mode);
     element("div","code",row.raw.match(/../g).join(" "),loc).title="Bytes in file order";
+    const address=new URLSearchParams({function:frame.path,pc:String(pc),view:tab});
+    if(sourceLine?.function===frame.path&&sourceLine.pc===pc)
+      address.set("line",String(sourceLine.generated_line));
+    const bookmark=element("a","inline bookmark","Link to this location",loc);
+    bookmark.href="#"+address;
+    bookmark.title="Open or copy this local function, instruction and view";
     if(row.owner!==null)button(loc,"Owner at PC "+row.owner,()=>open(frame.path,row.owner),"inline");
     if(row.child && functions.has(row.child))button(loc,"Open "+row.child+" →",()=>open(row.child),"inline");
     const list=refs.get(pc)||[];
@@ -681,7 +699,21 @@
     if(!small())drawer();
     if(tab==="Flow")draw(true);
   });
-  resetFrame(doc.frames[0].path);
-  pc=frame.rows.find(r=>r.child!==null)?.pc||frame.rows.find(r=>r.target!==null)?.pc||1;
+  window.addEventListener("hashchange",()=>{
+    const next=fromFragment();
+    if(!next){
+      if(location.hash)status("This link does not identify a location in the file.");
+      return;
+    }
+    if(frame.path!==next.path||pc!==next.number||tab!==next.mode||(next.row&&sourceLine!==next.row))
+      open(next.path,next.number,next.mode,null,next.row);
+    else status("");
+  });
+  const initial=fromFragment();
+  resetFrame(initial?.path??doc.frames[0].path);
+  pc=initial?.number??frame.rows.find(r=>r.child!==null)?.pc??frame.rows.find(r=>r.target!==null)?.pc??1;
+  tab=initial?.mode??tab;
+  sourceLine=initial?.row;
   draw(true);
+  if(location.hash&&!initial)status("This link does not identify a location in the file.");
 })();

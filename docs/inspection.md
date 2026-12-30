@@ -12,6 +12,8 @@ luavibes -d --raw -f main.0 "$sample"
 
 Open `program.html` locally. The left panel selects a function. Select an instruction to see its file bytes, branch destinations, register and constant references, and matching source line. Use `J` and `K` for adjacent instructions, `/` to filter the current tab and the back button to revisit a location with its filter, page, reference and scroll position. On a phone, open **Functions** or **Inspect** above the title.
 
+Use **Link to this location** in the inspector to bookmark a function, instruction and tab. For example, `program.html#function=main.0&pc=2&view=Bytecode` opens the second instruction of the first child. A link can include `line` to distinguish multiple generated lines at the same PC. A local link works for someone who has the corresponding HTML file.
+
 The **Source** tab shows the complete reconstruction of the selected input, including nested bodies. Follow a PC to the owning function. When several lines map to the same instruction, the inspector offers a link to each occurrence. A closure's capture list shows the receiving child, upvalue slot and binding PC for each value.
 
 The **Flow** tab links blocks to their first instruction. Orange edges marked ↺ return to a dominating block and retain their branch labels. An edge leading off the filtered page is still visible in the inspector. Each graph page contains at most 48 blocks. Use DOT for a complete unpaginated graph.
