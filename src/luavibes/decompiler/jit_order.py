@@ -413,6 +413,11 @@ class LegacyOrder:
                         self.unmatched_live_sites.add(pc)
                     else:
                         self.live_sites.add(pc)
+                        # Recompiling this spelling serializes the live
+                        # nodes. If the reader permutes them again, prefer
+                        # TNEW and replay the original insertions at run time.
+                        if _nodes(loaded, buckets, capacity=capacity) != loaded:
+                            self.unmatched_live_sites.add(pc)
         saved = (
             [
                 reserved_positions[key] if key in reserved else positions[i]

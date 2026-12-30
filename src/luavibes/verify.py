@@ -1290,28 +1290,31 @@ def _recognize(
     if not chunk.is_luau and sum(1 for _ in built.main.walk()) == sum(1 for _ in chunk.main.walk()):
         return None
     rendered = source.rstrip("\n")
-    for annotate, hints in ((False, False), (False, True), (True, False), (True, True)):
-        if annotate and "--" not in rendered:
-            continue
-        # Some compiler-specific choices (such as operand order) use
-        # profile facts without matching a catalog region. A rendering
-        # with no evidence rows can still differ from --no-patterns.
-        for use_patterns in (True, False):
-            try:
-                candidate = reconstruct(
-                    chunk,
-                    table=table,
-                    source_map=False,
-                    annotate=annotate,
-                    infer_names=hints,
-                    use_patterns=use_patterns,
-                )
-            except LuaError:
-                # A supplied original program can still compile identically
-                # for operations that the source emitter cannot represent.
+    live_modes = (False, True) if chunk.is_jit else (False,)
+    for jit_live_tables in live_modes:
+        for annotate, hints in ((False, False), (False, True), (True, False), (True, True)):
+            if annotate and "--" not in rendered:
                 continue
-            if rendered == candidate.source.rstrip("\n"):
-                return candidate
+            # Some compiler-specific choices (such as operand order) use
+            # profile facts without matching a catalog region. A rendering
+            # with no evidence rows can still differ from --no-patterns.
+            for use_patterns in (True, False):
+                try:
+                    candidate = reconstruct(
+                        chunk,
+                        table=table,
+                        source_map=False,
+                        annotate=annotate,
+                        infer_names=hints,
+                        use_patterns=use_patterns,
+                        jit_live_tables=jit_live_tables,
+                    )
+                except LuaError:
+                    # A supplied original program can still compile identically
+                    # for operations that the source emitter cannot represent.
+                    continue
+                if rendered == candidate.source.rstrip("\n"):
+                    return candidate
     return None
 
 

@@ -21,6 +21,7 @@ from .iterators import iterator_aliases, restore_initializers, stripped_iterator
 from .jit_borders import preserve_iterated_hashes, preserve_sparse_tables, trimmed_open_lists
 from .jit_layout import ERASED_VALUE
 from .jit_order import LegacyOrder, physical_order
+from .jit_records import RecordHelpers, record_layouts
 from .lift import Lifter
 from .names import ChunkNames, Names
 from .result import Diagnostic, LineMap, Origin, Reconstruction, make_map, native
@@ -976,6 +977,7 @@ def _reconstruct(
     scope = ChunkNames(reserved, version)
     if jit_live_tables and original.is_jit:
         scope.aliases["unpack"] = scope.reserve("unpack_values")
+        scope.aliases["next"] = scope.reserve("next_key")
     if original.is_luau:
         scope.aliases["rawequal"] = scope.reserve("same_value")
         scope.aliases["table.pack"] = scope.reserve("pack_results")
@@ -1243,6 +1245,7 @@ def _reconstruct(
                 issues.append(
                     Diagnostic("jit-open-holes", message, path, native(p, pc) + 1, "info")
                 )
+
         if lift.helper or lift.padding_helper:
             helpers[path] = int(bool(lift.helper)) + 2 * int(bool(lift.padding_helper))
         if original.is_jit and any(h.dump_nil_keys for h in p.jit_tables.values()):
@@ -1381,6 +1384,14 @@ def _reconstruct(
                     )
                 )
         if source_order := lift.folder.legacy_order:
+            if not lift.compact:
+                records = RecordHelpers()
+                layout = record_layouts(source_order, items, records, lift.auxiliary)
+                for pc, (code, message) in sorted(layout.items()):
+                    issues.append(Diagnostic(code, message, path, native(p, pc) + 1, "info"))
+                if records.functions:
+                    helpers[path] += records.functions
+                lines.extend(records.declarations(lift.names.chunk))
             source_order.restore_insertions(items)
             for site in sorted(source_order.nested_sites):
                 message = (
@@ -1395,7 +1406,7 @@ def _reconstruct(
             for site in sorted(source_order.iteration_sites):
                 if site in source_order.insertions:
                     message = (
-                        "used computed keys to insert literal fields in loaded LuaJIT order. "
+                        "targeted loaded LuaJIT iteration order using computed keys. "
                         "The empty string concatenations are generated"
                     )
                 elif site in source_order.live_sites:
@@ -1578,12 +1589,14 @@ def _reconstruct(
         raise ReconstructionError(
             "function or expression nesting exceeds the emission limit"
         ) from exc
-    live_padding = jit_live_tables and any(d.code == "jit-open-holes" for d in issues)
+    live_padding = jit_live_tables and any(
+        d.code in ("jit-open-holes", "jit-record-tail") for d in issues
+    )
     for alias, builtin in scope.builtins.items():
         issues.append(
             Diagnostic(
                 "jit-live-helper"
-                if live_padding and builtin in ("select", "unpack")
+                if live_padding and builtin in ("select", "unpack", "next")
                 else "standard-helper",
                 f"requires the standard {builtin} function at chunk entry",
             )

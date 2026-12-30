@@ -133,6 +133,10 @@ For these open lists the alternate output uses two local helpers. They return no
 
 For a closed numeric template, a leading `[0] = nil` can keep the compiler from reserving positive slots that the dump discarded. For a supported constant record, `--jit-live-tables` also targets the [reader's key iteration order](dialects.md#historical-luajit-writers). These two transformations require no runtime helpers.
 
+The `jit-record-tail` diagnostic covers mixed LuaJIT 2.0 records such as `{g=f(), y=false, i=2, tail()}`. The ordinary output keeps the open result list. With `--jit-live-tables`, LuaVibes first restores the serialized fields and runtime stores. An earlier named write can already have enlarged the array. When the tail returns no values or fits in that space, the helper keeps the existing table. Otherwise it reproduces the array growth and reinserts the live fields in traversal order. The generated repeated assignments to index 1 reserve the original hash width. This matters even when the initial contents agree, since later writes can expose a different array border.
+
+The open record helper uses the standard `select` and `next` captured at chunk entry. LuaVibes reports these dependencies and strict mode rejects the helper. It limits the transformation to known hash sizes of at most 64 slots and at most 32 preceding list positions. If a nil runtime value can determine whether a resize occurs, LuaVibes can leave the layout unresolved. Neither iteration order nor a particular border of a sparse array is portable across Lua runtimes.
+
 ## Strict mode and errors
 
 `--strict` refuses reconstructions with known semantic risks. These include unbound top-level upvalues, anomalous legacy iterator slots, incomplete symbol line tables and helpers that require a standard global at chunk entry. An ordinary stripped input can still be reconstructed with generated names. Missing debug metadata alone is informational. Unknown opcodes and invalid references remain errors in ordinary mode.

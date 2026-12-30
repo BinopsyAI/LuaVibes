@@ -1,0 +1,441 @@
+"""Preserve mixed LuaJIT 2.0 table layouts when their traversal is observable."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
+from typing import NamedTuple
+
+from ..literals import literal
+from .ast import Expr, Statement
+from .jit_layout import _array_capacity
+from .jit_order import LegacyOrder, _bucket
+from .names import ChunkNames
+
+
+class _Shape(NamedTuple):
+    hash_bits: int
+    offset: int
+    spare: int
+
+
+@dataclass(slots=True)
+class RecordHelpers:
+    """Declarations used only by the record layouts in a single function."""
+
+    empty: str = ""
+    store: str = ""
+    tails: dict[_Shape, str] = field(default_factory=dict)
+
+    @property
+    def functions(self) -> int:
+        return int(bool(self.store)) + len(self.tails)
+
+    def declarations(self, names: ChunkNames) -> list[str]:
+        lines: list[str] = []
+        if self.empty:
+            lines.append(f"local {self.empty}")
+        if self.store:
+            lines.extend(
+                [
+                    f"local function {self.store}(t, key, value)",
+                    "  t[key] = value",
+                    "  return t",
+                    "end",
+                ]
+            )
+        for (bits, offset, spare), name in self.tails.items():
+            select = names.builtin("select")
+            iterate = names.builtin("next")
+            # The reader preallocates the hash part. Repeated numeric
+            # assignments count towards TNEW's hash hint but hit the
+            # array, so all hash slots are free when the copy starts.
+            prefix = "[1] = empty, " * ((1 << (bits - 1)) + 1) + "empty, " * offset
+            # TNEW reserves at least three array slots. TSETM only
+            # resizes if the results overflow that reservation. With
+            # a prefix, one result fits exactly. Without it, two fit.
+            short = "a, empty" if offset else "a, b, empty"
+            params = "a" if offset else "a, b"
+            lines.extend(
+                [
+                    f"local function {name}(t, ...)",
+                    f"  local count = {select}('#', ...)",
+                ]
+            )
+            if spare:
+                # A new record key may already have grown the array.
+                # TSETM leaves the existing nodes in place when it fits.
+                lines.extend(
+                    [
+                        f"  if count <= {spare} then",
+                        f"    for i = 1, count do t[{offset} + i] = {select}(i, ...) end",
+                        "    return t",
+                        "  end",
+                    ]
+                )
+            else:
+                lines.append("  if count == 0 then return t end")
+            lines.extend(
+                [
+                    "  local result, empty",
+                    "  -- Repeated writes reserve hash space without adding keys.",
+                ]
+            )
+            if spare:
+                lines.append(f"  result = {{{prefix}...}}")
+            else:
+                lines.extend(
+                    [
+                        f"  if count == {1 if offset else 2} then",
+                        f"    local {params} = ...",
+                        f"    result = {{{prefix}{short}}}",
+                        "  else",
+                        f"    result = {{{prefix}...}}",
+                        "  end",
+                    ]
+                )
+            lines.extend(
+                [
+                    # next steps through live hash nodes in ascending address
+                    # order, just like the loader's array resize.
+                    f"  for k, v in {iterate}, t do result[k] = v end",
+                    "  return result",
+                    "end",
+                ]
+            )
+        return lines
+
+
+def _computed(key: str) -> Expr:
+    # Keep both operands primitive so concatenation cannot run user code.
+    return Expr("concat", args=(Expr("literal", key), Expr("literal", '""')))
+
+
+@dataclass(slots=True)
+class _Record:
+    fixed: dict[str, Expr]
+    array: list[Expr]
+    stores: list[tuple[str, Expr, int]]
+    tail: Expr | None
+    offset: int
+
+    @property
+    def bits(self) -> int:
+        return (len(self.fixed) - 1).bit_length()
+
+    @property
+    def inline(self) -> bool:
+        return len(self.fixed) + len(self.stores) <= 1 << self.bits and all(
+            key.startswith('"') for key, _, _ in self.stores
+        )
+
+    def tail_shape(self) -> _Shape | None:
+        """Find the hash width and remaining array space just before TSETM."""
+        # A historical writer may omit nil reservations. A brand new
+        # string key grows a full table if all prior values are present.
+        # Once a runtime value could be nil, do not predict such a resize.
+        keys = set(self.fixed)
+        present = {k for k, value in self.fixed.items() if value.text != "nil"}
+        bits = self.bits
+        capacity = len(self.array) + 1 if self.array else 0
+        dirty = False
+        for key, _, _ in self.stores:
+            if not key.startswith('"'):
+                if int(key) < capacity:
+                    dirty = True
+                    continue
+                if int(key) > self.offset:
+                    return None
+            if key not in keys and len(keys) == 1 << bits:
+                if keys != present or dirty or not key.startswith('"'):
+                    return None
+                capacity = _array_capacity(
+                    {i for i, item in enumerate(self.array, 1) if item.text != "nil"}
+                )
+                if self.array and capacity <= len(self.array):
+                    return None  # Some array fields would move to the hash.
+                bits += 1
+            keys.add(key)
+            present.discard(key)
+        return _Shape(bits, self.offset, max(0, capacity - self.offset - 1))
+
+
+def _record(order: LegacyOrder, table: Expr) -> _Record | None:
+    p, pc = order.p, table.pc
+    hint = p.jit_tables.get(pc)
+    fields = p.templates.get(pc)
+    if (
+        not hint
+        or not hint.dump_nil_keys
+        or not fields
+        or not 2 <= len(fields) <= 256
+        or hint.capacity == 1
+        or hint.capacity > 256
+    ):
+        return None
+    reg = order.ssa.cfg.code[pc].a
+    owner = order.ssa.writes[pc].get(reg)
+    if owner is None:
+        return None
+    array = [Expr("literal", "nil", pc=pc)] * max(0, hint.capacity - 1)
+    fixed: dict[str, Expr] = {}
+    buckets = []
+    for key, raw in fields:
+        item = Expr("literal", literal(raw, "5.1", "normalized"), pc=pc)
+        if isinstance(key, bytes):
+            fixed[literal(key, "5.1")] = item
+            buckets.append(_bucket(key))
+        elif type(key) is int and 1 <= key < hint.capacity:
+            array[key - 1] = item
+        else:
+            return None
+    if len(fixed) < 2 or len(fixed) != len(buckets):
+        return None
+    stores: list[tuple[str, Expr, int]] = []
+    tail = None
+    position = 0
+    last = pc
+    for i, entry in enumerate(table.args):
+        if entry.expand:
+            if (
+                i + 1 != len(table.args)
+                or entry.kind not in ("call", "method", "vararg")
+                or not entry.span
+                or p.list_offsets.get(entry.span[1]) != position
+            ):
+                return None
+            tail = entry
+            continue
+        if entry.kind == "literal" and entry.pc == pc:
+            expected = array[position].text if position < len(array) else "nil"
+            if entry.text != expected:
+                return None
+            position += 1
+            continue
+        if entry.kind != "pair":
+            position += 1
+            if not entry.span:
+                return None
+            at = entry.span[1]
+            label = str(position)
+            value = entry
+        else:
+            if not entry.text and entry.args[0].kind != "literal":
+                return None
+            label = f'"{entry.text}"' if entry.text else entry.args[0].text
+            value = entry.args[-1]
+            at = entry.pc
+            if at < 0:
+                if value.kind != "literal":
+                    return None
+                if label in fixed:
+                    if value.text != fixed[label].text:
+                        return None
+                elif value.text != "nil" or not any(key == label for key, _, _ in stores):
+                    # A final nil can erase an earlier reservation.
+                    return None
+                continue
+        op = order.ssa.cfg.code[at]
+        if (
+            at <= last
+            or op.name != "SETTABLE"
+            or op.a != reg
+            or op.b < op.rk_base
+            or not isinstance(key_name := p.constants[op.b - op.rk_base], (bytes, int))
+            or isinstance(key_name, bool)
+            or (isinstance(key_name, int) and not 1 <= key_name <= 256)
+            or literal(key_name, "5.1") != label
+            or order.ssa.reads[at].get(reg) != owner
+        ):
+            return None
+        last = at
+        stores.append((label, value, at))
+    if position < len(array):
+        return None
+    if not array and not tail and not stores and all(v.text != "nil" for v in fixed.values()):
+        return None  # Pure literal order has a separate recovery path.
+    mask = (1 << (len(fixed) - 1).bit_length()) - 1
+    if (
+        not array
+        and not tail
+        and len({slot & mask for slot in buckets}) == len(fixed)
+        and all(key in fixed for key, _, _ in stores)
+        and {key for key, _, _ in stores} >= {k for k, v in fixed.items() if v.text == "nil"}
+    ):
+        return None  # Each name has a distinct home slot in either layout.
+    return _Record(fixed, array, stores, tail, position)
+
+
+def _restore(
+    table: Expr,
+    data: _Record,
+    shape: _Shape | None,
+    helpers: RecordHelpers,
+    auxiliary: Callable[[str], str],
+) -> Expr:
+    # A direct literal template loses hash capacity during serialization
+    # if some of its keys are computed. TNEW retains both allocation hints.
+    tail = data.tail
+    inline = data.inline
+    entries = [Expr("pair", args=(_computed(key), value)) for key, value in data.fixed.items()]
+    if data.array:
+        if not helpers.empty:
+            helpers.empty = auxiliary("record_nil")
+        # A literal list field would switch the compiler back to TDUP.
+        # The private unassigned local keeps both nils and non-nils dynamic.
+        empty = Expr("name", helpers.empty, pc=table.pc)
+        for item in data.array:
+            entries.append(empty if item.text == "nil" else Expr("bin", "or", (empty, item)))
+    if inline:
+        entries.extend(
+            Expr("pair", args=(_computed(key), value), pc=at) for key, value, at in data.stores
+        )
+    restored = replace(table, args=tuple(entries))
+    if not inline:
+        # A named store in the constructor would affect the allocation
+        # hint. Do not publish the object to its destination until all
+        # original expressions and stores have completed in order.
+        if not helpers.store:
+            helpers.store = auxiliary("store_field")
+        store = Expr("name", helpers.store)
+        for key, value, at in data.stores:
+            restored = Expr(
+                "call",
+                args=(store, restored, Expr("literal", key), value),
+                pc=at,
+                span=(table.pc, at),
+            )
+    if tail:
+        assert tail.span is not None and shape is not None
+        if shape not in helpers.tails:
+            helpers.tails[shape] = auxiliary("record_results")
+        name = Expr("name", helpers.tails[shape])
+        restored = Expr(
+            "call", args=(name, restored, tail), pc=tail.span[1], span=(table.pc, tail.span[1])
+        )
+    return restored
+
+
+def _separate(stmt: Statement, data: _Record) -> list[Statement]:
+    """Keep writes to a fresh, inaccessible local outside its constructor."""
+    if (
+        stmt.kind != "assign"
+        or not stmt.local
+        or stmt.readonly
+        or len(stmt.lhs) != 1
+        or len(stmt.rhs) != 1
+        or stmt.start != stmt.pc
+        or (dst := stmt.lhs[0]).kind != "reg"
+        or data.tail is not None
+        or not data.stores
+    ):
+        return []
+    last = stmt.pc
+    writes = []
+    for key, value, pc in data.stores:
+        if value.span != (last + 1, pc - 1) or any(
+            e.kind in ("function", "wrapped", "capture") or e.text == dst.text for e in value.walk()
+        ):
+            return []
+        lhs = Expr("index", args=(dst, Expr("literal", key)))
+        writes.append(Statement("assign", pc, (lhs,), (value,), start=last + 1))
+        last = pc
+    return writes if last == stmt.last else []
+
+
+def record_layouts(
+    order: LegacyOrder,
+    items: list[Statement],
+    helpers: RecordHelpers,
+    auxiliary: Callable[[str], str],
+) -> dict[int, tuple[str, str]]:
+    """Rewrite supported records and describe each decision at the original TDUP."""
+    p = order.p
+    sites: dict[int, tuple[str, str]] = {}
+    fields = sum(map(len, p.templates.values()))
+    if (
+        not any(h.dump_nil_keys for h in p.jit_tables.values())
+        or p.stack > 145
+        or len(p.constants) + len(p.jit_gc_slots) + 2 * fields + 1 >= 1 << 16
+    ):
+        return sites
+
+    def replay(node: Expr, data: _Record, stmt: Statement | None, after: list[Statement]) -> Expr:
+        pc = node.pc
+        # TNEW cannot start at two slots. A proven rehash before TSETM
+        # recomputes the size from live integer keys and removes the
+        # unobservable extra nil slot before the table escapes.
+        shape = data.tail_shape() if data.tail else None
+        if len(data.array) == 1 and (shape is None or shape.hash_bits == data.bits):
+            sites[pc] = (
+                "jit-record-limit",
+                "the dump reserves two array slots including zero. The LuaJIT compiler "
+                "reserves at least three with TNEW, so traversal and length can differ",
+            )
+            return node
+        writes = _separate(stmt, data) if stmt is not None else []
+        if writes:
+            data = replace(data, stores=[])
+        if data.tail and shape is None:
+            sites[pc] = (
+                "jit-record-limit",
+                "the allocation before the open tail depends on runtime fields",
+            )
+            return node
+        if (
+            shape is not None
+            and (
+                data.offset > 32
+                or shape.hash_bits > 6
+                or (len(helpers.tails) >= 8 and shape not in helpers.tails)
+            )
+        ) or (not data.inline and (len(data.stores) > 32 or p.stack + 3 * len(data.stores) >= 200)):
+            sites[pc] = (
+                "jit-record-limit",
+                "could not reproduce the mixed table allocation within supported bounds",
+            )
+            return node
+        code = "jit-record-tail" if data.tail else "jit-record-order"
+        owner = order.ssa.writes[pc].get(order.ssa.cfg.code[pc].a)
+        if not order.live and (data.tail is not None or owner not in order.iterated):
+            sites[pc] = (
+                code,
+                "loaded table traversal may differ. Try --jit-live-tables when running the source",
+            )
+            return node
+        restored = _restore(node, data, shape, helpers, auxiliary)
+        if writes:
+            assert stmt is not None
+            after.extend(writes)
+            stmt.last = pc
+        order.changed.discard(pc)
+        order.iteration_sites.discard(pc)
+        order.unmatched_live_sites.discard(pc)
+        sites[pc] = (
+            code,
+            "replayed string key insertions using generated empty-string concatenations",
+        )
+        return restored
+
+    def visit(root: Expr, stmt: Statement, after: list[Statement]) -> Expr:
+        changed: dict[int, Expr] = {}
+        for old in reversed(list(root.walk())):
+            node = old
+            if any(id(x) in changed for x in old.args):
+                node = replace(old, args=tuple(changed.get(id(x), x) for x in old.args))
+            if node.kind == "table" and (data := _record(order, node)):
+                assignment = stmt if old is root and node.pc == stmt.pc else None
+                node = replay(node, data, assignment, after)
+            if node is not old:
+                changed[id(old)] = node
+        return changed.get(id(root), root)
+
+    blocks = [items]
+    for block in blocks:
+        out: list[Statement] = []
+        for stmt in block:
+            blocks.extend(arm for arm in (stmt.body, stmt.other) if arm)
+            out.append(stmt)
+            stmt.rhs = tuple(visit(expr, stmt, out) for expr in stmt.rhs)
+        block[:] = out
+    return sites

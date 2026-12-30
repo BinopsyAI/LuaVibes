@@ -290,7 +290,7 @@ class Pair:
         if len(captures or []) != self.capture_count:
             raise ValueError("supply one synthetic value per upvalue")
         if self.needs_padding and not libraries:
-            raise ValueError("live LuaJIT table padding needs --libraries for select and unpack")
+            raise ValueError("live LuaJIT table padding needs --libraries for standard functions")
 
         def make(mode: str, body: bytes) -> bytes:
             return packet(
@@ -379,12 +379,18 @@ def prepare(
         infer_names=infer_names,
         use_patterns=use_patterns,
     )
-    # The default output must already pass strict recovery. A requested
-    # live-layout helper can additionally use the guest's select and unpack.
-    padded = jit_live_tables and any(d.code == "jit-open-holes" for d in r.diagnostics)
-    live = padded or (
-        jit_live_tables
-        and any(d.code in ("template-iteration", "template-nesting") for d in r.diagnostics)
+    # Default output must already pass strict recovery. The live variant
+    # can use standard guest functions to reproduce an open table tail.
+    live = jit_live_tables and any(
+        d.code
+        in (
+            "template-iteration",
+            "template-nesting",
+            "jit-open-holes",
+            "jit-record-order",
+            "jit-record-tail",
+        )
+        for d in r.diagnostics
     )
     if live:
         r = reconstruct(
@@ -409,7 +415,7 @@ def prepare(
         r.capture_table,
         module,
         jit_live_tables=live,
-        needs_padding=padded,
+        needs_padding=live and any(d.code == "jit-live-helper" for d in r.diagnostics),
     )
 
 

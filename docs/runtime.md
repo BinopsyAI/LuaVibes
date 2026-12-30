@@ -109,7 +109,7 @@ By default the test environment blocks external lookups. `--libraries` exposes s
 
 The runner records lookups, writes and calls. It never resolves vendor packages. Treat these results as evidence about the simulated interaction only. Two matching closure shapes remain inconclusive. A different visible field, a different result type or a one-sided error can still disprove agreement. File access, OS commands and dynamic loading stay unavailable to the test program.
 
-For a LuaJIT list with the [recognized sparse prefix](recovery.md#sparse-luajit-lists), pass `--jit-live-tables --libraries` to `check_runtime.py run`. The ordinary rendering must first pass strict reconstruction. The guest provides the standard `select` and `unpack` required by the additional padding helper. `jit_live_tables` in the result says whether the transformation applied. `--dump-replay` remains available to compare a separately serialized version.
+For a LuaJIT [sparse list or mixed record with an open tail](recovery.md#sparse-luajit-lists), pass `--jit-live-tables --libraries` to `check_runtime.py run`. The ordinary rendering must first pass strict reconstruction. The guest supplies `select` and `unpack` for list padding or `select` and `next` for record growth. Closed record replay needs no extra libraries. The `jit_live_tables` field identifies selection of the live rendering. Use `--dump-replay` to check a separately serialized version too.
 
 ## Calling returned closures
 

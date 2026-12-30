@@ -67,7 +67,16 @@ def _model(
             warnings = [
                 asdict(d)
                 for d in recovered.diagnostics
-                if d.severity != "info" or d.code == "jit-open-holes"
+                if d.severity != "info"
+                or d.code
+                in (
+                    "jit-open-holes",
+                    "jit-record-order",
+                    "jit-record-tail",
+                    "jit-record-limit",
+                    "template-iteration",
+                    "template-nesting",
+                )
             ]
             source = recovered.source + "\n"
             if recovered.source_map:
