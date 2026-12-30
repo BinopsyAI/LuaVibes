@@ -170,6 +170,13 @@ def _references(f: Record, version: str) -> Iterator[Record]:
             for k in dict.fromkeys(r.get(field, ())):
                 if field == "reads" and k in r.get("close_reads", ()):
                     yield ref(role, f"{kind}{k}", may_close=True)
+                elif field == "writes" and k in r.get("scratch_writes", ()):
+                    if "generic_pc" in r and k != r.get("scratch_register"):
+                        yield ref(role, f"R{k}", scratch=True, condition="generic")
+                    elif r["name"] in ("CONCAT", "CAT") and k not in r["reads"]:
+                        yield ref(role, f"R{k}", scratch=True, condition="metamethod")
+                    else:
+                        yield ref(role, f"R{k}", scratch=True)
                 else:
                     yield ref(role, f"{kind}{k}")
         if child := r.get("child_path"):
@@ -227,8 +234,12 @@ def reference_text(data: Record) -> str:
             why = f"{r['role']} {r['target']}"
             if r.get("may_close"):
                 why += " (may close)"
+            if r.get("scratch"):
+                why += " (scratch)"
             if r.get("condition") == "generic":
                 why += " (generic path only)"
+            if r.get("condition") == "metamethod":
+                why += " (metamethod only)"
             if "child" in r:
                 why += f" -> {r['child']}.U{r['slot']}"
                 if r["binding_pc"] != r["pc"]:

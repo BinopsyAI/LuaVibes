@@ -30,6 +30,7 @@ from luavibes.inspection.references import call_graph, call_text, reference_text
 from luavibes.inspection.selection import function_text
 from luavibes.jit.lower import lower
 from luavibes.jit.opcodes import NAMES
+from luavibes.jit.reader import FR2
 from luavibes.literals import literal
 
 
@@ -105,7 +106,17 @@ def test_iterator_register_effects(jit: Compiler, bind: str) -> None:
             x["role"] == "write" and x["target"] == f"R{base - 1}" and x["pc"] == row["pc"]
             for x in refs
         )
-    assert {base, base + 1, base - 1} == set(step["writes"])
+    gap = int(bool(chunk.header.dump_flags & FR2))
+    setup = set(range(base + 1 + gap, min(base + 3 + gap, chunk.main.stack)))
+    assert {base, base + 1, base - 1} | setup == set(step["writes"])
+    extra = setup - {base + 1}
+    fast_scratch = {base + 1} if bind == "k" else set()
+    assert extra | fast_scratch == set(step.get("scratch_writes", ()))
+    assert {
+        r["target"]
+        for r in refs
+        if r["pc"] == step["pc"] and r.get("scratch") and r.get("condition") == "generic"
+    } == {f"R{r}" for r in extra}
     pc = step["pc"]
     loop = found["ITERL"]
     assert loop["pc"] == pc + 1

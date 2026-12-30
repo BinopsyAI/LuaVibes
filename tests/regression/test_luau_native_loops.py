@@ -66,7 +66,10 @@ def test_native_loop_effects(revision: int) -> None:
         if scratch is not None:
             assert f"scratch R{scratch}" in step["comment"]
             writes += (scratch,)
-        assert step["writes"] == writes
+        extra = tuple(r for r in range(a + 3, min(a + 6, frame["stack"])) if r not in writes)
+        assert step["writes"] == writes + extra
+        fast = (scratch,) if scratch is not None else ()
+        assert step.get("scratch_writes", ()) == fast + extra
 
     prep, latch = [i for i in loops if i["name"].startswith("FORN")]
     assert prep["writes"] == prep["reads"] and "may write" in prep["comment"]
@@ -106,3 +109,11 @@ def test_only_scratch_is_optional_at_the_frame_boundary() -> None:
     p.stack = 3
     with pytest.raises(ChunkError, match="invalid Luau register R3"):
         instruction(p, op)
+
+
+def test_luau_concat_operand_window() -> None:
+    word = NAMES.index("CONCAT") | (2 << 16) | (4 << 24)
+    p = LuauPrototype(None, 0, 0, 0, 0, 5, code=[word])
+    row = instruction(p, next(decode(p, 14)))
+    assert row["reads"] == row["scratch_writes"] == (2, 3, 4)
+    assert row["writes"] == (0, 2, 3, 4)

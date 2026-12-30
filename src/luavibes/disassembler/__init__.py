@@ -46,6 +46,33 @@ def _registers(regs: tuple[int, ...]) -> str:
     return ", ".join(f"R{r}" for r in regs)
 
 
+def _concat_scratch(
+    start: int, stop: int, dest: int, stack: int, *, setup: int = 0
+) -> tuple[int, ...]:
+    # Concatenation reduces suffixes in the operand window. The VM can
+    # replace intermediate slots during conversion or metamethod dispatch.
+    if stop - start < 2:
+        return ()
+    return tuple(r for r in range(start, min(stop + setup, stack)) if r != dest)
+
+
+def _scratch(p: Prototype, i: Instruction) -> tuple[int, ...]:
+    if i.name == "CONCAT":
+        start, stop = (i.a, i.a + i.b) if i.modern else (i.b, i.c + 1)
+        # From 5.2 the VM places the stack top just past the last operand,
+        # then pushes a metamethod and its two arguments there if needed.
+        return _concat_scratch(start, stop, i.a, p.stack, setup=3 if i.version >= "5.2" else 0)
+    if i.version == "5.0" and i.name == "TFORLOOP":
+        # The call and its results live above the eventual result slots.
+        base = i.a + i.c + 3
+        return tuple(range(base, min(base + max(3, i.c + 1), p.stack)))
+    if i.name == "TFORCALL" or (i.version == "5.1" and i.name == "TFORLOOP"):
+        # Three call inputs are copied even if only one result is requested.
+        base = i.a + (4 if i.version == "5.4" else 3)
+        return tuple(range(base + i.c, min(base + 3, p.stack)))
+    return ()
+
+
 def _open_ranges(p: Prototype, i: Instruction) -> dict[str, int]:
     """Open values may extend beyond the statically addressable registers."""
     spans = {}
@@ -86,6 +113,7 @@ def describe(
     *,
     owner: int | None = None,
     close_reads: tuple[int, ...] = (),
+    scratch: tuple[int, ...] = (),
 ) -> tuple[Effects, str]:
     comments: list[str] = []
     e = Effects()
@@ -124,6 +152,14 @@ def describe(
     if close_reads:
         comments.append("may close " + _registers(close_reads))
         e = replace(e, reads=tuple(dict.fromkeys((*e.reads, *close_reads))))
+    if scratch:
+        extra = tuple(r for r in scratch if i.name == "CONCAT" and r not in e.reads)
+        slots = tuple(r for r in scratch if r not in extra)
+        if slots:
+            comments.append("may overwrite scratch " + _registers(slots))
+        if extra:
+            comments.append("metamethod scratch " + _registers(extra))
+        e = replace(e, writes=(*e.writes, *scratch))
     for index in e.upvalues:
         name = p.upvalues[index].name
         comments.append(f"U{index}" + ("=" + literal(name, i.version) if name else ""))
@@ -189,8 +225,15 @@ def _listing(
         rows = []
         for i in code:
             close_reads = closes.get(i.pc, ())
+            scratch = _scratch(p, i)
             e, comment = describe(
-                p, code, i, chunk.header.variant, owner=owned.get(i.pc), close_reads=close_reads
+                p,
+                code,
+                i,
+                chunk.header.variant,
+                owner=owned.get(i.pc),
+                close_reads=close_reads,
+                scratch=scratch,
             )
             rows.append(
                 {
@@ -216,6 +259,7 @@ def _listing(
                     "target": i.target + 1 if i.target is not None else None,
                     **asdict(e),
                     **({"close_reads": close_reads} if close_reads else {}),
+                    **({"scratch_writes": scratch} if scratch else {}),
                     **_open_ranges(p, i),
                     **({"c_return_pc": i.pc + 2} if c_tail_results(p, i) is not None else {}),
                     "comment": comment,
@@ -306,6 +350,7 @@ def disassemble(
                 chunk.header.variant,
                 owner=owned.get(i.pc),
                 close_reads=closes.get(i.pc, ()),
+                scratch=_scratch(p, i),
             )
             line = str(p.lines[i.pc]) if p.lines and p.lines[i.pc] > 0 else "-"
             row = f"{i.pc + 1:6}  [{line}]  {i.name:12} {operands(i):16}"

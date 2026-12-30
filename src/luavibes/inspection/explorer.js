@@ -213,7 +213,9 @@
     const refsHere=[...new Set(list.map(r=>r.target).filter(t=>/^(GC|K|U|R|B)\d+$/.test(t)))];
     if(refsHere.length){
       const items=panel(details,"References");
-      for(const [role,words]of byKey(list,"role")){
+      const grouped=list.map(r=>r.scratch?{...r,role:"scratch write"+(r.condition?" ("+r.condition+" only)":"")}:
+        r.may_close?{...r,role:"read (may close)"}:r);
+      for(const [role,words]of byKey(grouped,"role")){
         if(role==="capture"){
           element("p","muted","Captures",items);
           for(const r of words){
@@ -226,7 +228,7 @@
         }
         const ids=[...new Set(words.map(w=>w.target).filter(v=>refsHere.includes(v)))];
         if(!ids.length)continue;
-        const condition=words.some(w=>w.condition==="generic")?" (generic path only)":"";
+        const condition=role==="call" && words.some(w=>w.condition==="generic")?" (generic path only)":"";
         element("p","muted",role[0].toUpperCase()+role.slice(1)+condition,items);
         chips(items,ids,showRef);
       }

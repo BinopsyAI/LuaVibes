@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from typing import Any, cast
 
 from ..chunk.prototype import Chunk
-from ..disassembler import _constant, _register_comments, _registers, _text
+from ..disassembler import _concat_scratch, _constant, _register_comments, _registers, _text
 from ..errors import ChunkError
 from ..inspection.selection import count_label, raw_prefix, selected
 from ..literals import literal
@@ -97,6 +97,17 @@ def instruction(p: LuauPrototype, i: Op) -> dict[str, Any]:
         notes.append("read " + _registers(effects.reads))
     else:
         notes.extend(_register_comments(effects, spans, base))
+    scratch: tuple[int, ...] = ()
+    if i.name == "CONCAT":
+        scratch = _concat_scratch(i.b, i.c + 1, i.a, p.stack)
+    elif count is not None:
+        # The generic path builds a three-slot call above the control.
+        scratch = tuple(r for r in range(i.a + 3, min(i.a + 6, p.stack)) if r not in effects.writes)
+    if scratch:
+        effects = replace(effects, writes=(*effects.writes, *scratch))
+        notes.append("may overwrite scratch " + _registers(scratch))
+    if "scratch_register" in spans:
+        scratch = (spans["scratch_register"], *scratch)
     for k in effects.constants:
         if not 0 <= k < len(p.constants):
             raise ChunkError(f"pc {i.pc + 1}: invalid Luau constant K{k}")
@@ -142,6 +153,7 @@ def instruction(p: LuauPrototype, i: Op) -> dict[str, Any]:
         fallback_pc=fallback.pc + 1 if fallback else None,
         fastcall_base=fallback.a if fallback else None,
         **asdict(effects),
+        **({"scratch_writes": scratch} if scratch else {}),
         **spans,
         comment=", ".join(notes),
     )

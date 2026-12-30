@@ -12,7 +12,7 @@ from ..inspection.selection import count_label, raw_prefix, selected
 from ..literals import literal, string_preview
 from .effects import effects
 from .opcodes import OBJECTS, PRIMITIVES, Op, check, decode
-from .reader import CData, Child, JitPrototype, Table
+from .reader import FR2, CData, Child, JitPrototype, Table
 
 
 def _quote(item: Constant) -> str:
@@ -85,6 +85,8 @@ def _facts(
 
 def _records(p: JitPrototype, chunk: Chunk) -> Iterator[tuple[Op, dict[str, Any]]]:
     """Look ahead one word without consuming ITERL on the generic path."""
+    from ..disassembler import _concat_scratch
+
     templates: dict[int, dict[str, int | bool]] = {}
     guards = None
     stream = decode(p, chunk.version)
@@ -118,6 +120,28 @@ def _records(p: JitPrototype, chunk: Chunk) -> Iterator[tuple[Op, dict[str, Any]
                 )
                 if (i.pc, i.a) in guards:
                     row["generic_pc"] = following.pc + 1
+                else:
+                    # The specialized step itself uses the table and control.
+                    row["reads"] = (i.a - 2, i.a - 1)
+        scratch: tuple[int, ...] = ()
+        if i.name == "CAT":
+            # lj_meta_cat uses the high operand for the continuation
+            # frame and can copy arguments into the slots immediately above it.
+            setup = 4 if chunk.header.dump_flags & FR2 else 2
+            scratch = _concat_scratch(i.b, i.c + 1, i.a, p.stack, setup=setup)
+        elif i.name == "ITERC" or "generic_pc" in row:
+            # Copy the iterator, state and control into the call area. FR2
+            # reserves one extra frame slot after the function.
+            args = i.a + 1 + int(bool(chunk.header.dump_flags & FR2))
+            scratch = tuple(
+                r for r in (i.a, args, args + 1) if r < p.stack and r not in row["writes"]
+            )
+        if scratch:
+            row["writes"] = (*row["writes"], *scratch)
+        if "scratch_register" in row:
+            scratch = (row["scratch_register"], *scratch)
+        if scratch:
+            row["scratch_writes"] = scratch
         yield i, row
 
 
@@ -160,6 +184,9 @@ def _description(p: JitPrototype, i: Op, row: dict[str, Any]) -> str:
                 text += f", generic path calls R{a - 3} then resumes at pc {row['generic_pc']}"
             if "scratch_register" in row:
                 text += f", scratch R{a + 1}"
+        setup = tuple(r for r in row.get("scratch_writes", ()) if r != row.get("scratch_register"))
+        if setup:
+            text += ", call setup scratch " + _registers(setup)
         return text
     if n in ("ITERL", "IITERL") and a:
         return f"generic path: if R{a} is not nil, copy it to R{a - 1} and loop"
@@ -179,9 +206,17 @@ def _description(p: JitPrototype, i: Op, row: dict[str, Any]) -> str:
         return f"loop hint, region ends at pc {row['region_end']}"
     if n in ("FORI", "JFORI", "FORL", "IFORL"):
         return f"read {_registers(row['reads'])}, write {_registers(row['writes'])}"
-    if n in ("CAT", "KNIL"):
-        text = "write " + _registers(row["writes"])
-        return text + (", read " + _registers(row["reads"]) if n == "CAT" else "")
+    if n == "KNIL":
+        return "write " + _registers(row["writes"])
+    if n == "CAT":
+        text = f"write R{a}, read " + _registers(row["reads"])
+        slots = tuple(r for r in row.get("scratch_writes", ()) if r <= i.c)
+        extra = tuple(r for r in row.get("scratch_writes", ()) if r > i.c)
+        if slots:
+            text += ", may overwrite scratch " + _registers(slots)
+        if extra:
+            text += ", metamethod scratch " + _registers(extra)
+        return text
     details = []
     for mode, index in zip(i.modes, (i.a, i.b, i.arg), strict=True):
         if mode in ("var", "dst", "base", "rbase"):
