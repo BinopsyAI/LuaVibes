@@ -95,6 +95,14 @@ Concatenation can reduce a suffix in its input registers. Iterator calls can cop
 
 Recorded local ranges are one-based and end-exclusive in `--locals`. An empty range has no observable active slot in PUC-Lua debug metadata, so the JSON register is `null`. Luau retains every explicit register and alias in this view. Source recovery chooses one outer name when optimized aliases share a live slot. A value such as `R3.2` is the second definition of register 3 in static single assignment form. Its inclusive interval covers the observed definition and uses, including incoming values at control-flow merges. The `uses` list is ordered by native PC. Repeated entries at one PC preserve distinct data-flow uses. A value span is evidence about register use. It cannot restore a deleted source declaration. In normalized LuaJIT and Luau SSA, `native_pc` points back to the original dump. The legacy text SSA labels keep their zero-based block numbering.
 
+### Reading LuaJIT iterator uses
+
+Use `--xrefs` to find individual VM register reads and writes. Use `--ssa-dump --json` to follow values through the normalized loop. For LuaJIT, the JSON sets `block_positions` to `normalized`, and each `native_pc` points back to the corresponding instruction in the dump.
+
+For example, `ISNEXT` checks the iterator inputs. An `ITERN` step can use the displacement of the following `ITERL` without running that instruction. The generic fallback runs the loop test at `ITERL`, which reads the first iterator result. The native listing and cross-references retain these separate accesses.
+
+The normalized form represents the iterator step and the result test together as `TFORLOOP`. The `ISNEXT` and `ITERL` instructions become jumps. A result used only by the native loop test can therefore have an empty SSA `uses` list. Check the native cross-references before concluding that a slot is unused.
+
 ## Suggest readable names
 
 ```sh
