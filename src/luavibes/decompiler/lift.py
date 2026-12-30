@@ -75,6 +75,7 @@ class Lifter:
         self.delayed_vararg = -1
         self.pending_results: str | None = None
         self.helper: str | None = None
+        self.padding_helper: str | None = None
         self.shared: dict[int, Expr] = {}
         self.shared_definitions: list[Statement] = []
         self.snapshot_locals = 0

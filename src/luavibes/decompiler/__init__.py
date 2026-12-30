@@ -18,7 +18,7 @@ from .ast import Expr, Statement, render
 from .expressions import recover_values
 from .hints import NameHint, suggestions, surviving_slots
 from .iterators import iterator_aliases, restore_initializers
-from .jit_borders import preserve_iterated_hashes, preserve_sparse_tables
+from .jit_borders import preserve_iterated_hashes, preserve_sparse_tables, trimmed_open_lists
 from .jit_layout import ERASED_VALUE
 from .jit_order import LegacyOrder, physical_order
 from .lift import Lifter
@@ -440,6 +440,33 @@ def _declarations(
         )
         prefix = "local " if lift.spill_parameter is None else ""
         prelude.insert(0, f"{prefix}{lift.names.spill} = {{{saved}}}")
+    if pad := lift.padding_helper:
+        select_name = lift.names.chunk.builtin("select")
+        unpack_name = lift.names.chunk.builtin("unpack")
+        emit_values = lift.auxiliary("unpack_range")
+        # TSETM does nothing for zero results. Otherwise the nils and
+        # results must reach a single bulk copy. The temporary table only
+        # has positive keys. Reading from 1-gap supplies exactly gap nils
+        # without copying the open tuple through recursive stack frames.
+        # LuaJIT's C stack has 8000 slots including unpack's three inputs.
+        # For wider tuples only pass a table and two indices between calls.
+        prelude.extend(
+            [
+                f"{local}function {emit_values}(t, first, last)",
+                "  if last - first < 7997 then",
+                f"    return {unpack_name}(t, first, last)",
+                "  end",
+                "  return t[first], t[first + 1], t[first + 2], t[first + 3],",
+                "    t[first + 4], t[first + 5], t[first + 6], t[first + 7],",
+                f"    {emit_values}(t, first + 8, last)",
+                "end",
+                f"{local}function {pad}(gap, ...)",
+                f"  local count = {select_name}('#', ...)",
+                "  if count == 0 then return end",
+                f"  return {emit_values}({{...}}, 1 - gap, count)",
+                "end",
+            ]
+        )
     if lift.helper and lift.v in ("5.0", "5.5"):
         # Both versions provide a counted argument table, implicit in 5.0
         # and explicitly named in 5.5. Preserve holes without a global lookup.
@@ -742,6 +769,7 @@ def decompile(
     function: str | None = None,
     infer_names: bool = False,
     use_patterns: bool = True,
+    jit_live_tables: bool = False,
 ) -> str:
     """Return recovered source. For line origins and caveats use reconstruct()."""
     return reconstruct(
@@ -753,6 +781,7 @@ def decompile(
         function=function,
         infer_names=infer_names,
         use_patterns=use_patterns,
+        jit_live_tables=jit_live_tables,
     ).source
 
 
@@ -766,6 +795,7 @@ def reconstruct(
     function: str | None = None,
     infer_names: bool = False,
     use_patterns: bool = True,
+    jit_live_tables: bool = False,
 ) -> Reconstruction:
     """Reconstruct source and optional native PC mappings, without running a VM."""
     rejected: set[tuple[str, int]] = set()
@@ -783,6 +813,7 @@ def reconstruct(
             function=function,
             infer_names=infer_names,
             use_patterns=use_patterns,
+            jit_live_tables=jit_live_tables,
             excluded=rejected,
         )
         if len(rejected) == before:
@@ -799,6 +830,7 @@ def _reconstruct(
     function: str | None,
     infer_names: bool,
     use_patterns: bool,
+    jit_live_tables: bool,
     excluded: set[tuple[str, int]],
 ) -> Reconstruction:
     if chunk.inspection_only:
@@ -816,7 +848,7 @@ def _reconstruct(
     issues: list[Diagnostic] = []
     frames: dict[str, list[Origin]] = {}
     hints: list[NameHint] = []
-    helpers: set[str] = set()
+    helpers: Counter[str] = Counter()
     wrapped: set[str] = set()
     missing = (
         [k for k in chunk.symbols.missing_lines if k == root or k.startswith(root + ".")]
@@ -925,6 +957,8 @@ def _reconstruct(
                     if isinstance(value, bytes) and (label := identifier(value)):
                         global_keys.add(label)
     scope = ChunkNames(reserved, version)
+    if jit_live_tables and original.is_jit:
+        scope.aliases["unpack"] = scope.reserve("unpack_values")
     if original.is_luau:
         scope.aliases["rawequal"] = scope.reserve("same_value")
         scope.aliases["table.pack"] = scope.reserve("pack_results")
@@ -1075,6 +1109,8 @@ def _reconstruct(
         flat = lift.run()
         if version in ("5.4", "5.5"):
             capture_attributes(lift, upvalue_writes)
+        # Pattern evidence uses original paths now. Diagnostics and map
+        # rows are rebased once, after every selected child is rendered.
         origin_path = luau_paths.get(path, root + path[4:])
         decisions.extend(lift.guidance.evidence(p, origin_path))
         rejected.extend(m.evidence(p, origin_path) for m in lift.guidance.conflicts)
@@ -1142,8 +1178,25 @@ def _reconstruct(
         if lift.folder.register_windows and not lift.compact:
             if not recover_values(lift.folder, items, lift.helper):
                 lift.helper = None
-        if lift.helper:
-            helpers.add(path)
+        if original.is_jit:
+
+            def padding_name() -> str:
+                if lift.padding_helper is None:
+                    lift.padding_helper = lift.auxiliary("pad_results")
+                return lift.padding_helper
+
+            gaps = trimmed_open_lists(lift.folder, items, padding_name if jit_live_tables else None)
+            for pc, width in sorted(gaps.items()):
+                message = (
+                    f"deferred {width} nil slots until the open tail returns to preserve the dumped array border"
+                    if jit_live_tables
+                    else f"restored {width} nil slots from TSETM. Direct source execution can change the array border. Use --jit-live-tables to defer padding"
+                )
+                issues.append(
+                    Diagnostic("jit-open-holes", message, path, native(p, pc) + 1, "info")
+                )
+        if lift.helper or lift.padding_helper:
+            helpers[path] = int(bool(lift.helper)) + 2 * int(bool(lift.padding_helper))
         if original.is_jit and any(h.dump_nil_keys for h in p.jit_tables.values()):
             erased = {
                 part.pc
@@ -1255,7 +1308,7 @@ def _reconstruct(
                         "iterator-alias",
                         f"used {name} for a local loaded from that global to preserve LuaJIT "
                         "ISNEXT. The original identifier is unavailable",
-                        origin_path,
+                        path,
                         native(p, pc) + 1,
                         "info",
                     )
@@ -1270,7 +1323,7 @@ def _reconstruct(
                         "template-order",
                         "inferred literal field placement using LuaJIT 2.1.0-beta3 table order. "
                         "Other insertion orders can produce the same dump",
-                        origin_path,
+                        path,
                         native(p, min(inferred)) + 1,
                         "info",
                     )
@@ -1306,7 +1359,7 @@ def _reconstruct(
                     "iterated-template",
                     "emitted separate writes to restore the empty hash part of a table "
                     "used by pairs. Iteration order can depend on the runtime",
-                    origin_path,
+                    path,
                     native(p, pc) + 1,
                     "info",
                 )
@@ -1317,7 +1370,7 @@ def _reconstruct(
                     "serialized-array-border",
                     "used compile-time placeholders and keyed nils to preserve the dumped "
                     "array storage when a sparse table is extended",
-                    origin_path,
+                    path,
                     native(p, pc) + 1,
                     "info",
                 )
@@ -1328,7 +1381,7 @@ def _reconstruct(
                     "open-template-border",
                     "used a compile-time nil reservation to preserve the dumped array border "
                     "without closing the open list tail",
-                    origin_path,
+                    path,
                     native(p, pc) + 1,
                     "info",
                 )
@@ -1339,7 +1392,7 @@ def _reconstruct(
                     "closed-template-border",
                     "used indexed fields to preserve the dumped array border "
                     "and the original single-value stores",
-                    origin_path,
+                    path,
                     native(p, pc) + 1,
                     "info",
                 )
@@ -1411,10 +1464,14 @@ def _reconstruct(
         raise ReconstructionError(
             "function or expression nesting exceeds the emission limit"
         ) from exc
+    live_padding = jit_live_tables and any(d.code == "jit-open-holes" for d in issues)
     for alias, builtin in scope.builtins.items():
         issues.append(
             Diagnostic(
-                "standard-helper", f"requires the standard {builtin} function at chunk entry"
+                "jit-live-helper"
+                if live_padding and builtin in ("select", "unpack")
+                else "standard-helper",
+                f"requires the standard {builtin} function at chunk entry",
             )
         )
         initial.append(f"local {alias} = {builtin}")
@@ -1465,14 +1522,14 @@ def _reconstruct(
     if helpers or wrapped:
         for path, _ in chunk.main.walk():
             parent, _, number = path.rpartition(".")
-            index = int(number) + int(parent in helpers) if parent else 0
+            index = int(number) + helpers[parent] if parent else 0
             dest = f"{rebuilt_paths[parent]}.{index}" if parent else "main"
             rebuilt_paths[path] = dest + ".0" if path in wrapped else dest
     outcome = Reconstruction(
         text,
         tuple(issues),
         result_map,
-        len(helpers) + len(wrapped),
+        helpers.total() + len(wrapped),
         rebuilt_paths,
         root,
         tuple(parameters),

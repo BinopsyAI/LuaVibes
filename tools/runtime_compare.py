@@ -240,6 +240,7 @@ class Pair:
     capture_table: bool = False
     module: bool = False
     serialized: bool = False
+    jit_live_tables: bool = False
 
     def packets(
         self,
@@ -252,6 +253,8 @@ class Pair:
     ) -> tuple[bytes, bytes]:
         if len(captures or []) != self.capture_count:
             raise ValueError("supply one synthetic value per upvalue")
+        if self.jit_live_tables and not libraries:
+            raise ValueError("live LuaJIT table padding needs --libraries for select and unpack")
 
         def make(mode: str, body: bytes) -> bytes:
             return packet(
@@ -303,6 +306,7 @@ def prepare(
     use_patterns: bool = True,
     allow_captures: bool = False,
     module: bool = False,
+    jit_live_tables: bool = False,
 ) -> Pair:
     """Select one leaf/subtree, or explicitly opt in to module initialization."""
     extractor = data if isinstance(data, Extractor) else Extractor(data)
@@ -338,10 +342,33 @@ def prepare(
         infer_names=infer_names,
         use_patterns=use_patterns,
     )
+    # The default output must already pass strict recovery. A requested
+    # live-layout helper can additionally use the guest's select and unpack.
+    padded = jit_live_tables and any(d.code == "jit-open-holes" for d in r.diagnostics)
+    if padded:
+        r = reconstruct(
+            c,
+            function=None if module else path,
+            source_map=False,
+            infer_names=infer_names,
+            use_patterns=use_patterns,
+            jit_live_tables=True,
+        )
+        for issue in r.diagnostics:
+            if issue.severity == "warning" and issue.code != "jit-live-helper":
+                raise LuaError(str(issue))
     count = 0 if module else len(p.upvalues)
     if (not r.capture_table and len(r.captures) != count) or (r.capture_table and not count):
         raise LuaError("capture layout differs from the selected prototype")
-    return Pair(profile, original, (r.source + "\n").encode(), count, r.capture_table, module)
+    return Pair(
+        profile,
+        original,
+        (r.source + "\n").encode(),
+        count,
+        r.capture_table,
+        module,
+        jit_live_tables=padded,
+    )
 
 
 def outcome(r: Reply) -> str:

@@ -34,7 +34,12 @@ def _display(item: Record) -> str:
 
 
 def _model(
-    chunk: Chunk, table: OpcodeTable | None, function: str | None, name: str, infer_names: bool
+    chunk: Chunk,
+    table: OpcodeTable | None,
+    function: str | None,
+    name: str,
+    infer_names: bool,
+    jit_live_tables: bool = False,
 ) -> Record:
     data = native(chunk, function=function, table=table)
     frames = functions(chunk, function=function)["functions"]
@@ -50,10 +55,20 @@ def _model(
         )
     else:
         try:
-            recovered = reconstruct(chunk, function=function, table=table, infer_names=infer_names)
+            recovered = reconstruct(
+                chunk,
+                function=function,
+                table=table,
+                infer_names=infer_names,
+                jit_live_tables=jit_live_tables,
+            )
             hints = [asdict(h) for h in recovered.inferred_names]
             decisions = recovered.pattern_evidence + recovered.pattern_conflicts
-            warnings = [asdict(d) for d in recovered.diagnostics if d.severity != "info"]
+            warnings = [
+                asdict(d)
+                for d in recovered.diagnostics
+                if d.severity != "info" or d.code == "jit-open-holes"
+            ]
             source = recovered.source + "\n"
             if recovered.source_map:
                 for s in recovered.source_map["lines"]:
@@ -183,9 +198,10 @@ def explorer(
     table: OpcodeTable | None = None,
     name: str = "",
     infer_names: bool = False,
+    jit_live_tables: bool = False,
 ) -> str:
     """Generate HTML that needs no server, external assets, JavaScript library or Lua VM."""
-    model = _model(chunk, table, function, name, infer_names)
+    model = _model(chunk, table, function, name, infer_names, jit_live_tables)
     data = json.dumps(model, allow_nan=False, ensure_ascii=True, separators=(",", ":"))
     data = data.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
     assets = files("luavibes.inspection")

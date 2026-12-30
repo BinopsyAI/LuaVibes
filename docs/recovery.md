@@ -110,6 +110,19 @@ After an unconditional jump or return, a compiler can retain a block that the pr
 
 Restoring a skipped declaration must preserve the lifetime of live locals on either side. This matters when a closure can still access a slot, a weak table can lose its last strong reference or a jump closes a resource. A Lua 5.5 transfer can cover both the `CLOSE` and its following `JMP` in the source map.
 
+## Sparse LuaJIT lists
+
+Consider `{first, nil, nil, tail()}`. LuaJIT can omit the trailing nils from its serialized template while recording the first result index in `TSETM`. The parser may allocate a larger array when it compiles those same fields from source. This can change which valid border the length operator finds on a sparse table. A bytecode comparison alone cannot detect that difference.
+
+LuaVibes reports `jit-open-holes` when it can prove an empty serialized template, one dynamic store to index 1, a gap of 1 to 2,046 nil slots, and an open final call or vararg expression. By default it restores the explicit nil fields for recompilation. To run the result directly, choose the alternate layout.
+
+```sh
+luavibes --jit-live-tables script.luac -o recovered.lua
+luavibes --jit-live-tables --html script.luac -o inspection.html
+```
+
+The alternate output uses two local helpers. They return no values when the producer returns none. Otherwise they prepend the required nil slots to the full result tuple, allowing a single bulk write. They split very wide tuples into smaller ranges to stay within LuaJIT's `unpack` limit. The helpers need the standard `select` and `unpack` at chunk entry, so `--strict` declines that output. Recompilation can receive a structural grade. Multiple dynamic prefix stores, additional keyed fields and larger gaps do not use this transformation. The option is also available as `jit_live_tables=True` in `decompile`, `reconstruct` and `explorer`.
+
 ## Strict mode and errors
 
 `--strict` refuses reconstructions with known semantic risks. These include unbound top-level upvalues, anomalous legacy iterator slots, incomplete symbol line tables and helpers that require a standard global at chunk entry. An ordinary stripped input can still be reconstructed with generated names. Missing debug metadata alone is informational. Unknown opcodes and invalid references remain errors in ordinary mode.

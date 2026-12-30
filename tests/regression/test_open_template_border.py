@@ -32,7 +32,9 @@ end
     native = listing(chunk)["functions"][1]["instructions"]
     tdup = next(op["pc"] for op in native if op["name"] == "TDUP")
     assert "[5] = nil" in result.source
-    assert [d.pc for d in result.diagnostics if d.code == "open-template-border"] == [tdup]
+    assert [(d.function, d.pc) for d in result.diagnostics if d.code == "open-template-border"] == [
+        ("main.0", tdup)
+    ]
     result.require_strict()
     assert compare_chunks(chunk, compiler.compile(result.source)).status == "exact"
     assert result.source_map

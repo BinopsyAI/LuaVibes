@@ -98,6 +98,8 @@ The compiler is optional. Build it as described in the [build guide](docs/build.
 
 For older LuaJIT 2.0 and 2.1 dumps, the instructions can match even when the compiler stores different table reservations or writes fields in a different order. With [historical reference writers](docs/dialects.md#historical-luajit-writers) installed, `--verify-jit-history` checks the same recovered text with each writer. The report keeps the default result and shows which compiler, if any, reproduced the complete program.
 
+LuaJIT can also trim trailing nil slots when it writes a table template. For a supported sparse list ending in a call or varargs, `--jit-live-tables` preserves the loaded dump's array behavior when you run the recovered text directly. The default output favors exact recompilation. See [sparse LuaJIT lists](docs/recovery.md#sparse-luajit-lists) for the trade-off.
+
 ## Compare behavior in an isolated guest
 
 The optional [runtime comparison tool](docs/runtime.md) runs an explicitly selected Lua function and its reconstruction in separate processes inside a disposable KVM guest. It compares typed results, return counts, argument mutations and synthetic callback traces. Use `--line-events` to link observed execution to the original instruction offsets and recovered source. The tool is available from the source tree on Linux x86-64. It does not change the behavior of `luavibes --verify`.

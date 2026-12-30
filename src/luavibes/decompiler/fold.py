@@ -3343,7 +3343,15 @@ class Folder:
             tail = replace(tail, span=(first, stmt.last))
         result = open_constructor(table, fields, tail, offset, computed=self.jit is not None)
         if result is None and self.jit and delayed is None:
-            result = ordered_tail(table, fields, tail, offset, template=start in self.jit.templates)
+            result = ordered_tail(
+                table,
+                fields,
+                tail,
+                offset,
+                template=start in self.jit.templates,
+                trimmed=self.jit.templates.get(start) == []
+                and not self.jit.jit_tables[start].capacity,
+            )
         if result is None:
             return False
         if self.jit:

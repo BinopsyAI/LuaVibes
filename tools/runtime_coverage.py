@@ -56,7 +56,8 @@ def line_report(
         function=None if pair.module else target,
         infer_names=infer_names,
         use_patterns=use_patterns,
-        strict=True,
+        strict=not pair.jit_live_tables,
+        jit_live_tables=pair.jit_live_tables,
     )
     if rec.source_map is None or (rec.source + "\n").encode() != pair.source:
         raise ValueError("inconsistent source for line recording")

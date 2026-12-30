@@ -176,6 +176,11 @@ def parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--annotate", action="store_true", help="add instructions as Lua comments")
     p.add_argument(
+        "--jit-live-tables",
+        action="store_true",
+        help="preserve the loaded LuaJIT array border for supported sparse open lists run as source",
+    )
+    p.add_argument(
         "--symbols",
         type=Path,
         metavar="DUMP_OR_MAP",
@@ -564,7 +569,10 @@ class _Run:
             function=a.function,
             infer_names=a.infer_names,
             use_patterns=not a.no_patterns,
+            jit_live_tables=a.jit_live_tables,
         )
+        if a.jit_live_tables:
+            receipt["jit_live_tables"] = True
         if result.pattern_evidence:
             receipt["pattern_evidence"] = [e.as_dict() for e in result.pattern_evidence]
         if result.pattern_conflicts:
@@ -776,6 +784,7 @@ def _process(
                         function=args.function,
                         name=path.name,
                         infer_names=args.infer_names,
+                        jit_live_tables=args.jit_live_tables,
                     )
                 elif mode == "assembly":
                     result = render_assembly(data, chunk, table)
@@ -971,6 +980,8 @@ def main(argv: list[str] | None = None) -> int:
         cli.error("--no-patterns requires source output")
     if args.infer_names and not dec and args.mode != "html":
         cli.error("--infer-names requires source or HTML output")
+    if args.jit_live_tables and not dec and args.mode != "html":
+        cli.error("--jit-live-tables requires source or HTML output")
     if not dec and (args.source_map or args.strict or args.verify):
         cli.error("--source-map, --strict and --verify require source reconstruction")
     if args.symbols and (metadata or (args.extract and not args.mode)):

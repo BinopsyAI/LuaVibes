@@ -385,7 +385,13 @@ def positional(
 
 
 def ordered_tail(
-    table: Expr, fields: list[Expr], tail: Expr, offset: int, *, template: bool
+    table: Expr,
+    fields: list[Expr],
+    tail: Expr,
+    offset: int,
+    *,
+    template: bool,
+    trimmed: bool = False,
 ) -> Expr | None:
     """Keep repeated stores in execution order before a native TSETM.
 
@@ -417,7 +423,19 @@ def ordered_tail(
             expanded.append(item)
         fields = expanded
         implicit = offset
-    if not implicit <= offset <= len(fields) + 32 or any(f.expand for f in fields):
+    limit = len(fields) + 32
+    if (
+        trimmed
+        and template
+        and len(fields) == 1
+        and fields[0].pc >= 0
+        and _numeric_key(fields[0]) == 1
+    ):
+        # An empty TDUP, one dynamic write to slot one, and TSETM prove
+        # the width of this otherwise erased prefix. Bound the expansion
+        # like positional() even for a very large encoded bias.
+        limit = 2047
+    if not implicit <= offset <= limit or any(f.expand for f in fields):
         return None
 
     def name(f: Expr) -> str:

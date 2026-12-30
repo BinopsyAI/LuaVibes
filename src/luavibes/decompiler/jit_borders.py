@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import replace
 
 from ..analysis.ssa import Value
@@ -102,6 +103,66 @@ def _ordered_slot_stores(folder: Folder, table: Expr, slots: tuple[int, ...], li
             return False
         previous = span[1]
     return True
+
+
+def _trimmed_gap(folder: Folder, table: Expr) -> int:
+    """Count erased nils between one dynamic first slot and an open tail."""
+    jit = folder.jit
+    fields = table.args
+    if (
+        not jit
+        or jit.templates.get(table.pc) != []
+        or jit.jit_tables[table.pc].capacity
+        or not 3 <= len(fields) <= 2048
+        or fields[0].kind in ("pair", "literal")
+        or fields[0].expand
+        or any(f.kind != "literal" or f.text != "nil" or f.pc != table.pc for f in fields[1:-1])
+    ):
+        return 0
+    last = fields[-1]
+    if not last.expand or last.kind not in ("call", "method", "vararg") or not last.span:
+        return 0
+    pc = last.span[1]
+    code = folder.ssa.cfg.code
+    if (
+        not table.pc < pc < len(code)
+        or jit.list_offsets.get(pc) != len(fields) - 1
+        or (code[pc].name, code[pc].a, code[pc].b) != ("SETLIST", code[table.pc].a, 0)
+        or not _ordered_slot_stores(folder, table, (1,), pc)
+    ):
+        return 0
+    return len(fields) - 2
+
+
+def trimmed_open_lists(
+    folder: Folder, items: list[Statement], helper: Callable[[], str] | None
+) -> dict[int, int]:
+    """Locate TSETM gaps and optionally defer their padding until the call returns."""
+    jit = folder.jit
+    gaps: dict[int, int] = {}
+    if not jit or not jit.list_offsets or not jit.templates:
+        return gaps
+    for top in items:
+        for stmt in top.walk():
+            rhs = []
+            for expr in stmt.rhs:
+                for node in expr.walk():
+                    if node.kind != "table" or not (width := _trimmed_gap(folder, node)):
+                        continue
+                    gaps[node.pc] = width
+                    if helper is not None:
+                        first, tail = node.args[0], node.args[-1]
+                        padded = Expr(
+                            "call",
+                            args=(Expr("name", helper()), Expr("literal", str(width)), tail),
+                            pc=tail.pc,
+                            span=tail.span,
+                            expand=True,
+                        )
+                        expr = expr.substitute(node, replace(node, args=(first, padded)))
+                rhs.append(expr)
+            stmt.rhs = tuple(rhs)
+    return gaps
 
 
 def _open_template_border(folder: Folder, table: Expr) -> Expr:

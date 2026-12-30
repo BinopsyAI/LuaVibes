@@ -337,6 +337,11 @@ def main() -> int:
         help="select a compatible historical writer and enable --dump-replay",
     )
     run.add_argument("--infer-names", action="store_true")
+    run.add_argument(
+        "--jit-live-tables",
+        action="store_true",
+        help="use live LuaJIT table padding for sparse open lists (requires --libraries)",
+    )
     run.add_argument("--no-patterns", action="store_true")
     args = ap.parse_args()
     try:
@@ -366,6 +371,7 @@ def main() -> int:
             allow_captures=any(v["captures"] for v in vectors),
             infer_names=args.infer_names,
             use_patterns=not args.no_patterns,
+            jit_live_tables=args.jit_live_tables,
         )
         result = evaluate(
             pair,
@@ -376,6 +382,8 @@ def main() -> int:
         )
 
         chunk = load(raw)
+        if args.jit_live_tables:
+            result["jit_live_tables"] = pair.jit_live_tables
         result.update(
             schema="luavibes.runtime.v1",
             version=__version__,
