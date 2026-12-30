@@ -8,7 +8,16 @@ from itertools import pairwise
 
 from ..chunk.prototype import Prototype
 from ..errors import ChunkError, ReconstructionError
-from ..ir import Effects, c_tail_results, check, check_owners, effects, owners
+from ..ir import (
+    Effects,
+    WriteEdge,
+    c_tail_results,
+    check,
+    check_owners,
+    effects,
+    owners,
+    write_edge,
+)
 from ..opcodes import Instruction, OpcodeTable, instructions
 from ..opcodes.tables import MM, RETURNS, TESTS
 
@@ -21,6 +30,7 @@ class Block:
     predecessors: list[int] = field(default_factory=list)
     live_in: set[int] = field(default_factory=set)
     live_out: set[int] = field(default_factory=set)
+    write_edge: WriteEdge | None = None
 
 
 @dataclass(slots=True)
@@ -169,6 +179,9 @@ def graph(
     flow: list[Effects] = []
     closes = possible_closes(code, p.stack) if vm_effects else {}
     continuations: set[int] = set()
+    native_assignments = (
+        vm_effects and not p.native_pcs and not p.stack_version and not p.loop_layout
+    )
     for i in code:
         if not i.known:
             raise ReconstructionError(
@@ -185,9 +198,14 @@ def graph(
         if i.pc in bindings or i.name in MM:
             e = Effects()
         # TESTSET assigns only on the edge executing the following jump.
-        if i.test_copy and i.pc + 1 < size and code[i.pc + 1].name == "JMP":
+        if (
+            not native_assignments
+            and i.test_copy
+            and i.pc + 1 < size
+            and code[i.pc + 1].name == "JMP"
+        ):
             e = Effects((i.b,))
-        if i.name == "JMP" and i.pc and code[i.pc - 1].test_copy:
+        if not native_assignments and i.name == "JMP" and i.pc and code[i.pc - 1].test_copy:
             prev = code[i.pc - 1]
             e = Effects((prev.b,), (prev.a,))
         flow.append(e)
@@ -204,7 +222,16 @@ def graph(
         successors = tuple(dict.fromkeys(v for v in _successors(code[stop - 1]) if v < size))
         if stop - 1 in continuations:
             successors = (stop,)
-        blocks[start] = Block(start, stop, successors)
+        block = blocks[start] = Block(start, stop, successors)
+        if native_assignments and (edge := write_edge(p, code[stop - 1])) is not None:
+            if edge.target in successors and len(successors) == 2:
+                block.write_edge = edge
+            elif edge.target in successors:
+                # The two outcomes can share a destination. The net effect
+                # then depends on both the old and the newly assigned value.
+                tail = flow[stop - 1]
+                reads = tuple(dict.fromkeys((*tail.reads, *edge.registers)))
+                flow[stop - 1] = replace(tail, reads=reads)
         owner.extend([start] * (stop - start))
     for b in blocks.values():
         for v in b.successors:

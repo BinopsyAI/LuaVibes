@@ -77,6 +77,10 @@ def dump_ssa(
                 out = ", ".join(map(_value, info.writes[pc].values()))
                 args = ", ".join(map(_value, info.reads[pc].values()))
                 expr = f"{g.code[pc].name}({args})"
+                if pc == b.stop - 1 and b.write_edge:
+                    edge = b.write_edge
+                    slots = ", ".join(_value(info.writes[pc][r]) for r in edge.registers)
+                    expr += f"  [{slots} only on {edge.kind} to B{edge.target}]"
                 lines.append(f"  {pc + 1:4}  " + (f"{out} = " if out else "") + expr)
         lines.append("  lifetimes")
         for var, (start, end) in sorted(info.lifetimes.items()):

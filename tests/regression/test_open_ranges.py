@@ -8,7 +8,9 @@ from pattern_compilers import Compiler
 from targets import RELEASES
 
 from luavibes import control_flow, disassemble, lifetimes, listing, reconstruct, references
+from luavibes.analysis import dump_ssa
 from luavibes.inspection.flow import graphviz
+from luavibes.inspection.references import reference_text
 from luavibes.luau.lower import lower as lower_luau
 
 COMPILERS = [
@@ -126,6 +128,48 @@ def test_50_fixed_tail_results(count: int) -> None:
     blocks = lifetimes(c, ssa=True)["functions"][0]["blocks"]
     assert blocks[0]["successors"] == [site["c_return_pc"]]
     assert len(blocks[0]["instructions"][-1]["writes"]) == count
+
+
+def test_conditional_loop_assignments(compiler: Compiler) -> None:
+    if compiler.revision:
+        return  # Luau has a distinct normalized loop layout.
+    chunk = compiler.compile("for i=1,m do consume(i) end; for x in f() do consume(x) end")
+    rows = listing(chunk)["functions"][0]["instructions"]
+    blocks = lifetimes(chunk, ssa=True)["functions"][0]["blocks"]
+    ssa = dump_ssa(chunk)
+    refs = references(chunk)
+    text = reference_text(refs)
+    expected = {
+        "5.0": (0,),
+        "5.1": (0, 3),
+        "5.2": (0, 3),
+        "5.3": (0, 3),
+        "5.4": (0, 1, 3),
+        "5.5": (0, 2),
+    }
+    step = next(i for i in rows if i["name"] == "FORLOOP")
+    assert step["write_edge"]["registers"] == expected[chunk.version]
+    generic = next(i for i in rows if i["name"] == "TFORLOOP")
+    if chunk.version in ("5.0", "5.5"):
+        assert "write_edge" not in generic
+    else:
+        assert generic["write_edge"]["registers"] == (2,)
+    for row in rows:
+        if "write_edge" not in row:
+            continue
+        edge = row["write_edge"]
+        block = next(b for b in blocks if b["end"] == row["pc"])
+        assert block["write_edge"] == edge
+        assert edge["target"] in block["successors"]
+        assert f"only on {edge['kind']} to B{edge['target'] - 1}" in ssa
+        assert f"on {edge['kind']} to PC {edge['target']}" in text
+        writes = [
+            r
+            for r in refs["functions"][0]["references"]
+            if r["pc"] == row["pc"] and "successor_pc" in r
+        ]
+        assert {r["target"] for r in writes} == {f"R{i}" for i in edge["registers"]}
+        assert all(r["successor_pc"] == edge["target"] for r in writes)
 
 
 def test_named_and_hidden_vararg_slots() -> None:

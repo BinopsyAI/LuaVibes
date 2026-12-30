@@ -18,6 +18,43 @@ class Effects:
     upvalues: tuple[int, ...] = ()
 
 
+@dataclass(frozen=True, slots=True)
+class WriteEdge:
+    """A subset of the instruction's writes that only reach one successor."""
+
+    target: int
+    registers: tuple[int, ...]
+    kind: str = "taken"
+
+
+def write_edge(p: Prototype, i: Instruction) -> WriteEdge | None:
+    """Conditional assignments at native PUC branches, in zero-based PCs."""
+    if p.native_pcs or p.stack_version or p.loop_layout:
+        return None
+    a = i.a
+    if i.test_copy:
+        return WriteEdge(i.pc + 1, (a,), "execute-next")
+    if i.name == "TFORLOOP":
+        if i.version == "5.1":
+            # The iterator always returns values. Only the continuing path
+            # copies its first result into the control register.
+            return WriteEdge(i.pc + 1, (a + 2,), "execute-next")
+        if i.target is not None and i.version in ("5.2", "5.3", "5.4"):
+            return WriteEdge(i.target, (a + 2 if i.version == "5.4" else a,))
+    if i.name == "FORLOOP" and i.target is not None:
+        if i.version == "5.0":
+            # Limit and step coercions precede the test.
+            return WriteEdge(i.target, (a,))
+        if i.version == "5.4":
+            return WriteEdge(i.target, (a, a + 1, a + 3))
+        return WriteEdge(i.target, (a, a + (2 if i.version == "5.5" else 3)))
+    if i.name == "FORPREP" and i.modern:
+        # An empty loop skips initialization. In 5.4 the integer path can
+        # still initialize A+3 before the empty-range check.
+        return WriteEdge(i.pc + 1, (a, a + 1, a + 2), "fallthrough")
+    return None
+
+
 def c_tail_results(p: Prototype, i: Instruction) -> range | None:
     """Slots filled if a C callee resumes this frame. None means no continuation."""
     if (

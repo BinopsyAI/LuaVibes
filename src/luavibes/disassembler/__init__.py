@@ -11,7 +11,7 @@ from ..analysis.cfg import possible_closes
 from ..chunk.prototype import Chunk, Constant, Prototype
 from ..errors import ChunkError, LuaError
 from ..inspection.selection import count_label, raw_prefix, selected
-from ..ir import Effects, c_tail_results, check, effects, owners
+from ..ir import Effects, c_tail_results, check, effects, owners, write_edge
 from ..literals import literal
 from ..opcodes import Instruction, OpcodeTable, instructions
 from ..opcodes.tables import MM
@@ -148,7 +148,15 @@ def describe(
         e = replace(e, writes=tuple(results))
         width = count_label(i.c - 1, "result") if i.version == "5.0" and i.c else "open results"
         comments.append(f"C callee resumes at pc {i.pc + 2} with {width}")
-    comments.extend(_register_comments(e, _open_ranges(p, i), None if i.name == "RETURN" else i.a))
+    plain = e
+    if edge := write_edge(p, i):
+        plain = replace(e, writes=tuple(r for r in e.writes if r not in edge.registers))
+        comments.append(
+            f"write {_registers(edge.registers)} on {edge.kind} to pc {edge.target + 1}"
+        )
+    comments.extend(
+        _register_comments(plain, _open_ranges(p, i), None if i.name == "RETURN" else i.a)
+    )
     if close_reads:
         comments.append("may close " + _registers(close_reads))
         e = replace(e, reads=tuple(dict.fromkeys((*e.reads, *close_reads))))
@@ -226,6 +234,7 @@ def _listing(
         for i in code:
             close_reads = closes.get(i.pc, ())
             scratch = _scratch(p, i)
+            edge = write_edge(p, i)
             e, comment = describe(
                 p,
                 code,
@@ -260,6 +269,15 @@ def _listing(
                     **asdict(e),
                     **({"close_reads": close_reads} if close_reads else {}),
                     **({"scratch_writes": scratch} if scratch else {}),
+                    **(
+                        {
+                            "write_edge": dict(
+                                kind=edge.kind, target=edge.target + 1, registers=edge.registers
+                            )
+                        }
+                        if edge
+                        else {}
+                    ),
                     **_open_ranges(p, i),
                     **({"c_return_pc": i.pc + 2} if c_tail_results(p, i) is not None else {}),
                     "comment": comment,

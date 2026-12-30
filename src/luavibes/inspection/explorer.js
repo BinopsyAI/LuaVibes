@@ -214,6 +214,7 @@
     if(refsHere.length){
       const items=panel(details,"References");
       const grouped=list.map(r=>r.scratch?{...r,role:"scratch write"+(r.condition?" ("+r.condition+" only)":"")}:
+        r.successor_pc?{...r,role:"write ("+r.condition+" to PC "+r.successor_pc+")"}:
         r.may_close?{...r,role:"read (may close)"}:r);
       for(const [role,words]of byKey(grouped,"role")){
         if(role==="capture"){

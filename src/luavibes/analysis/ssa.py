@@ -47,7 +47,8 @@ def _liveness(g: Graph) -> None:
         use[v], kill[v] = set(), set()
         for pc in range(b.start, b.stop):
             use[v].update(set(g.effects[pc].reads) - kill[v])
-            kill[v].update(g.effects[pc].writes)
+            guarded = b.write_edge.registers if pc == b.stop - 1 and b.write_edge else ()
+            kill[v].update(reg for reg in g.effects[pc].writes if reg not in guarded)
     todo = deque(reversed(g.blocks))
     queued = set(todo)
     while todo:
@@ -55,7 +56,13 @@ def _liveness(g: Graph) -> None:
         queued.remove(v)
         block = g.blocks[v]
         block.live_out = set().union(*(g.blocks[s].live_in for s in block.successors))
-        new = use[v] | (block.live_out - kill[v])
+        live = block.live_out
+        if edge := block.write_edge:
+            live = set()
+            for s in block.successors:
+                incoming = g.blocks[s].live_in
+                live.update(incoming.difference(edge.registers) if s == edge.target else incoming)
+        new = use[v] | (live - kill[v])
         if new != block.live_in:
             block.live_in = new
             for p in block.predecessors:
@@ -68,10 +75,23 @@ def _place(g: Graph, bindings: dict[int, set[int]]) -> dict[int, dict[int, Phi]]
     fronts: dict[int, set[int]] = defaultdict(set)
     defs: dict[int, set[int]] = defaultdict(set)
     budget = 2_000_000
+    phis: dict[int, dict[int, Phi]] = {v: {} for v in g.idom}
     for v in g.idom:
         b = g.blocks[v]
         for pc in range(v, b.stop):
             for reg in g.effects[pc].writes:
+                edge = b.write_edge
+                if pc == b.stop - 1 and edge and reg in edge.registers:
+                    # Equivalent to splitting the edge with a definition.
+                    # At a join it needs a phi even if the branch dominates
+                    # the destination. A sole predecessor can pass it directly.
+                    dest = edge.target
+                    successor = g.blocks[dest]
+                    if reg in successor.live_in or reg in bindings.get(dest, ()):
+                        defs[reg].add(dest)
+                        if dest == 0 or any(p != v and p in g.idom for p in successor.predecessors):
+                            phis[dest][reg] = Phi(reg, (reg, -1))
+                    continue
                 defs[reg].add(v)
         previous = [p for p in b.predecessors if p in g.idom]
         if len(previous) > 1 or (previous and v == 0):
@@ -86,7 +106,6 @@ def _place(g: Graph, bindings: dict[int, set[int]]) -> dict[int, dict[int, Phi]]
                         raise LuaError("dominance frontier limit exceeded")
                 if v == 0:
                     fronts[0].add(0)
-    phis: dict[int, dict[int, Phi]] = {v: {} for v in g.idom}
     for reg, starts in sorted(defs.items()):
         work = list(starts)
         while work:
@@ -132,7 +151,7 @@ def _propagate(p: Prototype, ssa: SSA, captured: set[int], header: Header | None
             elif i.semantic == "LOADBOOL":
                 truth = bool(i.b) if n == "LOADBOOL" else n == "LOADTRUE"
                 constants[value] = (1.0 if truth else None) if p.stack_version else truth
-            elif n == "MOVE":
+            elif n == "MOVE" or i.test_copy:
                 copies[ssa.reads[pc][i.b]].append(value)
             elif n == "JMP" and pc and ssa.cfg.code[pc - 1].test_copy:
                 copies[ssa.reads[pc][ssa.cfg.code[pc - 1].b]].append(value)
@@ -234,6 +253,8 @@ def analyze(
 
     Inactive blocks are isolated from live definitions and constant propagation.
     The original CFG and its reachability information remain authoritative.
+    Pass vm_effects=True for the inspection view with implicit resource reads,
+    native branch-specific assignments and C tail-call continuations.
     """
     # Inspection includes implicit VM uses. Source recovery models resource
     # lifetime through the lexical scope, not extra operands of a return.
@@ -261,8 +282,8 @@ def analyze(
         lifetime[value] = pc, pc
         return value
 
-    def use(reg: int, pc: int) -> Value:
-        value = active[reg][-1]
+    def use(reg: int, pc: int, override: Value | None = None) -> Value:
+        value = override if override is not None else active[reg][-1]
         uses[value].append(pc)
         start, end = lifetime.get(value, (0, pc))
         lifetime[value] = min(start, pc), max(end, pc)
@@ -285,6 +306,14 @@ def analyze(
                 continue
             block = g.blocks[v]
             pushed = []
+            if v != root:
+                immediate = g.blocks[g.idom[v]]
+                edge = immediate.write_edge
+                if edge and edge.target == v:
+                    for reg in edge.registers:
+                        if reg not in phis[v]:
+                            active[reg].append(writes[immediate.stop - 1][reg])
+                            pushed.append(reg)
             if root < 0 and v != root and g.idom[v] == root:
                 # A skipped block may still refer to a surrounding
                 # lexical name. Give it a distinct unknown version for
@@ -305,10 +334,21 @@ def analyze(
                     reads[pc][reg] = use(reg, pc)
                 for reg in e.writes:
                     writes[pc][reg] = define(reg, pc)
-                    pushed.append(reg)
+                    if (
+                        pc == block.stop - 1
+                        and block.write_edge
+                        and reg in block.write_edge.registers
+                    ):
+                        active[reg].pop()
+                    else:
+                        pushed.append(reg)
             for s in block.successors:
                 for reg, phi in phis[s].items():
-                    phi.incoming[v] = (reg, -1 - s) if v < 0 else use(reg, block.stop - 1)
+                    override = None
+                    edge = block.write_edge
+                    if edge and s == edge.target and reg in edge.registers:
+                        override = writes[block.stop - 1][reg]
+                    phi.incoming[v] = (reg, -1 - s) if v < 0 else use(reg, block.stop - 1, override)
             stack.append((v, pushed))
             stack.extend((child, None) for child in reversed(children[v]))
 
