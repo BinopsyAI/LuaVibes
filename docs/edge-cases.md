@@ -6,7 +6,7 @@ When rebuilding this collection, compare the case names, compiler configurations
 
 ## Start with the capture test
 
-Extract `luavibes-0.7.0-edge-cases.zip`, change into `edge-cases` and run these commands.
+Extract `luavibes-0.7.1-edge-cases.zip`, change into `edge-cases` and run these commands.
 
 ```sh
 sha256sum -c SHA256SUMS
