@@ -4,19 +4,18 @@ from __future__ import annotations
 
 from ..analysis import SSA, Value
 from ..analysis.ssa import local_slots
-from ..chunk.prototype import Prototype
+from ..chunk.prototype import IteratorInput, Prototype
 from .ast import Expr, Statement
 from .lift import Lifter
 from .names import Names
 
 
-def _specialized(p: Prototype, ssa: SSA, value: Value) -> bool:
+def _sites(p: Prototype, ssa: SSA, reg: int, values: set[Value]) -> list[IteratorInput]:
     """Trace a generator through MOV and inherited UGET capture descriptors."""
-    reg, _ = value
     sites = [
-        site.specialized
+        site
         for site in p.jit_iterator_inputs
-        if site.instack and site.index == reg and ssa.reads[site.pc].get(reg) == value
+        if site.instack and site.index == reg and ssa.reads[site.pc].get(reg) in values
     ]
 
     def visit(child: Prototype, slots: set[int], direct: bool) -> None:
@@ -26,20 +25,25 @@ def _specialized(p: Prototype, ssa: SSA, value: Value) -> bool:
         if not incoming:
             return
         sites.extend(
-            site.specialized
+            site
             for site in child.jit_iterator_inputs
             if not site.instack and site.index in incoming
         )
         for nested in child.children:
             visit(nested, incoming, False)
 
-    for pc in ssa.uses.get(value, ()):
+    for pc in {pc for value in values for pc in ssa.uses.get(value, ())}:
         op = ssa.cfg.code[pc]
-        if op.name == "CLOSURE" and ssa.reads[pc].get(reg) == value and op.a != reg:
+        if op.name == "CLOSURE" and ssa.reads[pc].get(reg) in values and op.a != reg:
             visit(p.children[op.bx], {reg}, True)
+    return sites
+
+
+def _specialized(p: Prototype, ssa: SSA, value: Value) -> bool:
+    sites = _sites(p, ssa, value[0], {value})
     # A generic site on the same binding can result from a runtime
     # fallback. A spelling that forces specialization cannot match both.
-    return bool(sites) and all(sites)
+    return bool(sites) and all(site.specialized for site in sites)
 
 
 def iterator_aliases(
@@ -113,6 +117,51 @@ def iterator_aliases(
         names.values[value] = name
         result[reg] = pc, name
     return result
+
+
+def _initializer_chain(ssa: SSA, reg: int, values: set[Value]) -> bool:
+    """Earlier SSA values in the slot only feed the final initialization."""
+    final = max(values, key=ssa.lifetimes.__getitem__)
+    return all(
+        ssa.reads[pc].get(reg) == value and reg in ssa.writes[pc]
+        for value in values - {final}
+        for pc in ssa.uses.get(value, ())
+    )
+
+
+def stripped_iterators(
+    p: Prototype, ssa: SSA, names: Names, blocked: set[str], aliases: set[int]
+) -> set[int]:
+    """Recover a necessary iterator spelling from an unambiguous lexical slot."""
+    if (
+        p.locals
+        or p.stack > 145
+        or not any(site.specialized for _, proto in p.walk() for site in proto.jit_iterator_inputs)
+    ):
+        return set()
+    definitions: dict[int, set[Value]] = {}
+    for value in ssa.lifetimes:
+        definitions.setdefault(value[0], set()).add(value)
+    renamed: set[int] = set()
+    unavailable = blocked | names.scopes.keys()
+    for reg, values in sorted(definitions.items()):
+        if reg in aliases or (reg >= p.params and not _initializer_chain(ssa, reg, values)):
+            continue
+        sites = _sites(p, ssa, reg, values)
+        if not sites or not all(site.specialized for site in sites):
+            continue
+        spellings = ("pairs", "next") if any(s.called for s in sites) else ("next", "pairs")
+        label = next((name for name in spellings if name not in unavailable), None)
+        if label is None:
+            break
+        names.declaration_order[label] = names.regs[reg]
+        names.regs[reg] = label
+        if reg < p.params:
+            names.params[reg] = label
+        names.used.add(label)
+        unavailable.add(label)
+        renamed.add(reg)
+    return renamed
 
 
 def _initializer(loop: Statement, first: int, lift: Lifter) -> bool:

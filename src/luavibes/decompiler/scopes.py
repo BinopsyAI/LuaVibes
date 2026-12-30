@@ -58,19 +58,35 @@ def local_captures(items: list[Statement], lift: Lifter) -> set[str]:
     }
 
 
-def declared_while_captures(items: list[Statement], lift: Lifter) -> bool:
+def declared_loop_captures(items: list[Statement], lift: Lifter) -> bool:
     """Check that each inferred iteration binding was declared in its loop body."""
     expected = lift.names.loop_captures
-    declared = {
-        slot.text
-        for item in items
-        for loop in item.walk()
-        if loop.kind == "while" and loop.latch
-        for stmt in loop.body
-        if stmt.local
-        for slot in stmt.lhs
-        if expected.get(slot.text) == (stmt.start, loop.latch.pc - 1)
-    }
+    declared = set()
+    for item in items:
+        for loop in item.walk():
+            if not loop.latch or not loop.body:
+                continue
+            block = loop.body
+            end = loop.latch.pc - 1
+            if loop.kind in ("for", "forin"):
+                # The guard branches over the locals' close. A second
+                # CLOSE may release the iteration variable at the latch.
+                arm = block[-1]
+                if arm.kind != "if" or arm.other or arm.last < 0:
+                    continue
+                jump = lift.code[arm.last]
+                if jump.name != "JMP" or jump.target not in (end, end + 1):
+                    continue
+                if jump.target == end:
+                    end -= 1
+                block = arm.body
+            elif loop.kind != "while":
+                continue
+            for stmt in block:
+                if stmt.local:
+                    for slot in stmt.lhs:
+                        if expected.get(slot.text) == (stmt.pc, end):
+                            declared.add(slot.text)
     return declared == expected.keys()
 
 

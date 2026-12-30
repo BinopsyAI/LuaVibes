@@ -484,9 +484,9 @@ def compare(left: Reply, right: Reply) -> str:
     if "timeout" in (a, b):
         return "timeout"
     if "unavailable" in (a, b):
-        before, after = completed_steps(left), completed_steps(right)
-        width = min(len(before), len(after))
-        if before[:width] != after[:width]:
+        first, second = completed_steps(left), completed_steps(right)
+        width = min(len(first), len(second))
+        if first[:width] != second[:width]:
             return "behavior-mismatch"
         return "unsupported"
     if {a, b} & {"unsupported", "blocked", "output-limit", "event-limit"}:

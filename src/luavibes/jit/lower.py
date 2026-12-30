@@ -103,7 +103,8 @@ class Lowerer(RegisterBuilder[JitPrototype]):
         base = step.a - 3
         stop = gate.pc
         tail = self.code[stop - 1]
-        if tail.name in ("CALL", "CALLM") and tail.a == base and tail.b == 4:
+        called = tail.name in ("CALL", "CALLM") and tail.a == base and tail.b == 4
+        if called:
             stop -= 1
         for at in range(stop - 1, max(-1, stop - 65), -1):
             op = self.code[at]
@@ -111,7 +112,7 @@ class Lowerer(RegisterBuilder[JitPrototype]):
                 local = op.name == "MOV"
                 if not local or op.d < base:
                     self.p.jit_iterator_inputs.append(
-                        IteratorInput(self.pcmap[at], local, op.d, specialized)
+                        IteratorInput(self.pcmap[at], local, op.d, specialized, called)
                     )
                 return
             if (

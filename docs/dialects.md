@@ -95,6 +95,8 @@ LuaVibes models the physical order of string fields in little-endian LuaJIT 2.0 
 
 The parser grows a table as it reads fields. The dump reader knows the field count and allocates space up front. Even an exact recompile can therefore change what `next(t)` sees when the recovered text runs directly. For a fully literal string-keyed template, LuaVibes also models the reader's insertion order. When it detects local iteration through `pairs`, `next` or a generic loop, it targets the loaded order. Use `--jit-live-tables` for iteration outside the current function. A `template-iteration` diagnostic marks a difference between the two targets. A source spelling that preserves iteration can receive a structural grade.
 
+If no matching literal field order is found, a supported record can use keys such as `[("name" .. "")]`. This generated expression keeps the key bytes intact. It makes the compiler allocate the hash part before inserting the fields in the order used by the reader. LuaVibes identifies these generated concatenations in the diagnostic. It retains the literal form if the transformation would exceed its slot or constant budget.
+
 This model covers string records of up to 256 fields. Mixed numeric keys, erased nil fields, unknown runtime keys and other writer versions can remain ambiguous. The [verification report](recovery.md#compiler-selection) lists every compiler attempt, including unavailable builds.
 
 ## Numeric values and global names

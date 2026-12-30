@@ -17,7 +17,7 @@ from ..patterns.signatures import profile
 from .ast import Expr, Statement, render
 from .expressions import recover_values
 from .hints import NameHint, suggestions, surviving_slots
-from .iterators import iterator_aliases, restore_initializers
+from .iterators import iterator_aliases, restore_initializers, stripped_iterators
 from .jit_borders import preserve_iterated_hashes, preserve_sparse_tables, trimmed_open_lists
 from .jit_layout import ERASED_VALUE
 from .jit_order import LegacyOrder, physical_order
@@ -26,7 +26,7 @@ from .names import ChunkNames, Names
 from .result import Diagnostic, LineMap, Origin, Reconstruction, make_map, native
 from .scopes import (
     capture_attributes,
-    declared_while_captures,
+    declared_loop_captures,
     jit_skips,
     local_captures,
     ordered_fields,
@@ -1070,7 +1070,8 @@ def _reconstruct(
         ):
             names.regs[p.params] = names.params[p.params] = names.allocate("arg")
         aliases = {}
-        if iterator_globals:
+        specialized_iterators: set[int] = set()
+        if original.is_jit:
             blocked = bound_names | nested_globals.get(path, set())
             accesses = iterator_globals.get(path, {})
             aliases = iterator_aliases(
@@ -1086,11 +1087,20 @@ def _reconstruct(
                 },
                 blocked | accesses.keys(),
             )
+            specialized_iterators = stripped_iterators(
+                p,
+                ssa,
+                names,
+                blocked | accesses.keys(),
+                set(aliases) | {reg for fn, reg in excluded if fn == path},
+            )
         proposals = (
             {
                 reg: hint
                 for reg, hint in suggestions(p, ssa).items()
-                if (path, reg) not in excluded and reg not in aliases
+                if (path, reg) not in excluded
+                and reg not in aliases
+                and reg not in specialized_iterators
             }
             if infer_names
             else {}
@@ -1118,7 +1128,7 @@ def _reconstruct(
                 inherited | names.declaration_order if infer_names else None,
             ),
             compiler_profile,
-            while_captures=path not in boxed_loops,
+            infer_loop_captures=path not in boxed_loops,
         )
         lift.outer_names = occupied
         if legacy_order and p.templates:
@@ -1304,6 +1314,25 @@ def _reconstruct(
             if flag and not lift.compact:
                 lines.append(f"local {flag}")
             lines.extend(_declarations(items, lift, bool(struct.labels)))
+        if specialized_iterators:
+            used = {
+                name
+                for item in items
+                for stmt in item.walk()
+                for name in _references((*stmt.lhs, *stmt.rhs))
+            }
+            for reg in sorted(specialized_iterators):
+                label = names.regs[reg]
+                if label in used:
+                    issues.append(
+                        Diagnostic(
+                            "iterator-spelling",
+                            f"used {label} to preserve LuaJIT iterator specialization. "
+                            "The original binding name is unavailable",
+                            path,
+                            severity="info",
+                        )
+                    )
         for reg, (pc, name) in aliases.items():
             if not any(
                 s.kind == "assign"
@@ -1331,13 +1360,26 @@ def _reconstruct(
                     )
                 )
         if source_order := lift.folder.legacy_order:
+            source_order.restore_insertions(items)
             for site in sorted(source_order.iteration_sites):
-                message = (
-                    "targeted loaded LuaJIT iteration order. Recompiling can change the dump"
-                    if site in source_order.live_sites
-                    else "the table reader can change key iteration order. Use --jit-live-tables "
-                    "when running the source directly"
-                )
+                if site in source_order.insertions:
+                    message = (
+                        "used computed keys to insert literal fields in loaded LuaJIT order. "
+                        "The empty string concatenations are generated"
+                    )
+                elif site in source_order.live_sites:
+                    message = (
+                        "targeted loaded LuaJIT iteration order. Recompiling can change the dump"
+                    )
+                elif site in source_order.unmatched_live_sites:
+                    message = (
+                        "could not reproduce loaded LuaJIT iteration order as a literal constructor"
+                    )
+                else:
+                    message = (
+                        "the table reader can change key iteration order. Use --jit-live-tables "
+                        "when running the source directly"
+                    )
                 issues.append(
                     Diagnostic("template-iteration", message, path, native(p, site) + 1, "info")
                 )
@@ -1424,7 +1466,7 @@ def _reconstruct(
                     "info",
                 )
             )
-        if names.loop_captures and not declared_while_captures(items, lift):
+        if names.loop_captures and not declared_loop_captures(items, lift):
             # Hoisting would share a mutable upvalue between iterations.
             # Re-render with fresh cells when lexical placement fails.
             boxed_loops.add(path)

@@ -171,7 +171,10 @@ def _references(f: Record, version: str) -> Iterator[Record]:
                 if field == "reads" and k in r.get("close_reads", ()):
                     yield ref(role, f"{kind}{k}", may_close=True)
                 elif field == "writes" and (edge := r.get("write_edge")) and k in edge["registers"]:
-                    yield ref(role, f"R{k}", condition=edge["kind"], successor_pc=edge["target"])
+                    write = ref(role, f"R{k}", condition=edge["kind"], successor_pc=edge["target"])
+                    if k in r.get("scratch_writes", ()):
+                        write["scratch"] = True
+                    yield write
                 elif field == "writes" and k in r.get("write_edge", {}).get("integer_on_skip", ()):
                     yield ref(role, f"R{k}", condition="integer-or-fallthrough")
                 elif field == "writes" and r["name"] == "ISNEXT":

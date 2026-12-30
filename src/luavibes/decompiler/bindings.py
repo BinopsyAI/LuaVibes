@@ -518,13 +518,15 @@ def closed_intervals(
     excluded: set[int],
     params: int,
     *,
-    while_captures: bool,
+    infer_loop_captures: bool,
+    terminal_captures: bool,
 ) -> set[int]:
     """Separate consecutive lifetimes bounded by a capture and a complete close."""
     cfg = ssa.cfg
     # A loop may update the same cell on every iteration. It must not
     # repeat the declaration: that would require a fresh cell each time.
     repeating = loop_depth(ssa)
+    terminal_captures = terminal_captures and not any(repeating)
     # A for loop gives its body a fresh lexical scope on every trip.
     # An initialization in the first block and a close immediately before
     # the latch can belong to that scope even in a stripped chunk.
@@ -553,7 +555,7 @@ def closed_intervals(
                     and (previous.name == "CLOSE" or previous.target == op.pc)
                 ):
                     loop_locals[op.pc - 1] = head, first + count
-            elif while_captures and op.name == "CLOSE" and op.pc + 1 < len(cfg.code):
+            elif infer_loop_captures and op.name == "CLOSE" and op.pc + 1 < len(cfg.code):
                 back = cfg.code[op.pc + 1]
                 if back.name == "JMP" and back.target is not None and back.target < op.pc:
                     while_closes[op.pc] = back.target
@@ -568,32 +570,55 @@ def closed_intervals(
         # entire suffix from A upward, including unmentioned slots.
         # Never extend a binding past the first such boundary.
         ends = _close_boundaries(cfg.code, closes, reg)
-        if not ends or len(names.scopes) + len(names.regs) + len(ends) > 145:
+        if not ends:
+            continue
+        terminal_tail = terminal_captures and len(ends) > 1 and sites[-1] > ends[-1]
+        if len(names.scopes) + len(names.regs) + len(ends) > 145:
             continue
         groups: dict[int, tuple[int, set[Value]]] = {}
+        checked_loops: set[int] = set()
         for pc in sites:
             at = bisect_left(ends, pc)
-            if at == len(ends) or cfg.code[pc].a == reg:
+            terminal = at == len(ends)
+            if cfg.code[pc].a == reg:
                 break
-            end = ends[at]
+            if terminal:
+                end = cfg.blocks[cfg.owner[pc]].stop
+                # A Lua 5.1 return closes live captures implicitly.
+                # Keep this final definition and all its uses in one block.
+                if not terminal_tail or cfg.code[end - 1].name != "RETURN":
+                    break
+            else:
+                end = ends[at]
             if end in groups:
+                if terminal_tail and ssa.reads[pc].get(reg) not in groups[end][1]:
+                    break
                 continue
             value = ssa.reads[pc].get(reg)
             if not value or not value[1]:
                 break
             start = ssa.lifetimes[value][0]
-            if repeating[start] or repeating[end]:
+            if repeating[start] or (not terminal and repeating[end]):
                 loop_body = loop_locals.get(end)
                 if loop_body:
-                    if cfg.owner[start] != loop_body[0] or reg < loop_body[1]:
+                    if reg < loop_body[1]:
                         break
-                elif (
-                    (loop_head := while_closes.get(end)) is None
-                    or not cfg.dominates(loop_head, cfg.owner[start])
-                    or not cfg.dominates(cfg.owner[start], cfg.owner[end])
-                    or not cfg.dominates(cfg.owner[start], cfg.owner[pc])
-                ):
-                    break
+                    head_pc = loop_body[0]
+                else:
+                    head_pc = while_closes.get(end, -1)
+                if not loop_body or cfg.owner[start] != head_pc:
+                    # A trailing guard can skip the declaration and its
+                    # CLOSE together. The emitted declaration must stay
+                    # in that arm, inside the matching loop.
+                    if (
+                        not infer_loop_captures
+                        or head_pc < 0
+                        or not cfg.dominates(head_pc, cfg.owner[start])
+                        or not cfg.dominates(cfg.owner[start], cfg.owner[end])
+                        or not cfg.dominates(cfg.owner[start], cfg.owner[pc])
+                    ):
+                        break
+                    checked_loops.add(end)
             elif cfg.owner[start] != cfg.owner[pc]:
                 break
             if (
@@ -625,7 +650,11 @@ def closed_intervals(
                 )
             ):
                 break
-            values = _interval_values(ssa, start, end, reg)
+            values = (
+                {row[reg] for row in ssa.writes[start:end] if reg in row}
+                if terminal
+                else _interval_values(ssa, start, end, reg)
+            )
             if not values:
                 break
             # Neither a regular read nor a phi edge may carry this
@@ -638,13 +667,15 @@ def closed_intervals(
                 break
             groups[end] = start, values
         else:
+            if terminal_tail and len(names.scopes) + len(names.regs) + len(groups) > 145:
+                continue
             labels = set()
             for end, (start, values) in groups.items():
                 label = names.allocate(f"captured_{reg}")
                 for value in values:
                     names.values[value] = label
                 names.scopes[label] = start + 1, end
-                if end in while_closes and (repeating[start] or repeating[end]):
+                if end in checked_loops:
                     names.loop_captures[label] = start, end
                 labels.add(label)
             slots[reg] = labels

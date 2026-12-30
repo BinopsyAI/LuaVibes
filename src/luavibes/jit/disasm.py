@@ -145,6 +145,14 @@ def _records(p: JitPrototype, chunk: Chunk) -> Iterator[tuple[Op, dict[str, Any]
             scratch = (row["scratch_register"], *scratch)
         if scratch:
             row["scratch_writes"] = scratch
+        if row["flow"] == "iterator":
+            fast = set(range(i.a - 1, i.a + 2)).intersection(row["writes"])
+            if "generic_pc" in row:
+                # The generic call can also write the visible results and its
+                # frame arguments, including the fast scratch on single-slot VMs.
+                args = i.a + 1 + int(bool(chunk.header.dump_flags & FR2))
+                fast.difference_update(range(i.a, i.a + i.b - 1), (args, args + 1))
+            row["write_edge"]["registers"] = tuple(sorted(fast))
         yield i, row
 
 

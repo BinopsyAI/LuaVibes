@@ -1,4 +1,4 @@
-"""Keep mutable captures private to each trip through a Lua 5.1 while loop."""
+"""Keep mutable captures private to each trip through a Lua 5.1 loop."""
 
 import pytest
 from check_patterns import runtime
@@ -8,7 +8,7 @@ from validate import execute
 from luavibes import compare_chunks, reconstruct
 
 
-@pytest.fixture(params=["5.1.5", "lnum32", "lnum64"])
+@pytest.fixture(params=["5.1.5", "lnum32", "lnum64", "lnum32-float"])
 def compiler(request: pytest.FixtureRequest) -> Compiler:
     version = request.param
     compiler = Compiler("lnum" if version.startswith("lnum") else "target", version, "strip")
@@ -17,6 +17,43 @@ def compiler(request: pytest.FixtureRequest) -> Compiler:
     except OSError:
         pytest.skip("optional compiler unavailable")
     return compiler
+
+
+@pytest.mark.parametrize("head", ["for k, v in ipairs(items)", "for k = 1, 4"])
+@pytest.mark.parametrize("also_capture_key", [True, False])
+def test_guarded_callbacks_share_one_iteration_only(
+    compiler: Compiler, head: str, also_capture_key: bool
+) -> None:
+    source = f"""
+    return function(items, store, read)
+      {head} do
+        if k ~= 2 then
+          local a = read(k)
+          local b = read(a)
+          store(function() return a+b{", k" if also_capture_key else ""} end,
+                function(n) a=a+n; return a end)
+        end
+      end
+    end"""
+    original = compiler.compile(source)
+    result = reconstruct(original, strict=True)
+    assert not result.generated_functions
+    assert compare_chunks(original, compiler.compile(result.source)).status == "exact"
+    program = """
+    local readers, writers = {}, {}
+    local function store(get, update)
+      readers[#readers+1], writers[#writers+1] = get, update
+    end
+    run({true,true,true,true}, store, function(v) return v*2 end)
+    assert(#readers==3 and #writers==3)
+    assert(writers[1](5)==7 and writers[3](1)==9)
+    local a, key = readers[1]()
+    assert(a==11 and readers[2]()==18 and readers[3]()==25)
+    """
+    program += "assert(key==1)" if also_capture_key else "assert(key==nil)"
+    for body in source, result.source:
+        harness = "local run=(function()\n" + body + "\nend)()\n" + program
+        assert execute(runtime(compiler), harness.encode()) == (b"", b"")
 
 
 @pytest.mark.parametrize("condition", ("true", "x", "n < x"))

@@ -47,6 +47,7 @@ class IteratorInput:
     instack: bool
     index: int
     specialized: bool
+    called: bool = False
 
 
 @dataclass(slots=True)

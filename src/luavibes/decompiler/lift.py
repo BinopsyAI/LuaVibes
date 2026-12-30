@@ -35,7 +35,7 @@ class Lifter:
         child: ChildEmitter,
         compiler_profile: str | None,
         *,
-        while_captures: bool,
+        infer_loop_captures: bool,
     ):
         self.p = p
         self.ssa = ssa
@@ -243,6 +243,7 @@ class Lifter:
                     )
                 )
             if version >= "5.1" and not p.stack_version and variant != "luau-ir":
+                puc51 = version == "5.1" and (variant == "standard" or variant.startswith("lnum"))
                 separate.update(
                     bindings.closed_intervals(
                         ssa,
@@ -251,9 +252,8 @@ class Lifter:
                         capture_names,
                         separate,
                         p.params,
-                        while_captures=while_captures
-                        and version == "5.1"
-                        and (variant == "standard" or variant.startswith("lnum")),
+                        infer_loop_captures=infer_loop_captures and puc51,
+                        terminal_captures=puc51,
                     )
                 )
         self.repeat_resources: dict[int, str] = {}

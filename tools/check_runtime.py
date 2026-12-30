@@ -291,10 +291,10 @@ def evaluate(
             else:
                 rounds.append(execute_pairs(pair.profile, block))
         for index, pairs in enumerate(zip(*rounds, strict=True), start):
-            result = dict(index=index, **assessment(list(pairs)))
+            record = dict(index=index, **assessment(list(pairs)))
             if follow := vectors[index].get("invoke"):
-                result["invocations"] = len(follow)
-            results.append(result)
+                record["invocations"] = len(follow)
+            results.append(record)
     totals = Counter(r["grade"] for r in results)
     grade = (
         "behavior-mismatch"

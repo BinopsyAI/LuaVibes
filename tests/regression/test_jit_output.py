@@ -26,6 +26,7 @@ from luavibes import (
     reconstruct,
     references,
 )
+from luavibes.chunk import Chunk
 from luavibes.inspection.references import call_graph, call_text, reference_text
 from luavibes.inspection.selection import function_text
 from luavibes.jit.lower import lower
@@ -123,7 +124,8 @@ def test_iterator_register_effects(jit: Compiler, bind: str) -> None:
     assert step["specialized_target"] == loop["target"]
     assert step["exhausted_pc"] == pc + 2
     assert step["generic_pc"] == pc + 1
-    assert step["write_edge"] == dict(kind="next-key", target=loop["target"], registers=(base - 1,))
+    fast_only = (base - 1, base + 1) if bind == "k" and gap else (base - 1,)
+    assert step["write_edge"] == dict(kind="next-key", target=loop["target"], registers=fast_only)
     assert loop["write_edge"] == dict(kind="taken", target=loop["target"], registers=(base - 1,))
     assert (
         next(r for r in refs if r["pc"] == first["pc"] and r["role"] == "write")["condition"]
@@ -686,3 +688,110 @@ print(pick({have=true, item=false, other=alt}))
 print(pick({have=false, item=true, other=alt}))
 """
     check_output(jit, source)
+
+
+def test_single_result_iterator_fast_write_edges(jit: Compiler) -> None:
+    chunk = jit.compile("return function(t) for key in pairs(t) do observe(key) end end")
+    original = listing(chunk)["functions"][1]["instructions"]
+    gate = next(row for row in original if row["name"] == "ISNEXT")
+    step = next(row for row in original if row["name"] == "ITERN")
+    scratch = f"R{step['a'] + 1}"
+    xrefs = references(chunk)["functions"][1]["references"]
+    write = next(
+        row
+        for row in xrefs
+        if row["op"] == "ITERN" and row["role"] == "write" and row["target"] == scratch
+    )
+    assert write["scratch"]
+    assert write.get("condition") == ("next-key" if chunk.header.dump_flags & FR2 else None)
+
+    # This modified self-authored dump is used only for static inspection.
+    # Without ISNEXT, ITERN has no generic fallback edge.
+    chunk.main.children[0].code[gate["pc"] - 1] = gate["word"] & ~255 | NAMES[chunk.version].index(
+        "JMP"
+    )
+    rows = listing(chunk)["functions"][1]["instructions"]
+    fast = next(row for row in rows if row["name"] == "ITERN")
+    assert "generic_pc" not in fast
+    assert set(fast["write_edge"]["registers"]) == {fast["a"] - 1, fast["a"], fast["a"] + 1}
+    xrefs = references(chunk)["functions"][1]["references"]
+    writes = [row for row in xrefs if row["op"] == "ITERN" and row["role"] == "write"]
+    assert all(row["condition"] == "next-key" for row in writes)
+
+
+def test_stripped_iterator_spellings(jit: Compiler) -> None:
+    def iterator_steps(chunk: Chunk) -> list[str]:
+        return [
+            op["name"]
+            for frame in listing(chunk)["functions"]
+            for op in frame["instructions"]
+            if op["name"] in ("ITERN", "ITERC")
+        ]
+
+    mixed = """return function(pairs,t)
+        local plain=pairs
+        for k,v in pairs(t) do observe(k,v) end
+        for k,v in plain(t) do observe(k,v) end
+    end"""
+    inherited = """return function(next)
+        return function()
+            return function(t) for k,v in next,t do observe(k,v) end end
+        end
+    end"""
+    field = """local pairs=registry.pairs
+    return function(t) for k,v in pairs(t) do observe(k,v) end end"""
+    sibling = """local saved=function() return pairs end
+    local pairs=pairs
+    return saved,function(t) for k,v in pairs(t) do observe(k,v) end end"""
+    generic = """return function(iter,t)
+        for k,v in iter,t do observe(k,v) end
+    end"""
+    shadowed = """local saved=function() return pairs,next end
+    local pairs=pairs
+    return saved,function(t) for k,v in pairs(t) do observe(k,v) end end"""
+    sources = [mixed, inherited, field, sibling, generic, shadowed]
+    original = [jit.compile(src) for src in sources]
+    result = [reconstruct(c, strict=True) for c in original]
+    rebuilt = [jit.compile(r.source) for r in result]
+
+    for a, b, recovered in zip(original[:-1], rebuilt[:-1], result[:-1], strict=True):
+        assert compare_chunks(a, b).status == "exact"
+        assert iterator_steps(a) == iterator_steps(b)
+        assert recovered.source_map is not None
+        native = {
+            f["path"]: {i["pc"]: i["name"] for i in f["instructions"]}
+            for f in listing(a)["functions"]
+        }
+        anchors = [line for line in recovered.source_map["lines"] if line["kind"] == "forin"]
+        lines = [
+            n
+            for n, text in enumerate(recovered.source.splitlines(), 1)
+            if text.lstrip().startswith("for ")
+        ]
+        assert [row["generated_line"] for row in anchors] == lines
+        assert all(native[row["function"]][row["pc"]] in ("ISNEXT", "JMP") for row in anchors)
+
+    assert iterator_steps(rebuilt[0]) == ["ITERN", "ITERC"]
+    assert iterator_steps(rebuilt[4]) == ["ITERC"]
+    assert iterator_steps(original[-1]) == ["ITERN"]
+    assert iterator_steps(rebuilt[-1]) == ["ITERC"]
+    assert "return pairs, next" in result[-1].source
+    for recovered in result[:4]:
+        assert any(d.code == "iterator-spelling" for d in recovered.diagnostics)
+    for recovered in result[4:]:
+        assert all(d.code != "iterator-spelling" for d in recovered.diagnostics)
+
+    for generator in ("pairs", "adapter"):
+        for src in (mixed, result[0].source):
+            harness = f"""
+local seen={{}}
+local function observe(k,v) seen[#seen+1]=10*k+v end
+local run=(function()
+{src}
+end)()
+local function step(t,k) return next(t,k) end
+local function adapter(t) return step,t,nil end
+run({generator},{{1,2}})
+assert(#seen==4 and seen[1]==11 and seen[2]==22 and seen[3]==11 and seen[4]==22)
+"""
+            assert execute(runtime(jit), harness.encode()) == (b"", b"")

@@ -7,13 +7,14 @@ dynamic reservations. Model only string keys and keep runtime stores in order.
 
 from __future__ import annotations
 
+from collections import defaultdict
 from dataclasses import replace
 
 from ..analysis import SSA, Value
 from ..chunk.prototype import Chunk, Prototype
 from ..jit.reader import JitPrototype, Table
 from ..literals import literal
-from .ast import Expr
+from .ast import Expr, Statement
 
 _MASK = (1 << 32) - 1
 _MAX_KEYS = 256
@@ -179,30 +180,49 @@ def _iterated_tables(p: Prototype, ssa: SSA) -> set[Value]:
         for phi in group.values()
     }
     iterators: set[Value] = set()
-    for op in ssa.cfg.code:
+    calls: list[tuple[Value, Value]] = []
+    states: dict[Value, tuple[Value, ...]] = {}
+    code = ssa.cfg.code
+    for op in code:
         reads, writes = ssa.reads[op.pc], ssa.writes[op.pc]
         if (
             op.name == "GETGLOBAL"
+            and op.a in writes
             and op.bx < len(p.constants)
             and p.constants[op.bx] in (b"pairs", b"next")
         ):
-            if op.a in writes:
-                iterators.add(writes[op.a])
+            iterators.add(writes[op.a])
         elif op.name == "MOVE" and op.a in writes and op.b in reads:
             sources[writes[op.a]] = (reads[op.b],)
-            if reads[op.b] in iterators:
-                iterators.add(writes[op.a])
+        elif op.name == "JMP" and op.pc and (test := code[op.pc - 1]).test_copy:
+            # A successful LuaJIT TESTSET copies on the following jump.
+            if test.a in writes and test.b in reads:
+                sources[writes[test.a]] = (reads[test.b],)
         elif op.name == "TFORLOOP" and op.a + 1 in reads:
             pending.append(reads[op.a + 1])
         elif op.name in ("CALL", "TAILCALL"):
             arg = reads.get(op.a + 1 + p.call_gap)
             if arg is None:
                 continue
-            if op.a in reads and reads[op.a] in iterators:
-                pending.append(arg)
+            if op.a in reads:
+                calls.append((reads[op.a], arg))
             if op.c == 4 and op.a + 1 in writes:
                 # An iterator factory provides the state as its second result.
-                sources[writes[op.a + 1]] = (arg,)
+                states[writes[op.a + 1]] = (arg,)
+    # Propagate iterator identity through aliases and joins. Keep factory
+    # results out of this graph: their contents are only relevant as state.
+    aliases: dict[Value, list[Value]] = defaultdict(list)
+    for dest, inputs in sources.items():
+        for value in inputs:
+            aliases[value].append(dest)
+    queue = list(iterators)
+    while queue:
+        for alias in aliases.get(queue.pop(), ()):
+            if alias not in iterators:
+                iterators.add(alias)
+                queue.append(alias)
+    pending.extend(arg for callee, arg in calls if callee in iterators)
+    sources.update(states)
     seen: set[Value] = set()
     while pending:
         entry = pending.pop()
@@ -222,6 +242,8 @@ class LegacyOrder:
         self.iterated = _iterated_tables(p, ssa)
         self.iteration_sites: set[int] = set()
         self.live_sites: set[int] = set()
+        self.unmatched_live_sites: set[int] = set()
+        self.insertions: set[int] = set()
         self.templates: dict[int, list[bytes]] = {}
         self.reserved: dict[int, set[bytes]] = {}
         self.stores: set[int] = set()
@@ -370,6 +392,7 @@ class LegacyOrder:
         constants = [positions[i] for i, key in enumerate(keys) if key not in reserved]
         if -1 in constants:
             return table
+        live_order = None
         if len(constants) == len(inputs):
             # The reader allocates the full hash part and inserts the wire
             # pairs in order. The parser grows its table as it reads fields.
@@ -384,8 +407,11 @@ class LegacyOrder:
                 if self.live or (owner is not None and owner in self.iterated):
                     # Keep executable order when iteration is locally visible.
                     # A consumer outside this frame can also request it.
-                    constants = loaded
-                    self.live_sites.add(pc)
+                    live_order = _match(inputs, loaded)
+                    if live_order is None:
+                        self.unmatched_live_sites.add(pc)
+                    else:
+                        self.live_sites.add(pc)
         saved = (
             [
                 reserved_positions[key] if key in reserved else positions[i]
@@ -394,9 +420,63 @@ class LegacyOrder:
             if reserved
             else None
         )
-        order = _match(inputs, constants, saved)
+        order = live_order if live_order is not None else _match(inputs, constants, saved)
         if order is None or order == list(range(len(inputs))):
             return table
         if pc not in self.live_sites:
             self.changed.add(pc)
         return replace(table, args=tuple(table.args[i] for i in order))
+
+    def restore_insertions(self, items: list[Statement]) -> None:
+        """Replay the loader's writes when growing a literal cannot model them."""
+        if not self.unmatched_live_sites:
+            return
+        # A computed string key needs two scratch slots and can move
+        # both keys and values from a template to the constant pools.
+        fields = sum(map(len, self.p.templates.values()))
+        if (
+            self.p.stack + 2 >= 250
+            or len(self.p.constants) + len(self.p.jit_gc_slots) + 2 * fields + 1 >= 1 << 16
+        ):
+            return
+        for item in items:
+            for stmt in item.walk():
+                rhs = []
+                for expr in stmt.rhs:
+                    for node in expr.walk():
+                        if node.kind != "table" or node.pc not in self.unmatched_live_sites:
+                            continue
+                        table = self._insertions(node)
+                        if table is not None:
+                            expr = expr.substitute(node, table)
+                            self.insertions.add(node.pc)
+                            self.changed.discard(node.pc)
+                    rhs.append(expr)
+                stmt.rhs = tuple(rhs)
+
+    def _insertions(self, node: Expr) -> Expr | None:
+        keys = self.templates[node.pc]
+        if len(keys) != len(node.args):
+            return None
+        values = {}
+        for field in node.args:
+            if (
+                field.kind != "pair"
+                or field.pc >= 0
+                or field.args[-1].kind != "literal"
+                or (not field.text and field.args[0].kind != "literal")
+            ):
+                return None
+            key = f'"{field.text}"' if field.text else field.args[0].text
+            values[key] = field.args[-1]
+        order = [literal(k, "5.1") for k in keys]
+        if values.keys() != set(order):
+            return None
+        # Concatenating two strings preserves the key bytes and emits
+        # TNEW plus ordered TSETV writes at the full hash capacity.
+        empty = Expr("literal", '""')
+        fields = []
+        for key in order:
+            index = Expr("concat", args=(Expr("literal", key), empty))
+            fields.append(Expr("pair", args=(index, values[key])))
+        return replace(node, args=tuple(fields))
