@@ -172,6 +172,8 @@ For LuaJIT 2.1 choose `luajit-2024-01-fr1`, `luajit-2024-01-fr2`, `luajit-beta3-
 
 `--line-events` makes a separate copy with one-based native program counters as debug lines. LuaVibes verifies the executable fields again, records line events only for the selected frame, and counts events only when every uninstrumented original run finished successfully and the observation digests agree. Errors and opaque exports never contribute to this count. The JSON includes the original instruction offsets, opcode names, available LuaJIT table layout details and [source-map anchors](recovery.md#reading-a-source-map).
 
+The VM charges line hooks to the same instruction budget as the program. If a full trace hits that limit after the ordinary runs agreed, the runner tries two separate copies, each marking half the function. The limit stays the same for every copy. Each window retains absolute instruction numbers. The report records the full timeout in `full_status` and shows the range, digest and acceptance of each retry in `windows`. Only results that agree with every uninstrumented original run can contribute PCs. The behavior grade comes from the ordinary runs.
+
 Line hooks provide a lower bound on execution. A test and its following jump can produce a single event. Missing events do not prove that an instruction was unreachable. An executed line in one function says nothing about a child that was never called.
 
 ## Checking the runner

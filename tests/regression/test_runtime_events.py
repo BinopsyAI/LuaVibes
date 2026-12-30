@@ -88,6 +88,38 @@ def test_line_replay_must_preserve_all_original_results(
         assert row["opcode"] == op["name"] and row["line_event"] == (row["pc"] == 1)
 
 
+def test_only_matching_windows_supply_trace_evidence(
+    fixtures: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    raw = (fixtures / "dialects/luajit-v2.1-strip.luac").read_bytes()
+    pair = prepare(raw, "0_1", allow_captures=True)
+    code = load(pair.original).main.code
+    end = len(code)
+    assert end > 2
+    runs = iter(
+        [
+            b"pc|2|limit",
+            b"pc|1|ok|0:|0:",
+            f"pc|{end}|ok|1:n|0:".encode(),
+        ]
+    )
+
+    def simulate(profile: str, packets: list[bytes]) -> list[Reply]:
+        assert len(packets) == 1
+        return [Reply(0, next(runs))]
+
+    monkeypatch.setattr(runtime_coverage, "run_guest", simulate)
+    record = dict(status="ok", sha256=fingerprint(Reply(0, b"ok|0:|0:")))
+    result = dict(libraries=False, vectors=[dict(index=0, original=[record, record])])
+    vector = dict(args=[], captures=[None] * pair.capture_count, calls=1)
+    report = line_report(load(raw), "0_1", pair, [vector], result)
+    trial = report["trials"][0]
+    assert trial["full_status"] == "timeout"
+    assert trial["accepted"] and trial["pcs"] == [1] and report["observed"] == 1
+    assert [part["accepted"] for part in trial["windows"]] == [True, False]
+    assert len({part["marked_sha256"] for part in trial["windows"]}) == 2
+
+
 if os.environ.get("LUAVIBES_TEST_KVM") == "1":
     from check_runtime import evaluate
     from runtime_engines import compiler_path

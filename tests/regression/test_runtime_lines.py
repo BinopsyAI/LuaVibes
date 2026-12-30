@@ -55,6 +55,37 @@ def _startup(b: bytes) -> str:
     return f"local target = assert((loadstring or load)({literal}))\n"
 
 
+def test_window_retains_absolute_pc_numbers(compiler: Compiler) -> None:
+    # Cross the short-delta and single-byte line table boundaries.
+    source = "return function(x)\n" + "x=x+1\n" * 310 + "return x end"
+    original = extract_function(compiler.dump(source), "main.0")
+    marked = with_pc_lines(original, window=(153, 281))
+    before, after = load(original), load(marked)
+    assert compare_chunks(before, after).status == "exact"
+    assert after.main.lines == [
+        pc if 153 <= pc <= 281 else 0 for pc in range(1, len(before.main.code) + 1)
+    ]
+    script = (
+        _startup(marked)
+        + """
+    local observed = 0
+    debug.sethook(function(_,line)
+      if line and line > 0 and debug.getinfo(2,"f").func == target then
+        assert(153 <= line and line <= 281)
+        observed = observed + 1
+      end
+    end, "l")
+    local value = target(5)
+    debug.sethook()
+    assert(value == 315 and observed > 0)
+    """
+    )
+    assert execute(runtime(compiler), script.encode()) == (b"", b"")
+    for window in [(0, 1), (3, 2), (1, len(before.main.code) + 1), (True, 1)]:
+        with pytest.raises(ValueError, match="PC window"):
+            with_pc_lines(original, window=window)
+
+
 def test_native_line_events(compiler: Compiler) -> None:
     data = extract_function(compiler.dump(SYNTHETIC), "main.0", allow_captures=True)
     before = load(data)

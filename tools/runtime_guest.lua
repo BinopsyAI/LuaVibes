@@ -491,7 +491,10 @@ end
 local seen, target = {}, nil
 local function line_event(event, line)
   if event=="count" then limit() end
-  if event=="line" and type(line)=="number" and line>0 and debug.getinfo(2,"f").func==target then
+  -- This hook receives only line and count events. A stripped
+  -- descendant can have no current line. Keep the per-line cost low
+  -- because the interpreter charges the hook to the same budget.
+  if line and line>0 and debug.getinfo(2,"f").func==target then
     seen[line]=true
   end
 end

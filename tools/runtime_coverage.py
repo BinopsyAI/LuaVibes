@@ -11,9 +11,9 @@ import re
 from collections.abc import Iterator
 from typing import Any
 
-from runtime_compare import Pair, fingerprint, packet
+from runtime_compare import Pair, fingerprint, outcome, packet
 from runtime_lines import with_pc_lines
-from runtime_vm import MAX_BATCH, MAX_INPUT, Reply, run_guest
+from runtime_vm import MAX_BATCH, MAX_INPUT, MAX_PACKET, Reply, run_guest
 
 from luavibes import listing, reconstruct
 from luavibes.chunk import Chunk
@@ -66,13 +66,14 @@ def line_report(
         if line["function"] == target and line["pc"] is not None:
             anchors.setdefault(line["pc"], []).append(line["generated_line"])
 
-    def replies() -> Iterator[Reply]:
+    def replies(body: bytes, indices: list[int]) -> Iterator[Reply]:
         batch: list[bytes] = []
         size = 0
-        for item in vectors:
+        for index in indices:
+            item = vectors[index]
             data = packet(
                 "M" if pair.module else "B",
-                marked,
+                body,
                 item["args"],
                 captures=item["captures"],
                 repeats=item["calls"],
@@ -81,6 +82,8 @@ def line_report(
                 invoke=item.get("invoke", ()),
                 wide=pair.capture_table,
             )
+            if body is marked:
+                sizes.append(len(data))
             data = (b"N" if pair.module else b"I") + data[1:]
             if len(batch) >= MAX_BATCH or size + len(data) > MAX_INPUT:
                 yield from run_guest(pair.profile, batch)
@@ -91,9 +94,12 @@ def line_report(
         if batch:
             yield from run_guest(pair.profile, batch)
 
-    observed: set[int] = set()
-    trials = []
-    for r, baseline in zip(replies(), result["vectors"], strict=True):
+    sizes: list[int] = []
+    trials: list[dict[str, Any]] = []
+    limited: list[int] = []
+    for r, baseline in zip(
+        replies(marked, list(range(len(vectors)))), result["vectors"], strict=True
+    ):
         hits, regular = events(r, len(code))
         # Do not include a trace when the instrumented result differs
         # from even one of the unmodified original executions.
@@ -101,11 +107,53 @@ def line_report(
             v["status"] == "ok" and v["sha256"] == fingerprint(regular)
             for v in baseline["original"]
         )
-        if accepted:
-            observed.update(hits)
+        if (
+            regular.status == 0
+            and regular.output == b"limit"
+            and len(code) > 1
+            and baseline["original"]
+            and all(v["status"] == "ok" for v in baseline["original"])
+            and len({v["sha256"] for v in baseline["original"]}) == 1
+        ):
+            limited.append(len(trials))
         trials.append(
             dict(index=baseline["index"], accepted=accepted, pcs=hits if accepted else [])
         )
+    if limited:
+        # Hook work is charged to the instruction limit. Two independent
+        # runs can observe smaller windows without increasing that limit.
+        # Never use the partial trace of a stopped run.
+        for i in limited:
+            trials[i]["full_status"] = "timeout"
+            trials[i]["windows"] = []
+        mid = (len(code) + 1) // 2
+        for lo, hi in ((1, mid), (mid + 1, len(code))):
+            piece = with_pc_lines(pair.original, window=(lo, hi))
+            delta = len(piece) + len(str(len(piece))) - len(marked) - len(str(len(marked)))
+            indices = [i for i in limited if sizes[i] + delta <= MAX_PACKET]
+            digest = hashlib.sha256(piece).hexdigest()
+            for i, reply in zip(indices, replies(piece, indices), strict=True):
+                hits, regular = events(reply, len(code))
+                if any(not lo <= pc <= hi for pc in hits):
+                    raise ValueError("line event outside trace window")
+                accepted = (
+                    outcome(regular) == "ok"
+                    and fingerprint(regular) == result["vectors"][i]["original"][0]["sha256"]
+                )
+                trial = trials[i]
+                trial["windows"].append(
+                    dict(
+                        first=lo,
+                        last=hi,
+                        marked_sha256=digest,
+                        status=outcome(regular),
+                        accepted=accepted,
+                    )
+                )
+                if accepted:
+                    trial["accepted"] = True
+                    trial["pcs"].extend(hits)
+    observed = {pc for trial in trials for pc in trial["pcs"]}
     details = []
     for op in code:
         pc = op["pc"]
