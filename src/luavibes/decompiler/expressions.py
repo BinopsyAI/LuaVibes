@@ -30,6 +30,7 @@ def _private_value(
     *,
     paired: bool = False,
     receiver: bool = False,
+    closed_callee: bool = False,
 ) -> bool:
     """Require a unique definition, or a closed join whose only reader is ref."""
     slot = part.lhs[0]
@@ -39,7 +40,7 @@ def _private_value(
         or (slot.reg, slot.text) != (ref.reg, ref.text)
         or part.last + 1 != end
         or slot.text in folder.local_names
-        or folder.observed(ref, ref.pc)
+        or (not closed_callee and folder.observed(ref, ref.pc))
         or (part.pc, ref.pc) in folder.guidance.retain
         # A previous pass can establish that the source occupied
         # a separate lower slot. Keep that decision across joins.
@@ -100,7 +101,9 @@ def _result_window(folder: Folder, stmt: Statement) -> bool:
         return True
     if len(stmt.rhs) != 1 or not stmt.lhs or stmt.pc < 0:
         return False
-    op = folder.ssa.cfg.code[stmt.pc]
+    ssa = folder.ssa
+    code = ssa.cfg.code
+    op = code[stmt.pc]
     kind = stmt.rhs[0].kind
     if len(stmt.lhs) > 1:
         return kind in ("call", "method") and op.name == "CALL"
@@ -109,11 +112,44 @@ def _result_window(folder: Folder, stmt: Statement) -> bool:
     if kind == "concat":
         return op.name in ("SETGLOBAL", "SETTABUP")
     if stmt.pc > 0 and kind in ("bin", "un") and op.name == "SETGLOBAL" and op.version == "5.1":
-        producer = folder.ssa.cfg.code[stmt.pc - 1]
+        producer = code[stmt.pc - 1]
         # The store consumes the arithmetic result from the expression
         # window. A previously bound operand is below that window.
         return producer.a == op.a and (producer.semantic in BINARY or producer.name in UNARY)
-    return folder.jit is not None and kind in ("call", "method") and op.name == "SETGLOBAL"
+    if folder.jit:
+        return kind in ("call", "method") and op.name == "SETGLOBAL"
+    if op.version != "5.1" or op.name != "SETGLOBAL" or kind != "call" or stmt.pc < 2:
+        return False
+    expr = stmt.rhs[0]
+    concat, call = code[stmt.pc - 2 : stmt.pc]
+    # The first pass can combine CONCAT, CALL and SETGLOBAL before the
+    # structured pass has recovered the short-circuit arguments.
+    if (
+        expr.pc != call.pc
+        or call.name != "CALL"
+        or call.a != op.a
+        or call.c != 2
+        or call.b <= 2
+        or concat.name != "CONCAT"
+        or concat.a != concat.b
+        or concat.a != call.a + call.b - 1
+        or expr.args[-1].kind != "concat"
+        or expr.args[-1].pc != concat.pc
+    ):
+        return False
+    reads = ssa.reads[call.pc]
+    method = reads.get(call.a)
+    if method is None or not method[1]:
+        return False
+    at = ssa.lifetimes[method][0]
+    return (
+        0 <= at < concat.pc
+        and code[at].name == "SELF"
+        and code[at].a == call.a
+        and ssa.writes[at].get(call.a) == method
+        and (receiver := reads.get(call.a + 1)) is not None
+        and ssa.writes[at].get(call.a + 1) == receiver
+    )
 
 
 def _operands(
@@ -166,11 +202,32 @@ def _operands(
             for e in nodes
             if e.kind == "reg" and stmt.last < folder.first_capture.get(e.reg, 0)
         )
+    closed_callee = None
+    if (
+        folder.jit
+        and folder.visible
+        and stmt.rhs[0].kind == "call"
+        and op.name == "CALL"
+        and op.c == 2
+    ):
+        callee = stmt.rhs[0].args[0]
+        if (
+            callee.kind == "reg"
+            and callee.reg == op.a
+            and callee.pc == stmt.pc
+            and folder.observed(callee, callee.pc)
+            and not folder.visible[callee.pc] & (1 << callee.reg)
+        ):
+            # An earlier closure may have owned this slot. Its cell is
+            # already closed before the new callee and the argument list.
+            closed_callee = callee
+            volatile = volatile - {callee.text}
     order = {id(e): i for i, e in enumerate(nodes)}
     refs = {e.reg: e for e in nodes if e.kind == "reg"}
     receivers = {id(e.args[0]) for e in nodes if e.kind == "method"}
     counts = Counter(e.reg for e in nodes if e.reg >= 0)
     end = stmt.start
+    join = stmt.last + 1
     previous = len(order)
     args: list[tuple[Expr, Statement]] = []
     needed = False
@@ -205,6 +262,14 @@ def _operands(
             and value.kind in ("name", "index", "field", "call", "method")
             and (
                 (stmt.pc + 2 <= stmt.last and folder.reclaimed(reg, stmt.pc + 2))
+                or (
+                    # LuaJIT saves the joined receiver before it looks up
+                    # the method in the reclaimed call slot.
+                    value.kind in ("call", "method")
+                    and folder.method_base(join) == reg
+                    and folder.ssa.cfg.code[join].b == op.a
+                    and (join, op.a) in folder.consumed
+                )
                 or folder.reclaimed(
                     reg,
                     stmt.last + 1,
@@ -248,7 +313,14 @@ def _operands(
             or counts[reg] != 1
             or order[id(ref)] >= previous
             or not _private_value(
-                folder, part, ref, end, paired=paired, receiver=id(ref) in receivers
+                folder,
+                part,
+                ref,
+                end,
+                paired=paired,
+                receiver=id(ref) in receivers,
+                closed_callee=ref is closed_callee
+                and folder.ssa.cfg.code[part.pc].name == "GETGLOBAL",
             )
             or folder.ssa.cfg.code[ref.pc].name == "MOVE"
             or (value.kind == "reg" and value.text in folder.captured)
@@ -1089,7 +1161,7 @@ def _jit_record(folder: Folder, out: list[Statement], store: Statement) -> bool:
 def _jit_array(
     folder: Folder, out: list[Statement], store: Statement, base: Expr, slot: int
 ) -> bool:
-    """Rejoin a complete TNEW array after resolving conditional child records."""
+    """Rejoin a dense TNEW array after resolving its field expressions."""
     jit, ssa = folder.jit, folder.ssa
     owner = ssa.reads[store.pc].get(base.reg)
     if (
@@ -1101,12 +1173,12 @@ def _jit_array(
         return False
     start = ssa.lifetimes[owner][0]
     hint = jit.jit_tables.get(start)
+    # TNEW reserves at least three array slots, including index zero.
     if (
         not hint
         or hint.hash_bits
         or start in jit.templates
-        or hint.capacity != slot + 1
-        or slot < 2
+        or hint.capacity != max(3, slot + 1)
         or ssa.writes[start].get(base.reg) != owner
     ):
         return False

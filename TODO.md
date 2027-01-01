@@ -38,6 +38,9 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 - [x] Recognize LuaJIT's two jumps for `repeat … until false` and map the closing test to both instructions.
 - [x] Reconstruct a short-circuit receiver in the leading method test of a LuaJIT condition.
 - [x] Preserve Lua 5.1 field key order across calls and end temporary lifetimes before later loop-table captures.
+- [x] Keep a LuaJIT call and its arguments together after the register's previous capture was closed.
+- [x] Resolve a reused LuaJIT call slot before method lookup and reconstruct singleton arrays containing a conditional expression.
+- [x] Recover Lua 5.1 method calls with a concatenated final argument before a global assignment.
 
 ## Completion criteria
 
