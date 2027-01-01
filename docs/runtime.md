@@ -39,6 +39,8 @@ In Lua, zero is truthy. Expect return counts of 3, 1 and 3. The JSON includes th
 
 Use `--module` instead of `--function` only if you intend to run top-level code. The tool compares the original root with the entire recovered program. Module initialization can return a table of callbacks. Comparing table shapes cannot establish what those callbacks do. Select individual children for further tests.
 
+For an exported Lua 5.2 through 5.5 or LuaJIT child with upvalues, add `--capture-layout` to `run` to test the [generated lexical parent](recovery.md#preserving-capture-slots). Keep the same `captures` array and descriptor order as the compact export. The original side receives the supplied values directly. The source side constructs the closure through the factory. The JSON result identifies the layout, and `--line-events` uses its source map. You can include `--dump-replay` to compare the serialized factory as well.
+
 Choose the matching names when running `prepare`. The runner selects the interpreter from the chunk header. It rejects unsupported layouts.
 
 | Dump | Interpreter |

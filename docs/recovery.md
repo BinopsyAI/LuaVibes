@@ -199,6 +199,30 @@ Line numbers, local names, error messages and stack traces may change. If an app
 
 `--function main.0` preserves all child bodies needed by that function. An exported function with upvalues takes the values through a separate factory. The source map retains the original path and offset. The verifier checks the recompiled child inside that factory. A match says nothing about the original captured values. `--infer-names` can annotate an unnamed slot with a candidate derived from local def-use evidence. LuaVibes checks which definitions still have visible bindings after expression folding. It withholds suggestions when the evidence disappeared or the same name would label unrelated definitions. In the source map, `inferred_names` is separate from imported debug metadata. See [function selection and inspection](inspection.md).
 
+### Preserving capture slots
+
+The compact export gives each external binding a parameter. A closure that captured the third local in its parent may therefore read the first parameter after export. Both can supply the same value, but their compiled capture descriptors differ.
+
+Use `--capture-layout` to recreate the immediate parent of a selected Lua 5.2 through 5.5 or LuaJIT closure. For example, compile this source and select `main.0`.
+
+```lua
+local first, middle, last = ...
+return function(value) return last, first, value end
+```
+
+```sh
+luavibes example.luac --function main.0 --capture-layout --verify \
+  --source-map selected.json -o selected.lua
+```
+
+The exported chunk returns a factory. Calling `factory("last", "first")` supplies the two upvalues in descriptor order. The result is the selected function. Calling it with `7` returns `"last", "first", 7`. No argument is needed for the unused middle slot. A new factory call creates independent bindings. Closures created by a single invocation can still share a cell.
+
+The extra declarations and the inner function rebuild local and inherited slots. The source map marks these lines as generated wrapper code. LuaJIT can encode a mutable binding even when the selected child only reads it. The factory initializes that binding with a separate assignment. Lua 5.4 and 5.5 can also record a constant binding.
+
+Use `result = reconstruct(chunk, function="main.0", capture_layout=True)` and pass `result` to `verify(chunk, result)` in Python. Keep the `Reconstruction` object so the verifier can locate the selected body. The comparison covers that body and its descendants. The factory and the generated parent are outside the bytecode comparison. [Runtime comparison](runtime.md#choosing-the-code-and-interpreter) checks the effect of supplying specific values through the factory.
+
+This option requires at least one captured value. LuaVibes declines duplicate parent slots, unsupported descriptors such as to-be-closed bindings, and layouts that exceed the generated parent's or factory's limits. Frames allow up to 200 locals. The LuaJIT parent can import up to 60 values. The option cannot recover the original runtime values.
+
 The `--luau --dec` source backend uses the original dump's PC positions and matches the language revision for compiler checks. It can introduce aliases for `table.pack` and `table.unpack` to preserve open results across a delayed function lookup. When several Luau creation sites reference the same captured closure constant, a generated factory can use `rawequal` to compare snapshots. The first instance is cached. A different capture produces a new instance. The standard-helper warning and strict refusal apply. For a Luau comparison, an unused numeric initializer may disappear if it has no data-flow use, capture or other live reference. This is recorded as `unused_number_loads`. The exact grade still requires native field equality. See [versions and limits](versions.md).
 
 ## Compiler selection

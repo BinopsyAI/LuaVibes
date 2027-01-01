@@ -104,6 +104,8 @@ LuaJIT can trim trailing nil slots or change the order in which a loaded table v
 
 A function can return a closure that holds private state. Use an [`invoke` sequence](docs/runtime.md#calling-returned-closures) to exercise that state and compare each call's results and mutations.
 
+When a nested function recompiles exactly in its module but differs after export, try `luavibes script.luac -f main.0 --capture-layout --verify`. For Lua 5.2 through 5.5 and LuaJIT this [export option](docs/recovery.md#preserving-capture-slots) recreates the enclosing slots recorded in the bytecode. Supply the captured values in their original order.
+
 To get a starting set of arguments and captured values, run `python tools/check_runtime.py suggest script.luac --function main.0` in a source checkout. [Input suggestions](docs/runtime.md#suggesting-test-inputs) use static analysis. Review the JSON before running a comparison.
 
 The optional [runtime comparison tool](docs/runtime.md) runs an explicitly selected Lua function and its reconstruction in separate processes inside a disposable KVM guest. It compares typed results, return counts, argument mutations and synthetic callback traces. Use `--line-events` to link observed execution to the original instruction offsets and recovered source. The tool is available from the source tree on Linux x86-64. It does not change the behavior of `luavibes --verify`.

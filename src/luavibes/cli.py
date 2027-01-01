@@ -176,6 +176,11 @@ def parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--annotate", action="store_true", help="add instructions as Lua comments")
     p.add_argument(
+        "--capture-layout",
+        action="store_true",
+        help="recreate parent slots when exporting a Lua 5.2 through 5.5 or LuaJIT child with upvalues",
+    )
+    p.add_argument(
         "--jit-live-tables",
         action="store_true",
         help="target loaded LuaJIT array borders and key iteration order when running source",
@@ -570,7 +575,10 @@ class _Run:
             infer_names=a.infer_names,
             use_patterns=not a.no_patterns,
             jit_live_tables=a.jit_live_tables,
+            capture_layout=a.capture_layout,
         )
+        if result.capture_layout:
+            receipt["capture_layout"] = True
         if a.jit_live_tables:
             receipt["jit_live_tables"] = True
         if result.pattern_evidence:
@@ -978,6 +986,8 @@ def main(argv: list[str] | None = None) -> int:
         cli.error("--no-children requires a prototype inspection mode")
     if args.no_patterns and not dec:
         cli.error("--no-patterns requires source output")
+    if args.capture_layout and (not dec or args.function is None):
+        cli.error("--capture-layout requires source output and --function")
     if args.infer_names and not dec and args.mode != "html":
         cli.error("--infer-names requires source or HTML output")
     if args.jit_live_tables and not dec and args.mode != "html":

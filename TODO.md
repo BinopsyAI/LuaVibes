@@ -149,7 +149,7 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 - [x] Distinguish fixed nil arguments inside a numeric loop from locals captured later in the same registers.
 - [x] Read LuaJIT jump frames to preserve saved call results, arithmetic upvalue updates and the order of comparisons with a conditional operand.
 - [x] Rebuild a conditional record passed between method arguments and check when each captured key or value is read.
-- [ ] Restore the lexical parent of a separately exported closure when its capture descriptors retain the original slot positions.
+- [x] Recreate the lexical parent of an exported closure with `--capture-layout`. Verify descriptor order, argument identity, shared state and independent factory calls.
 
 ## Completion criteria
 

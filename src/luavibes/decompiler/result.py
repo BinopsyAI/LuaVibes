@@ -43,6 +43,7 @@ class Reconstruction:
     inferred_names: tuple[NameHint, ...] = ()
     pattern_evidence: tuple[Evidence, ...] = ()
     pattern_conflicts: tuple[Evidence, ...] = ()
+    capture_layout: bool = False
 
     def require_strict(self) -> None:
         warnings = [str(d) for d in self.diagnostics if d.severity == "warning"]

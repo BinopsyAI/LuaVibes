@@ -504,6 +504,7 @@ class Pair:
     serialized: bool = False
     jit_live_tables: bool = False
     needs_padding: bool = False
+    capture_layout: bool = False
 
     def packets(
         self,
@@ -580,6 +581,7 @@ def prepare(
     allow_captures: bool = False,
     module: bool = False,
     jit_live_tables: bool = False,
+    capture_layout: bool = False,
 ) -> Pair:
     """Select one leaf/subtree, or explicitly opt in to module initialization."""
     extractor = data if isinstance(data, Extractor) else Extractor(data)
@@ -614,6 +616,7 @@ def prepare(
         source_map=False,
         infer_names=infer_names,
         use_patterns=use_patterns,
+        capture_layout=capture_layout,
     )
     # Default output must already pass strict recovery. The live variant
     # can use standard guest functions to reproduce an open table tail.
@@ -636,6 +639,7 @@ def prepare(
             infer_names=infer_names,
             use_patterns=use_patterns,
             jit_live_tables=True,
+            capture_layout=capture_layout,
         )
         for issue in r.diagnostics:
             if issue.severity == "warning" and issue.code != "jit-live-helper":
@@ -652,6 +656,7 @@ def prepare(
         module,
         jit_live_tables=live,
         needs_padding=live and any(d.code == "jit-live-helper" for d in r.diagnostics),
+        capture_layout=r.capture_layout,
     )
 
 

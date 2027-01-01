@@ -1335,6 +1335,10 @@ def _comparison(
             if len(body.children) != 1 or body.params != len(tracked.captures):
                 raise _Failure("mismatch", "the generated capture factory changed shape")
             body = body.children[0]
+            if tracked.capture_layout:
+                if len(body.children) != 1 or body.params != 0:
+                    raise _Failure("mismatch", "the generated lexical parent changed shape")
+                body = body.children[0]
         if chunk.is_luau:
             by_id = {id(p): key for key, p in chunk.main.walk()}
             native_paths = {key: by_id[id(p)] for key, p in target.walk()}
@@ -1350,6 +1354,8 @@ def _comparison(
     if tracked and tracked.function != "main":
         result.details["selected_function"] = tracked.function
         result.details["capture_parameters"] = list(tracked.captures)
+        if tracked.capture_layout:
+            result.details["capture_layout"] = True
         for row in result.details.get("examples", []):
             rel = row["function"]
             row["function"] = native_paths.get(rel, tracked.function + rel.removeprefix("main"))

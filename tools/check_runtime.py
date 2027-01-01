@@ -580,6 +580,11 @@ def main() -> int:
         help="select a compatible historical writer and enable --dump-replay",
     )
     run.add_argument("--infer-names", action="store_true")
+    run.add_argument(
+        "--capture-layout",
+        action="store_true",
+        help="recreate the selected function's parent slots before comparison",
+    )
     tables = run.add_mutually_exclusive_group()
     tables.add_argument(
         "--jit-live-tables",
@@ -640,6 +645,7 @@ def main() -> int:
             infer_names=args.infer_names,
             use_patterns=not args.no_patterns,
             jit_live_tables=args.jit_live_tables,
+            capture_layout=args.capture_layout,
         )
         result = evaluate(
             pair,
@@ -651,6 +657,8 @@ def main() -> int:
 
         if args.jit_live_tables:
             result["jit_live_tables"] = pair.jit_live_tables
+        if pair.capture_layout:
+            result["capture_layout"] = True
         result.update(
             schema="luavibes.runtime.v1",
             version=__version__,
@@ -678,6 +686,7 @@ def main() -> int:
                     infer_names=args.infer_names,
                     use_patterns=not args.no_patterns,
                     jit_live_tables=True,
+                    capture_layout=args.capture_layout,
                 )
                 if alternate.original != pair.original or alternate.profile != pair.profile:
                     raise ValueError("live rendering selected different bytecode")

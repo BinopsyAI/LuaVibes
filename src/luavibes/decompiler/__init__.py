@@ -826,6 +826,7 @@ def decompile(
     infer_names: bool = False,
     use_patterns: bool = True,
     jit_live_tables: bool = False,
+    capture_layout: bool = False,
 ) -> str:
     """Return recovered source. For line origins and caveats use reconstruct()."""
     return reconstruct(
@@ -838,6 +839,7 @@ def decompile(
         infer_names=infer_names,
         use_patterns=use_patterns,
         jit_live_tables=jit_live_tables,
+        capture_layout=capture_layout,
     ).source
 
 
@@ -852,6 +854,7 @@ def reconstruct(
     infer_names: bool = False,
     use_patterns: bool = True,
     jit_live_tables: bool = False,
+    capture_layout: bool = False,
 ) -> Reconstruction:
     """Reconstruct source and optional native PC mappings, without running a VM."""
     rejected: set[tuple[str, int]] = set()
@@ -872,6 +875,7 @@ def reconstruct(
             infer_names=infer_names,
             use_patterns=use_patterns,
             jit_live_tables=jit_live_tables,
+            capture_layout=capture_layout,
             excluded=rejected,
             boxed_loops=boxed_loops,
             boxed_recursive=boxed_recursive,
@@ -893,6 +897,7 @@ def _reconstruct(
     infer_names: bool,
     use_patterns: bool,
     jit_live_tables: bool,
+    capture_layout: bool,
     excluded: set[tuple[str, int]],
     boxed_loops: set[str],
     boxed_recursive: set[str],
@@ -907,6 +912,8 @@ def _reconstruct(
     rejected: list[Evidence] = []
     root, proto = resolve(chunk, function)
     standalone = root != "main"
+    if capture_layout and (not standalone or not proto.upvalues or len(proto.upvalues) > 200):
+        raise ReconstructionError("capture layout requires a selected child with 1 to 200 upvalues")
     if standalone:
         chunk = replace(chunk, main=proto)
     original = chunk
@@ -1050,7 +1057,7 @@ def _reconstruct(
     # A selected child has no enclosing function. Make its external bindings
     # explicit, keeping a separate cell for each upvalue, in wire order.
     # Very wide closure environments would exceed Lua's parameter limit.
-    capture_table = standalone and len(chunk.main.upvalues) > 180
+    capture_table = standalone and not capture_layout and len(chunk.main.upvalues) > 180
     if capture_table:
         parameters.append(scope.reserve("capture_values"))
     for idx, _u in enumerate(chunk.main.upvalues):
@@ -1611,6 +1618,12 @@ def _reconstruct(
         return definition
 
     try:
+        bridge = None
+        if capture_layout:
+            from .capture_layout import layout
+
+            bridge = layout(original, ups, scope)
+            parameters = bridge.parameters
         result = emit(chunk.main, ups, reserved, int(standalone))
         if standalone:
             if original.is_stack and original.version < "3.1":
@@ -1630,8 +1643,20 @@ def _reconstruct(
                     Origin("main", "delimiter"),
                 ]
             if parameters:
-                nested = result.replace("\n", "\n  ")
+                indent = "    " if bridge else "  "
+                nested = indent + result.replace("\n", "\n" + indent)
                 factory_setup: list[str] = []
+                endings = ["end"]
+                if bridge:
+                    factory_setup = bridge.setup
+                    endings.insert(0, "  end)()")
+                    issues.append(
+                        Diagnostic(
+                            "capture-layout",
+                            "generated a lexical parent for the original capture slots",
+                            severity="info",
+                        )
+                    )
                 if capture_table:
                     # Treat the input table as arguments, just like positional
                     # captures. Each factory call owns its mutable bindings.
@@ -1646,12 +1671,12 @@ def _reconstruct(
                         f"  {values} = {cells}",
                     ]
                 signature = f"return function({', '.join(parameters)})"
-                result = "\n".join([signature, *factory_setup, f"  {nested}", "end"])
+                result = "\n".join([signature, *factory_setup, nested, *endings])
                 if source_map:
                     frames["main"] = [
                         *(Origin("main", "wrapper") for _ in range(1 + len(factory_setup))),
                         *frames["main"],
-                        Origin("main", "delimiter"),
+                        *(Origin("main", "delimiter") for _ in endings),
                     ]
                 note = (
                     f"supply one table with slots 1 through {len(ups)}"
@@ -1719,6 +1744,8 @@ def _reconstruct(
         result_map.update(
             selected_function=root, capture_parameters=parameters, capture_table=capture_table
         )
+        if capture_layout:
+            result_map["capture_layout"] = True
     rebuilt_paths: dict[str, str] = {}
     if helpers or wrapped:
         for path, _ in chunk.main.walk():
@@ -1738,5 +1765,6 @@ def _reconstruct(
         tuple(hints),
         evidence,
         conflicts,
+        capture_layout,
     )
     return outcome
