@@ -131,9 +131,17 @@ return quantity, unit, optional
 ]
 ```
 
-This vector returns `4, "boxes", nil`. Repeated imports of a named module receive the same value. A fixture can be false or nil. Use ordinary input values, including tables, recording callbacks and sequences. Table references follow the wire order of arguments, captures, globals, modules and invocation arguments. Entries within each object keep their JSON order. The report includes the counts of supplied global and module fixtures. These comparisons use simulated dependencies.
+This vector returns `4, "boxes", nil`. Repeated imports of a named module receive the same value. A fixture can be false or nil. Use ordinary input values, including tables, recording callbacks and sequences. Table references follow the wire order of arguments, captures, globals, modules, recorders, mock results and invocation arguments. Entries within each object keep their JSON order. The report includes the counts of supplied global and module fixtures. These comparisons use simulated dependencies.
 
-Use up to 64 names per vector in total. Names start with an ASCII letter or underscore and contain at most 128 letters, digits, underscores, dots or hyphens. Guest built-ins and restricted names such as `io`, `os`, `debug`, `package` and `require` cannot be replaced. Fixtures use no host modules, services or files.
+Use up to 64 names per vector in total across globals, modules and recorders. Names start with an ASCII letter or underscore and contain at most 128 letters, digits, underscores, dots or hyphens. Guest built-ins and restricted names such as `io`, `os`, `debug`, `package` and `require` cannot be supplied as globals or modules. Fixtures use no host modules, services or files.
+
+When a comparison needs a specific clock value or a simulated failed read, supply `recorders` with an explicit `--substitutes` policy. For example, this vector makes two calls to `os.time()` return 12 and 13, and makes `io.open(...)` return nil.
+
+```json
+[{"args":[],"recorders":{"os.time":{"$sequence":[[12],[13]]},"io.open":{"$returns":[null]}}}]
+```
+
+Each selected member is a recording callback on a fresh table and accepts only a `$returns` or `$sequence` specification. Supported slots are `os.time`, `os.date`, `os.clock`, `os.difftime`, `io.open`, `io.lines`, `io.read`, `io.write`, `io.close`, `io.flush` and `package.seeall`. The guest records each call and its arguments without consulting a clock, opening a file, writing data or loading packages. Omitted members stay unavailable. The report lists the configured slots, and every such result counts as assisted.
 
 When several calls to recorders need different return types, set `mock_results` on the vector. It takes up to 64 result arrays, each with at most 64 values. It requires an explicit `--substitutes` policy. The sequence advances on calls to synthetic proxy objects across the entire vector. Imports, field reads and explicit callbacks do not advance it.
 

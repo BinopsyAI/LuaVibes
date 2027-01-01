@@ -172,6 +172,7 @@ def read_vectors(data: bytes) -> list[dict[str, Any]]:
             "invoke",
             "globals",
             "modules",
+            "recorders",
             "mock_results",
             "random_seed",
         }:
@@ -184,11 +185,16 @@ def read_vectors(data: bytes) -> list[dict[str, Any]]:
         if type(calls) is not int or not 1 <= calls <= 4:
             raise ValueError("calls must be an integer from 1 through 4")
         row = dict(args=args, captures=captures, calls=calls)
-        if "globals" in item or "modules" in item:
+        if "globals" in item or "modules" in item or "recorders" in item:
             values, modules = item.get("globals", {}), item.get("modules", {})
+            recorders = item.get("recorders", {})
+            if not isinstance(recorders, dict):
+                raise ValueError("recorders must be an object")
             if not isinstance(values, dict) or not isinstance(modules, dict):
                 raise ValueError("globals and modules must be objects")
-            row["fixtures"] = Fixtures(tuple(values.items()), tuple(modules.items()))
+            row["fixtures"] = Fixtures(
+                tuple(values.items()), tuple(modules.items()), tuple(recorders.items())
+            )
         if "mock_results" in item:
             values = item["mock_results"]
             if not isinstance(values, list) or not 1 <= len(values) <= 64:
@@ -355,6 +361,8 @@ def evaluate(
                 record["fixtures"] = dict(
                     globals=len(fixtures.globals), modules=len(fixtures.modules)
                 )
+                if fixtures.recorders:
+                    record["fixtures"]["recorders"] = [name for name, _ in fixtures.recorders]
             if sequence := vectors[index].get("mock_results"):
                 record["mock_results"] = len(sequence)
             if "random_seed" in vectors[index]:

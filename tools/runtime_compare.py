@@ -113,6 +113,22 @@ _RESTRICTED = frozenset(
     "table bit".split()
 )
 
+# A separate opt-in set of data-only recorder slots. The guest constructs
+# fresh tables for these names. No entry dispatches to a real OS or I/O API.
+RECORDER_KEYS = (
+    "os.time",
+    "os.date",
+    "os.clock",
+    "os.difftime",
+    "io.open",
+    "io.lines",
+    "io.read",
+    "io.write",
+    "io.close",
+    "io.flush",
+    "package.seeall",
+)
+
 
 @dataclass(frozen=True, slots=True)
 class Fixtures:
@@ -120,9 +136,10 @@ class Fixtures:
 
     globals: tuple[tuple[str, Any], ...] = ()
     modules: tuple[tuple[str, Any], ...] = ()
+    recorders: tuple[tuple[str, Returns | CallbackSequence], ...] = ()
 
     def __post_init__(self) -> None:
-        if not 1 <= len(self.globals) + len(self.modules) <= 64:
+        if not 1 <= len(self.globals) + len(self.modules) + len(self.recorders) <= 64:
             raise ValueError("expected 1 to 64 named fixtures")
         for group in (self.globals, self.modules):
             names = set()
@@ -135,6 +152,13 @@ class Fixtures:
                 ):
                     raise ValueError("invalid, reserved or duplicate fixture name")
                 names.add(name)
+        recorded = set()
+        for name, result in self.recorders:
+            if name not in RECORDER_KEYS or name in recorded:
+                raise ValueError("unknown or duplicate recorder")
+            if not isinstance(result, (Returns, CallbackSequence)):
+                raise ValueError("use $returns or $sequence to describe a recorder")
+            recorded.add(name)
 
 
 @dataclass(frozen=True, slots=True)
@@ -307,12 +331,20 @@ def packet(
     if fixtures is not None:
         if not isinstance(fixtures, Fixtures) or substitutes is None or mode == "C":
             raise ValueError("named fixtures require an explicit substitute policy")
-        buf.extend(f"F {len(fixtures.globals)} {len(fixtures.modules)}\n".encode("ascii"))
+        if fixtures.globals or fixtures.modules:
+            buf.extend(f"F {len(fixtures.globals)} {len(fixtures.modules)}\n".encode("ascii"))
         for name, data in (*fixtures.globals, *fixtures.modules):
             buf.extend(value(name, seen=seen))
             buf.extend(value(data, seen=seen))
             if len(buf) > MAX_PACKET:
                 raise ValueError("oversize fixture data")
+        if fixtures.recorders:
+            buf.extend(f"L{len(fixtures.recorders)}\n".encode("ascii"))
+            for name, result in fixtures.recorders:
+                buf.extend(f"{RECORDER_KEYS.index(name) + 1}\n".encode("ascii"))
+                buf.extend(value(result, seen=seen))
+                if len(buf) > MAX_PACKET:
+                    raise ValueError("oversize recorder data")
     if mock_results:
         if substitutes is None or mode == "C" or len(mock_results) > 64:
             raise ValueError("use up to 64 mock results with an explicit substitute policy")

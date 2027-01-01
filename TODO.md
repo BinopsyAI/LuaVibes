@@ -32,6 +32,9 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 - [x] Rejoin temporary concatenation operands in existing table fields while retaining the receiver's evaluation order.
 - [x] Track a reclaimed logical operand past a lower-slot LuaJIT table allocation.
 - [x] Reconstruct call fallbacks before a later capture and nested method calls with an open argument tail.
+- [x] Recover comparison values stored after a logical test and reuse expression slots across guarded returns and loop exits.
+- [x] Preserve constructor layout for a single LuaJIT reservation and a completed table assigned just before a closure.
+- [x] Observe explicit clock and file-operation fixtures through data-only callbacks. Keep these comparisons in the assisted category.
 
 ## Completion criteria
 

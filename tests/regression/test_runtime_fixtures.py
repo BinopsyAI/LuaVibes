@@ -7,6 +7,8 @@ import os
 import pytest
 from check_runtime import evaluate, read_vectors
 from runtime_compare import (
+    RECORDER_KEYS,
+    CallbackSequence,
     Fixtures,
     Invocation,
     Returns,
@@ -84,6 +86,14 @@ def test_mock_order_preserves_skips_references_and_empty_tuples() -> None:
         b'"mock_results":{}',
         b'"mock_results":[' + b",".join([b"null"] * 65) + b"]",
         b'"modules":null',
+        b'"recorders":null',
+        b'"recorders":{}',
+        b'"recorders":{"io.open":null}',
+        b'"recorders":{"io.open":{}}',
+        b'"recorders":{"io.open":{"$input":"object"}}',
+        b'"recorders":{"package.loaded":{"$returns":[]}}',
+        b'"recorders":{"os.unknown":{"$sequence":[[1]]}}',
+        b'"recorders":{"os.time":{"$returns":[]},"os.time":{"$returns":[]}}',
         b'"globals":{}',
         b'"globals":{"io":{}}',
         b'"modules":{"debug":{}}',
@@ -102,6 +112,11 @@ def test_reject_bad_fixtures(field: bytes) -> None:
 
 
 def test_limit_fixture_count_and_wire_size() -> None:
+    item = ("os.time", Returns((1,)))
+    with pytest.raises(ValueError, match="duplicate recorder"):
+        Fixtures(recorders=(item, item))
+    with pytest.raises(ValueError, match="1 to 64"):
+        Fixtures(tuple((f"x{n}", None) for n in range(64)), recorders=(item,))
     with pytest.raises(ValueError, match="1 to 64"):
         Fixtures(tuple((f"x{n}", None) for n in range(65)))
     with pytest.raises(ValueError, match="duplicate fixture"):
@@ -116,7 +131,92 @@ def test_limit_fixture_count_and_wire_size() -> None:
         )
 
 
+def test_recorders_require_an_explicit_policy_and_use_bounded_slots() -> None:
+    (row,) = read_vectors(
+        b'[{"args":[],"recorders":{"io.open":{"$returns":[null]},"os.time":{"$sequence":[[1],[2]]}}}]'
+    )
+    f = row["fixtures"]
+    assert isinstance(f.recorders[1][1], CallbackSequence)
+    assert packet("T", b"x", [], fixtures=f, substitutes="missing").endswith(
+        b"D9\nL2\n5\nu1\nn\n1\nq2\n1\nd1\n1\nd2\n"
+    )
+    with pytest.raises(ValueError, match="explicit substitute"):
+        packet("T", b"x", [], fixtures=f)
+
+
 if os.environ.get("LUAVIBES_TEST_KVM") == "1":
+
+    @pytest.mark.parametrize(
+        "profile",
+        [
+            "lua51",
+            "lua52",
+            "lua53",
+            "lua54",
+            "lua55",
+            "lnum32",
+            "lnum32-float",
+            "luajit-v2.0",
+            "luajit-fr1",
+        ],
+    )
+    def test_recorders_accept_data_only_and_keep_unlisted_members_unavailable(profile: str) -> None:
+        g = Fixtures(recorders=tuple((name, Returns((i,))) for i, name in enumerate(RECORDER_KEYS)))
+        assertions = b"\n".join(
+            f"assert({key}()=={i})".encode() for i, key in enumerate(RECORDER_KEYS)
+        )
+        f = Fixtures(recorders=(("os.time", Returns((2,))), ("io.open", Returns((TableRef(1),)))))
+
+        def make(text: bytes, use: Fixtures | None = f) -> bytes:
+            return packet("T", text, [{}], fixtures=use, libraries=True, substitutes="missing")
+
+        body = b"local t=...;assert(t==io.open('dummy'));t.x=os.time();return t.x"
+        replies = run_guest(
+            profile,
+            [
+                make(assertions, g),
+                make(body),
+                make(body.replace(b"dummy", b"other")),
+                make(b"os.time=nil"),
+                make(b"return"),
+                make(b"return io.lines"),
+                make(b"return package"),
+                make(b"return os.date"),
+                make(b"return require('io')"),
+                make(b"return io", None),
+                make(b"return io.open", None),
+                make(b"return os", None),
+            ],
+        )
+        assert list(map(outcome, replies)) == ["ok"] * 5 + ["blocked"] * 7
+        assert compare(*replies[1:3]) == "behavior-mismatch"
+        assert compare(*replies[3:5]) == "behavior-mismatch"
+
+    def test_repeated_recording_simulated_input_and_confirmed_trace() -> None:
+        raw, _ = execute(
+            [str(ARTIFACTS / "x86_64" / "5.4" / "luac"), "-s", "-o", "-", "-"],
+            b"""
+local m=require('mock')
+local file=io.open('dummy')
+assert(file==m and m==require('mock'))
+assert(os.time()==12 and os.time()==13)
+file.n=file:read()
+return file
+""",
+        )
+        pair = prepare(raw, "main", module=True)
+        plan = read_vectors(
+            b'[{"args":[],"modules":{"mock":{"read":{"$returns":[1]}}},'
+            b'"recorders":{"io.open":{"$returns":[{"$ref":1}]},"os.time":{"$sequence":[[12],[13]]}}}]'
+        )
+        result = evaluate(pair, plan, samples=3, substitutes="missing", libraries=True)
+        assert result["grade"] == "behavior-match"
+        assert result["vectors"][0]["fixtures"] == {
+            "globals": 0,
+            "modules": 1,
+            "recorders": ["io.open", "os.time"],
+        }
+        assert line_report(load(raw), "main", pair, plan, result)["trials"][0]["accepted"]
 
     @pytest.mark.parametrize(
         "profile",

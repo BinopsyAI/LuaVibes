@@ -320,6 +320,7 @@ local args = {n=n}
 for i=1,n do args[i]=take(0) end
 local bindings, repeats, libraries, wide = {n=0}, 1, false, false
 local global_inputs, module_inputs = {}, {}
+local recorder_inputs,fixture_count={},0
 local options=read("*l")
 if options then
   local count, times, libs, table_mode=options:match("^O (%d+) ([1-4]) ([01]) ([01])$")
@@ -337,6 +338,7 @@ if options then
     local g,m=extra:match("^F (%d+) (%d+)$")
     g,m=assert(tonumber(g)),assert(tonumber(m))
     assert(g+m>=1 and g+m<=64)
+    fixture_count=g+m
     for i=1,g+m do
       local target=i<=g and global_inputs or module_inputs
       local key=take(0)
@@ -344,6 +346,18 @@ if options then
       assert(not target[key])
       -- Preserve a supplied nil separately from an absent fixture.
       target[key]={value=take(0)}
+    end
+    extra=read("*l")
+  end
+  if extra and extra:sub(1,1)=="L" then
+    local length=tonumber(assert(extra:match("^L(%d+)$")))
+    assert(dependency and mode~="C" and length>=1 and length<=11 and fixture_count+length<=64)
+    for i=1,length do
+      local k=tonumber(assert(read("*l")):match("^(%d+)$"))
+      assert(k and k>=1 and k<=11 and not recorder_inputs[k])
+      local recorded=take(0)
+      assert(type(recorded)=="function" and mocks[recorded])
+      recorder_inputs[k]=recorded
     end
     extra=read("*l")
   end
@@ -458,6 +472,26 @@ local suppressed = {
 }
 local published, assigned={},{}
 local initial=watch("published",published)
+-- Build an inert namespace using only selected recording callbacks. Never
+-- consult the original libraries, including for unconfigured members.
+if next(recorder_inputs) then
+  local names={"os.time","os.date","os.clock","os.difftime","io.open","io.lines",
+               "io.read","io.write","io.close","io.flush","package.seeall"}
+  for i,label in ipairs(names) do
+    if recorder_inputs[i] then
+      local namespace,key=label:match("^(%a+)%.(%a+)$")
+      if not allowed[namespace] then
+        local t=setmetatable({},{__index=deny,__newindex=deny})
+        mocks[t]="recorder."..namespace
+        allowed[namespace]=t
+      end
+      rawset(allowed[namespace],key,recorder_inputs[i])
+    end
+  end
+  for _,name in ipairs({"os","io","package"}) do
+    if allowed[name] then watch("recorder."..name,allowed[name]) end
+  end
+end
 if dependency then
   local imports={}
   allowed.require=function(key)
