@@ -41,6 +41,7 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 - [x] Keep a LuaJIT call and its arguments together after the register's previous capture was closed.
 - [x] Resolve a reused LuaJIT call slot before method lookup and reconstruct singleton arrays containing a conditional expression.
 - [x] Recover Lua 5.1 method calls with a concatenated final argument before a global assignment.
+- [x] Exercise nonstandard string and table operations with explicit recording callbacks and compare the argument sequences.
 
 ## Completion criteria
 

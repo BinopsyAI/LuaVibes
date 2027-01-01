@@ -127,6 +127,11 @@ RECORDER_KEYS = (
     "io.close",
     "io.flush",
     "package.seeall",
+    "string.split",
+    "string.trim",
+    "string.__mod",
+    "table.find",
+    "table.clone",
 )
 
 
@@ -341,6 +346,8 @@ def packet(
         if fixtures.recorders:
             buf.extend(f"L{len(fixtures.recorders)}\n".encode("ascii"))
             for name, result in fixtures.recorders:
+                if name.startswith(("string.", "table.")) and not libraries:
+                    raise ValueError("string and table recorders require libraries")
                 buf.extend(f"{RECORDER_KEYS.index(name) + 1}\n".encode("ascii"))
                 buf.extend(value(result, seen=seen))
                 if len(buf) > MAX_PACKET:

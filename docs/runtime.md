@@ -141,7 +141,15 @@ When a comparison needs a specific clock value or a simulated failed read, suppl
 [{"args":[],"recorders":{"os.time":{"$sequence":[[12],[13]]},"io.open":{"$returns":[null]}}}]
 ```
 
-Each selected member is a recording callback on a fresh table and accepts only a `$returns` or `$sequence` specification. Supported slots are `os.time`, `os.date`, `os.clock`, `os.difftime`, `io.open`, `io.lines`, `io.read`, `io.write`, `io.close`, `io.flush` and `package.seeall`. The guest records each call and its arguments without consulting a clock, opening a file, writing data or loading packages. Omitted members stay unavailable. The report lists the configured slots, and every such result counts as assisted.
+Each selected member accepts only a `$returns` or `$sequence` specification. The guest creates fresh tables for `os.time`, `os.date`, `os.clock`, `os.difftime`, `io.open`, `io.lines`, `io.read`, `io.write`, `io.close`, `io.flush` and `package.seeall`. It records each call and its arguments without consulting a clock, opening a file, writing data or loading packages. Omitted members stay unavailable. The report lists the configured slots, and every such result counts as assisted.
+
+With both `--libraries` and `--substitutes`, a vector can also model `string.split`, `string.trim`, `table.find`, `table.clone` and a custom string remainder operator. For example, the following fixture makes `("a,b"):split(",")` and `string.split("a,b", ",")` return the same table. The operator fixture records the two operands when Lua dispatches a string `%` operation to its metamethod.
+
+```json
+[{"args":[],"recorders":{"string.split":{"$returns":[["a","b"]]},"string.__mod":{"$returns":["example"]}}}]
+```
+
+These fixtures supply predetermined results even if the arguments change. The comparison includes the actual argument sequence. The `string.__mod` slot applies to the operator only. Numeric remainder keeps its normal behavior. String method syntax uses a private method table, so assignments to the global `string` table do not alter method lookup. Each side of each vector runs in a fresh guest process.
 
 When several calls to recorders need different return types, set `mock_results` on the vector. It takes up to 64 result arrays, each with at most 64 values. It requires an explicit `--substitutes` policy. The sequence advances on calls to synthetic proxy objects across the entire vector. Imports, field reads and explicit callbacks do not advance it.
 

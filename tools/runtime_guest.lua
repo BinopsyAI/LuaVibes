@@ -321,6 +321,9 @@ for i=1,n do args[i]=take(0) end
 local bindings, repeats, libraries, wide = {n=0}, 1, false, false
 local global_inputs, module_inputs = {}, {}
 local recorder_inputs,fixture_count={},0
+local recorder_names={"os.time","os.date","os.clock","os.difftime","io.open","io.lines",
+                      "io.read","io.write","io.close","io.flush","package.seeall",
+                      "string.split","string.trim","string.__mod","table.find","table.clone"}
 local options=read("*l")
 if options then
   local count, times, libs, table_mode=options:match("^O (%d+) ([1-4]) ([01]) ([01])$")
@@ -351,10 +354,10 @@ if options then
   end
   if extra and extra:sub(1,1)=="L" then
     local length=tonumber(assert(extra:match("^L(%d+)$")))
-    assert(dependency and mode~="C" and length>=1 and length<=11 and fixture_count+length<=64)
+    assert(dependency and mode~="C" and length>=1 and length<=#recorder_names and fixture_count+length<=64)
     for i=1,length do
       local k=tonumber(assert(read("*l")):match("^(%d+)$"))
-      assert(k and k>=1 and k<=11 and not recorder_inputs[k])
+      assert(k and recorder_names[k] and not recorder_inputs[k])
       local recorded=take(0)
       assert(type(recorded)=="function" and mocks[recorded])
       recorder_inputs[k]=recorded
@@ -456,11 +459,7 @@ if libraries then
       return value
     end
   end
-  for _,name in ipairs({"math","string","table","bit"}) do
-    if allowed[name] then watch(name,allowed[name]) end
-  end
 end
-watch("environment",env)
 -- Do not expose the driver's own libraries through string method lookup.
 string.dump=nil
 -- Optional, deterministic substitutes. Never look up actual libraries
@@ -471,26 +470,47 @@ local suppressed = {
   getmetatable=true, setmetatable=true, getfenv=true, setfenv=true, _G=true,
 }
 local published, assigned={},{}
-local initial=watch("published",published)
--- Build an inert namespace using only selected recording callbacks. Never
--- consult the original libraries, including for unconfigured members.
+-- OS, stream and package slots use fresh tables with no fallback. The
+-- computational libraries can receive specific nonstandard methods.
 if next(recorder_inputs) then
-  local names={"os.time","os.date","os.clock","os.difftime","io.open","io.lines",
-               "io.read","io.write","io.close","io.flush","package.seeall"}
-  for i,label in ipairs(names) do
+  local methods
+  for i,label in ipairs(recorder_names) do
     if recorder_inputs[i] then
-      local namespace,key=label:match("^(%a+)%.(%a+)$")
-      if not allowed[namespace] then
+      local namespace,key=label:match("^(%a+)%.([%a_]+)$")
+      local member=recorder_inputs[i]
+      if namespace=="string" or namespace=="table" then
+        assert(libraries and not allowed[namespace][key])
+      elseif not allowed[namespace] then
         local t=setmetatable({},{__index=deny,__newindex=deny})
         mocks[t]="recorder."..namespace
         allowed[namespace]=t
       end
-      rawset(allowed[namespace],key,recorder_inputs[i])
+      if label=="string.__mod" then
+        -- Only the fixed callback can handle a string remainder operation.
+        -- One process handles one side of a single vector.
+        getmetatable("").__mod=member
+      else
+        rawset(allowed[namespace],key,member)
+        if namespace=="string" then
+          -- Keep driver methods separate from the writable library copy.
+          if not methods then
+            methods={}
+            for k,v in next,string do methods[k]=v end
+            getmetatable("").__index=methods
+          end
+          methods[key]=member
+        end
+      end
     end
   end
-  for _,name in ipairs({"os","io","package"}) do
-    if allowed[name] then watch("recorder."..name,allowed[name]) end
-  end
+end
+for _,name in ipairs({"math","string","table","bit"}) do
+  if allowed[name] then watch(name,allowed[name]) end
+end
+watch("environment",env)
+local initial=watch("published",published)
+for _,name in ipairs({"os","io","package"}) do
+  if allowed[name] then watch("recorder."..name,allowed[name]) end
 end
 if dependency then
   local imports={}

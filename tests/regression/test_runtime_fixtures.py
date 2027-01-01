@@ -91,6 +91,9 @@ def test_mock_order_preserves_skips_references_and_empty_tuples() -> None:
         b'"recorders":{"io.open":null}',
         b'"recorders":{"io.open":{}}',
         b'"recorders":{"io.open":{"$input":"object"}}',
+        b'"recorders":{"string.gsub":{"$returns":[]}}',
+        b'"recorders":{"string.__index":{"$returns":[]}}',
+        b'"recorders":{"table.insert":{"$returns":[]}}',
         b'"recorders":{"package.loaded":{"$returns":[]}}',
         b'"recorders":{"os.unknown":{"$sequence":[[1]]}}',
         b'"recorders":{"os.time":{"$returns":[]},"os.time":{"$returns":[]}}',
@@ -142,6 +145,12 @@ def test_recorders_require_an_explicit_policy_and_use_bounded_slots() -> None:
     )
     with pytest.raises(ValueError, match="explicit substitute"):
         packet("T", b"x", [], fixtures=f)
+    for slot in ("string.trim", "table.find", "string.__mod"):
+        only = Fixtures(recorders=((slot, Returns(())),))
+        with pytest.raises(ValueError, match="require libraries"):
+            packet("T", b"x", [], fixtures=only, substitutes="one")
+        with pytest.raises(ValueError, match="explicit substitute"):
+            packet("T", b"x", [], fixtures=only, libraries=True)
 
 
 if os.environ.get("LUAVIBES_TEST_KVM") == "1":
@@ -163,7 +172,12 @@ if os.environ.get("LUAVIBES_TEST_KVM") == "1":
     def test_recorders_accept_data_only_and_keep_unlisted_members_unavailable(profile: str) -> None:
         g = Fixtures(recorders=tuple((name, Returns((i,))) for i, name in enumerate(RECORDER_KEYS)))
         assertions = b"\n".join(
-            f"assert({key}()=={i})".encode() for i, key in enumerate(RECORDER_KEYS)
+            (
+                f"assert(('unit' % {{}})=={i})"
+                if key == "string.__mod"
+                else f"assert({key}()=={i})"
+            ).encode()
+            for i, key in enumerate(RECORDER_KEYS)
         )
         f = Fixtures(recorders=(("os.time", Returns((2,))), ("io.open", Returns((TableRef(1),)))))
 
@@ -191,6 +205,58 @@ if os.environ.get("LUAVIBES_TEST_KVM") == "1":
         assert list(map(outcome, replies)) == ["ok"] * 5 + ["blocked"] * 7
         assert compare(*replies[1:3]) == "behavior-mismatch"
         assert compare(*replies[3:5]) == "behavior-mismatch"
+
+    @pytest.mark.parametrize(
+        "profile",
+        [
+            "lua51",
+            "lua52",
+            "lua53",
+            "lua54",
+            "lua55",
+            "lnum32",
+            "lnum32-float",
+            "luajit-v2.0",
+            "luajit-fr1",
+        ],
+    )
+    def test_nonstandard_library_members_are_recorded_and_guest_local(profile: str) -> None:
+        f = Fixtures(
+            recorders=(
+                ("string.split", Returns((["a", "b"],))),
+                ("string.trim", Returns(("a",))),
+                ("string.__mod", Returns(("answer",))),
+                ("table.find", Returns((2,))),
+                ("table.clone", Returns((TableRef(1),))),
+            )
+        )
+
+        def make(body: bytes, use: Fixtures | None = f) -> bytes:
+            return packet("T", body, [], fixtures=use, libraries=True, substitutes="object")
+
+        body = b"""
+local t=('a,b'):split(',')
+assert(t==string.split('a,b',',') and t[2]=='b')
+assert((' a '):trim()=='a' and table.find(t,'b')==2)
+assert(table.clone(t)==t and ('%s' % {'a'})=='answer')
+assert(string.__mod==nil and 5%3==2 and ('abc'):upper()=='ABC')
+return 1
+"""
+        replies = run_guest(
+            profile,
+            [
+                make(body),
+                make(body.replace(b":split(',')", b":split('/')")),
+                make(b"string.match=nil; return ('abc'):trim()"),
+                make(b"return ('abc'):trim()"),
+                make(b"return getmetatable('x')"),
+                make(b"return ('%s' % {})", None),
+                make(b"assert(('abc').trim==nil and table.clone==nil and string.split==nil)", None),
+            ],
+        )
+        assert list(map(outcome, replies)) == ["ok", "ok", "ok", "ok", "blocked", "error", "ok"]
+        assert compare(*replies[:2]) == "behavior-mismatch"
+        assert compare(*replies[2:4]) == "behavior-mismatch"
 
     def test_repeated_recording_simulated_input_and_confirmed_trace() -> None:
         raw, _ = execute(
