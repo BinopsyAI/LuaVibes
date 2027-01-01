@@ -132,6 +132,9 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 - [x] Recover guarded Boolean returns and method chains with shared return slots. Check nil, false and truthy operands.
 - [x] Rejoin literal table assignments after a to-be-closed declaration when later register use proves the constructor was private.
 - [x] Model table-valued prototype lookups and a private module cache on explicit request. Include parent changes at callback time and retain the original observation limits.
+- [x] Split a closed Lua 5.1 binding from a later captured local initialized to nil. Verify values selected by branches and escaping callbacks.
+- [x] Preserve constant order in parallel field assignments and two-field records whose comparison uses the enclosing assignment's key.
+- [x] Recover LuaJIT single-result calls behind Boolean guards after the argument expressions have been reconstructed.
 
 ## Completion criteria
 

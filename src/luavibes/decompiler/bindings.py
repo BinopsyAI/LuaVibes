@@ -873,6 +873,41 @@ def _loop_capture_initializer(ssa: SSA, join: int, captured: Value) -> Value | N
     return None
 
 
+def _final_nullable_capture(
+    ssa: SSA, reg: int, site: int, previous: int, last: int, repeating: list[int]
+) -> Value | None:
+    """Find a fresh nil local and its conditional definitions after a close."""
+    cfg = ssa.cfg
+    joined = ssa.reads[site].get(reg)
+    if joined is None or not joined[1]:
+        return None
+    join = ssa.lifetimes[joined][0]
+    phi = ssa.phis.get(join, {}).get(reg)
+    if (
+        phi is None
+        or phi.value != joined
+        or not previous < last < join <= site
+        or not cfg.dominates(cfg.owner[join], cfg.owner[site])
+    ):
+        return None
+    values = set(phi.incoming.values())
+    if not values or any(not v[1] for v in values):
+        return None
+    initial = min(values, key=lambda v: ssa.lifetimes[v][0])
+    start = ssa.lifetimes[initial][0]
+    if (
+        not previous < start < last
+        or cfg.code[start].name != "LOADNIL"
+        or ssa.writes[start] != {reg: initial}
+        or not cfg.dominates(cfg.owner[start], cfg.owner[join])
+        or not ssa.private_join(phi, start, join)
+        or any(repeating[start : join + 1])
+        or {v[reg] for v in ssa.writes[start:join] if reg in v} != values
+    ):
+        return None
+    return initial
+
+
 def closed_intervals(
     ssa: SSA,
     names: Names,
@@ -973,6 +1008,7 @@ def closed_intervals(
         for site_index, pc in enumerate(sites):
             at = bisect_left(ends, pc)
             terminal = at == len(ends)
+            first_value = None
             if cfg.code[pc].a == reg:
                 break
             if terminal:
@@ -994,7 +1030,11 @@ def closed_intervals(
                         # A mutable terminal binding can be assigned after
                         # capture in the same nonrepeating basic block.
                         last = last_write.get(reg, -1)
-                        if not (
+                        if terminal_captures and infer_closed_captures:
+                            first_value = _final_nullable_capture(
+                                ssa, reg, pc, ends[-1], last, repeating
+                            )
+                        if first_value is None and not (
                             jit
                             and init_pc < pc < last
                             and cfg.owner[init_pc] == cfg.owner[pc] == cfg.owner[last]
@@ -1061,6 +1101,10 @@ def closed_intervals(
                 else -1
             )
             through_test = False
+            if first_value is not None:
+                start, value = ssa.lifetimes[first_value][0], first_value
+                through_test = True
+                expanded = True
             if (
                 generic_head >= 0
                 and (initial := _loop_capture_initializer(ssa, start, value)) is not None
@@ -1151,7 +1195,32 @@ def closed_intervals(
                     break
                 expanded = True
             initializer = cfg.code[start]
-            new_nil = physical_close and initializer.name == "LOADNIL"
+            if (
+                terminal
+                and terminal_captures
+                and initializer.name == "LOADNIL"
+                and last_write.get(reg) == start
+                and cfg.owner[start] == cfg.owner[pc]
+                and not repeating[start]
+            ):
+                # The last nil binding closes on return. A synthetic
+                # trailing RETURN does not end another lexical scope.
+                end = len(cfg.code)
+            new_nil = (
+                physical_close or (terminal and terminal_captures)
+            ) and initializer.name == "LOADNIL"
+            private_closure = (
+                physical_close
+                and infer_closed_captures
+                and initializer.name == "CLOSURE"
+                and initializer.a == reg
+                and reg not in cfg.effects[start].reads
+                and all(
+                    0 <= use < end and cfg.owner[use] == cfg.owner[start]
+                    for use in ssa.uses.get(value, ())
+                )
+            )
+            expanded |= private_closure
             new_call = (
                 physical_close
                 and initializer.name == "CALL"
@@ -1180,6 +1249,7 @@ def closed_intervals(
                 )
                 or (
                     not (jit and initializer.name in ("CLOSURE", "LOADNIL"))
+                    and not private_closure
                     and not new_nil
                     and initializer.semantic
                     not in (
@@ -1203,6 +1273,8 @@ def closed_intervals(
                 if terminal
                 else _interval_values(ssa, start, end, reg)
             )
+            if first_value is not None:
+                values.add(ssa.reads[pc][reg])
             if not values:
                 break
             # Neither a regular read nor a phi edge may carry this

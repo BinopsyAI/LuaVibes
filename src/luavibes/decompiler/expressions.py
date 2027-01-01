@@ -11,6 +11,7 @@ from .assignments import assignments
 from .ast import Expr, Statement, invert, truth
 from .fold import Folder, _before, _key, _record_minimum, _single_value, _table_sizes
 from .jit_tables import place_constants, positional
+from .simplify import jit_boolean_return
 
 
 def _binding(stmt: Statement) -> bool:
@@ -2573,8 +2574,118 @@ def _field_expression(folder: Folder, out: list[Statement], store: Statement) ->
     return False
 
 
+def _comparison_record(folder: Folder, out: list[Statement], publish: Statement) -> bool:
+    """Rejoin a record whose enclosing field introduced a comparison operand."""
+    ssa = folder.ssa
+    cfg = ssa.cfg
+    op = cfg.code[publish.pc]
+    if (
+        folder.jit
+        or folder.delayed_method
+        or op.version not in ("5.4", "5.5")
+        or op.name != "SETFIELD"
+        or op.k
+        or not 0 <= op.a < op.c
+        or publish.start != publish.pc
+        or publish.pc in folder.targets
+        or publish.kind != "assign"
+        or len(publish.lhs) != 1
+        or publish.lhs[0].kind not in ("field", "index")
+        or _key(publish.lhs[0]) is None
+        or len(publish.rhs) != 1
+        or (ref := publish.rhs[0]).kind != "reg"
+        or (ref.reg, ref.pc) != (op.c, op.pc)
+        or (owner := ssa.reads[op.pc].get(op.c)) is None
+        or not owner[1]
+        or len(uses := ssa.uses[owner]) != 3
+        or uses[-1] != op.pc
+    ):
+        return False
+    start = ssa.lifetimes[owner][0]
+    alloc = cfg.code[start]
+    if (
+        alloc.name != "NEWTABLE"
+        or _table_sizes(alloc) != (0, 2)
+        or folder.local_starts.get(owner, op.pc + 1) <= op.pc
+        or not folder._private_fill(start, op.pc, op.c)
+        or len(out) < 4
+    ):
+        return False
+    init, comparison, first, last = out[-4:]
+    if (
+        not _binding(init)
+        or init.start != init.pc
+        or init.pc != start
+        or init.lhs[0].reg != op.c
+        or init.rhs[0].kind != "table"
+        or init.rhs[0].args
+        or not _binding(comparison)
+        or comparison.start != init.last + 1
+        or cfg.code[comparison.pc].semantic not in COMPARE
+        or comparison.rhs[0].kind != "bin"
+        or comparison.rhs[0].text not in ("==", "~=", "<", "<=", ">", ">=")
+        or first.start != first.pc
+        or last.start != first.last + 1
+        or last.last + 1 != op.pc
+        or [first.pc, last.pc] != uses[:2]
+        or len(first.rhs) != 1
+        or len(last.rhs) != 1
+        or not (
+            last.rhs[0].kind in ("call", "method")
+            or (last.rhs[0].kind == "bin" and last.rhs[0].text in ("and", "or"))
+        )
+        or not _private_value(folder, comparison, first.rhs[0], first.pc)
+    ):
+        return False
+    fields = []
+    for field, producer in ((first, comparison), (last, last)):
+        write = cfg.code[field.pc]
+        value = _single_value(producer)
+        if (
+            field.kind != "assign"
+            or len(field.lhs) != 1
+            or write.name != "SETFIELD"
+            or write.a != op.c
+            or (left := field.lhs[0]).kind not in ("field", "index")
+            or _key(left) is None
+            or (left.args[0].reg, left.args[0].text) != (op.c, ref.text)
+            or any(node.reg == op.c for node in value.walk())
+        ):
+            return False
+        fields.append(Expr("pair", left.text, (*left.args[1:], value), pc=field.pc))
+
+    # Of the constants that the comparison reads before the first store,
+    # only the outer field name can have entered the pool before the inner
+    # key. The outer assignment accounts for that earlier insertion.
+    first_use = folder._first_puc_constant_uses()
+    key = cfg.code[first.pc].b
+    early = {
+        slot
+        for effect in cfg.effects[comparison.start : comparison.last + 1]
+        for slot in effect.constants
+        if slot < key and first_use[slot] >= comparison.start
+    }
+    if early != {op.b} or folder._field_order(comparison, first) != "value":
+        return False
+    # The outer assignment must still introduce its key before its RHS.
+    # Commit the consumed field reads only if that assignment accepts the table.
+    table = replace(init.rhs[0], args=tuple(fields))
+    completed = replace(init, rhs=(table,), last=last.last)
+    candidate = replace(publish, kind="store")
+    reads = {(pc, op.c) for pc in uses[:-1]} - folder.consumed
+    folder.consumed.update(reads)
+    if not folder._fold(completed, candidate):
+        folder.consumed.difference_update(reads)
+        return False
+    publish.start, publish.rhs = init.start, candidate.rhs
+    del out[-4:]
+    return True
+
+
 def _record(folder: Folder, out: list[Statement], store: Statement) -> None:
     """A comparison or short circuit can finish a named constructor field."""
+    if _comparison_record(folder, out, store):
+        return
     if (
         not out
         or not _binding(out[-1])
@@ -3521,6 +3632,7 @@ def recover_values(folder: Folder, items: list[Statement], helper: str | None) -
                     if _jit_record(folder, out, stmt):
                         continue
                     _jit_argument(folder, out, stmt)
+                    jit_boolean_return(folder, out, stmt)
                 else:
                     _delayed_list(folder, out, stmt)
                     _delayed_open_list(folder, out, stmt)

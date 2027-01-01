@@ -1529,6 +1529,104 @@ def _logical_result(arm: Statement, folder: Folder) -> Statement:
     return replace(other, start=arm.start, last=second, rhs=(result,))
 
 
+def jit_boolean_return(folder: Folder, out: list[Statement], ret: Statement) -> None:
+    """Retry a Boolean/call join once the guarded call arguments have folded."""
+    if (
+        folder.jit is None
+        or ret.kind != "return"
+        or len(ret.rhs) != 1
+        or (ref := ret.rhs[0]).kind != "reg"
+        or ref.text in folder.local_names
+        or not out
+        or (arm := out[-1]).kind != "if"
+        or not arm.body
+        or not arm.other
+        or len(arm.body) + len(arm.other) != 3
+        or not _assignment(value := arm.body[0])
+        or value.rhs[0].kind not in ("call", "method")
+        or (joined := _logical_result(arm, folder)) is arm
+        or not _same(joined.lhs[0], ref)
+        or joined.lhs[0].reg != ref.reg
+        or not ret.start == ret.pc == ret.last == joined.last + 1
+        or folder.returned_local(joined, ret)
+    ):
+        return
+    op = folder.ssa.cfg.code[ret.pc]
+    if (op.name, op.a, op.b) != ("RETURN", ref.reg, 2):
+        return
+    predicate = _jit_boolean_return_test(arm, value, joined, ret, folder)
+    if predicate is not None:
+        out.pop()
+        ret.rhs = (replace(joined.rhs[0], args=(predicate, joined.rhs[0].args[1])),)
+        ret.start = arm.start
+
+
+def _jit_boolean_return_test(
+    arm: Statement, value: Statement, joined: Statement, ret: Statement, folder: Folder
+) -> Expr | None:
+    """Prove the branch materializes an explicit negation in a fresh return slot."""
+    jit = folder.jit
+    assert jit is not None
+    cfg = folder.ssa.cfg
+    code = cfg.code
+    reg = joined.lhs[0].reg
+    skip = value.last + 1
+    test, branch = code[arm.pc], code[arm.last]
+    alternate = arm.other[0]
+    # The conditional jump releases the guard's temporary, and the two
+    # jumps to the join reserve exactly one slot for their result.
+    if (
+        arm.last != arm.pc + 1
+        or test.name != "TEST"
+        or bool(test.c) != (joined.rhs[0].text == "and")
+        or branch.name != "JMP"
+        or branch.target != alternate.pc
+        or (code[value.pc].name, code[value.pc].a, code[value.pc].c) != ("CALL", reg, 2)
+        or jit.jit_jump_bases.get(jit.native_pcs[branch.pc]) != reg
+        or any(jit.jit_jump_bases.get(jit.native_pcs[pc]) != reg + 1 for pc in (skip, skip + 2))
+    ):
+        return None
+    ssa = folder.ssa
+    phi = ssa.phis.get(ret.pc, {}).get(reg)
+    if phi is None or phi.incoming != {
+        cfg.owner[value.pc]: ssa.writes[value.pc].get(reg),
+        cfg.owner[alternate.pc]: ssa.writes[alternate.pc].get(reg),
+    }:
+        return None
+
+    leaf = arm.rhs[0]
+    while leaf.kind == "un" and leaf.text == "not ":
+        leaf = leaf.args[0]
+    if leaf.kind not in ("reg", "name", "field", "index", "call", "method"):
+        return None
+    # The final NOT is encoded in the test and the released jump slot.
+    # Earlier NOTs remain in the bytecode, even if condition folding
+    # already removed them from the truth-only AST.
+    count, source, pc = 1, test.a, test.pc
+    while pc > arm.start and code[pc - 1].name == "NOT" and code[pc - 1].a == source:
+        pc -= 1
+        source = code[pc].b
+        count += 1
+        if count > 8:
+            return None
+    if leaf.kind == "reg":
+        if pc != arm.start or source != leaf.reg:
+            return None
+    elif not (
+        arm.start < pc
+        and source in ssa.writes[pc - 1]
+        and (
+            (leaf.kind in ("field", "index") and code[pc - 1].name == "GETTABLE")
+            or (leaf.kind == "name" and code[pc - 1].name in ("GETGLOBAL", "GETUPVAL"))
+            or (leaf.kind in ("call", "method") and leaf.pc == pc - 1)
+        )
+    ):
+        return None
+    for _ in range(count):
+        leaf = Expr("un", "not ", (leaf,))
+    return leaf
+
+
 def _explicit_fallback(stmt: Statement, folder: Folder) -> Statement:
     """Retain the literal-first branch of a LuaJIT fallback expression."""
     jit = folder.jit

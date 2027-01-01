@@ -768,6 +768,165 @@ def _upvalue_groups(folder: Folder, items: list[Statement]) -> dict[int, _Upvalu
     return groups
 
 
+def _puc_literal_field_stores(
+    folder: Folder, out: list[Statement], stmt: Statement, first_write: dict[int, int]
+) -> None:
+    """Rejoin literal RHS values saved above one stable table receiver."""
+    if (
+        folder.jit
+        or folder.stack_version
+        or folder.delayed_method
+        or not folder.infer_order
+        or len(out) < 2
+        or not 0 <= stmt.start == stmt.pc == stmt.last
+        or len(stmt.lhs) != 1
+        or stmt.lhs[0].kind != "field"
+        or len(stmt.rhs) != 1
+        or stmt.rhs[0].kind != "reg"
+    ):
+        return
+    receiver = stmt.lhs[0].args[0]
+    base = stmt.rhs[0].reg
+    first = first_write.get(base)
+    if (
+        first is None
+        or receiver.kind != "reg"
+        or not 0 <= receiver.reg < base
+        or "[" in receiver.text
+        or receiver.text in folder.captured
+        or receiver.reg in folder.first_capture
+    ):
+        # A setter can rebind a captured receiver between two native stores.
+        return
+    count, remainder = divmod(len(out) - first, 2)
+    after = stmt.pc + 1
+    if not count or remainder or folder.starts_above(base, after):
+        return
+    ssa = folder.ssa
+    cfg = ssa.cfg
+    if (
+        after < len(cfg.code)
+        and (following := cfg.code[after]).semantic == "SETTABLE"
+        and following.a == receiver.reg
+        and base - 1 in first_write
+        and following.c == base - 1
+        and (not following.modern or not following.k)
+    ):
+        # A lower saved operand still awaits its store.
+        return
+    sources = out[first : first + count]
+    stores = [stmt, *reversed(out[first + count :])]
+    start = cursor = sources[0].start
+    if (
+        start < 0
+        or cfg.owner[start] != cfg.owner[stmt.pc]
+        or (receiver_value := ssa.reads[stmt.pc].get(receiver.reg)) is None
+    ):
+        return
+
+    values: list[Expr] = []
+    first_key = last_key = None
+    first_use = folder._first_puc_constant_uses()
+    for i, store in enumerate(stores):
+        if (
+            store.kind != "assign"
+            or store.local
+            or not store.start == store.pc == store.last == stmt.pc - i
+            or len(store.lhs) != 1
+            or store.lhs[0].kind != "field"
+            or len(store.rhs) != 1
+            or store.pc in folder.targets
+        ):
+            return
+        table = store.lhs[0].args[0]
+        binding = ssa.reads[store.pc].get(receiver.reg)
+        if (
+            table.kind != "reg"
+            or table.reg != receiver.reg
+            or table.text != receiver.text
+            or table.pc != store.pc
+            or binding != receiver_value
+        ):
+            return
+        op = cfg.code[store.pc]
+        if op.modern and op.name == "SETFIELD":
+            key, constant = op.b, op.k
+        elif not op.modern and op.name == "SETTABLE" and op.b >= op.rk_base:
+            key, constant = op.b - op.rk_base, op.c >= op.rk_base
+        else:
+            return
+        if op.a != receiver.reg or first_use.get(key) != store.pc:
+            return
+        if last_key is None:
+            first_key = key
+        elif key != last_key + 1:
+            return
+        last_key = key
+        ref = store.rhs[0]
+        if i == count:
+            if not constant or ref.kind != "literal" or cursor != store.pc:
+                return
+            values.append(ref)
+            break
+
+        source = sources[i]
+        reg = base + i
+        if (
+            constant
+            or ref.pc != store.pc
+            or not op.c == ref.reg == reg
+            or first_write.get(reg) != first + i
+            or reg in folder.first_capture
+            or source.kind != "assign"
+            or source.local
+            or not cursor == source.start <= source.pc <= source.last < stores[-1].pc
+            or len(source.lhs) != 1
+            or source.lhs[0].kind != "reg"
+            or source.lhs[0].text in folder.names.scopes
+            or len(source.rhs) != 1
+            or (source.pc, store.pc) in folder.retained_slots
+            or not _private(folder, source, source.lhs[0], ref)
+            or (value := ssa.writes[source.pc].get(reg)) is None
+            or value in folder.local_starts
+        ):
+            return
+        rhs = source.rhs[0]
+        load = cfg.code[source.pc]
+        if rhs.kind == "literal":
+            if load.semantic not in ("LOADK", "LOADBOOL", "LOADNIL"):
+                return
+        elif load.name != "NEWTABLE" or not _literal_table(rhs):
+            return
+        if any(
+            pc != store.pc and not source.start <= pc <= source.last
+            for pc in ssa.uses.get(value, ())
+        ) or any(
+            written < reg
+            for pc in range(source.start, source.last + 1)
+            for written in ssa.writes[pc]
+        ):
+            return
+        values.append(_single_value(source))
+        cursor = source.last + 1
+
+    # The parser interns all destination keys before parsing RHS literals.
+    # An earlier use of a key or an RHS constant before a key is ambiguous.
+    rhs_constants = (slot for pc in range(start, cursor) for slot in cfg.effects[pc].constants)
+    tail_constant = op.c if op.modern else op.c - op.rk_base
+    assert first_key is not None
+    if any(
+        slot < first_key and first_use.get(slot, -1) >= start
+        for slot in (*rhs_constants, tail_constant)
+    ):
+        return
+    stmt.lhs = tuple(store.lhs[0] for store in stores)
+    stmt.rhs = tuple(values)
+    stmt.start = start
+    for reg in range(base, base + count):
+        del first_write[reg]
+    del out[first:]
+
+
 def _new_field_keys(folder: Folder, stores: list[Statement]) -> bool:
     """Check that the stores first reference keys interned in source order."""
     assert folder.jit is not None
@@ -1300,6 +1459,7 @@ def assignments(folder: Folder, items: list[Statement]) -> None:
             following = items[index + 1] if index + 1 < len(items) else None
             _nil_field_stores(folder, out, stmt, following, first_write)
             _saved_field_values(folder, out, stmt, first_write)
+            _puc_literal_field_stores(folder, out, stmt, first_write)
             _field_stores(folder, out, stmt, first_write)
             _parallel(folder, out, stmt, first_write)
             for slot in stmt.lhs:
