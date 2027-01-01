@@ -93,6 +93,10 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 - [x] Restore short-circuit operands in Lua 5.1 accumulator updates and record appends. Test callbacks that replace the destination or its key.
 - [x] Recognize nested Boolean arguments in Lua 5.1 calls and guarded calls on both sides of a Lua 5.4 or 5.5 equality test.
 - [x] Preserve the result of a skipped operand in a compound Lua 5.1 return, including nil and non-Boolean values.
+- [x] Recover a comparison with a defaulted operand and keep a double negation on the group that produced the Boolean.
+- [x] Preserve a LuaJIT receiver while evaluating nested calls and concatenations in a conditional field update.
+- [x] Check the order of LuaJIT upvalue writes against capture numbering and retain the arity of a final call or vararg.
+- [x] Recover closure assignments that reproduce the same empty template on both historical and current LuaJIT 2.0 writers.
 
 ## Completion criteria
 

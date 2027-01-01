@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from itertools import pairwise
 
 from .ast import Expr, Statement
 from .fold import Folder, _single_value
@@ -323,7 +324,7 @@ def _upvalue_source(folder: Folder, part: Statement, store: Statement, reg: int)
         or len(part.lhs) != 1
         or len(part.rhs) != 1
         or part.lhs[0].kind != "reg"
-        or folder.ssa.cfg.code[part.pc].name == "MOVE"
+        or (not folder.jit and folder.ssa.cfg.code[part.pc].name == "MOVE")
         or part.lhs[0].text in folder.names.scopes
         or reg in folder.first_capture
         or (part.pc, store.pc) in folder.retained_slots
@@ -453,76 +454,223 @@ def _puc_upvalue_pair(
 
 
 def _released_pair(folder: Folder, following: Statement | None, after: int, base: int) -> bool:
-    """Use a subsequent call or return at the temporary base as scope evidence."""
-    cfg = folder.ssa.cfg
-    if after >= len(cfg.code) or after in folder.targets:
-        return False
+    """Use a subsequent expression at the temporary base as scope evidence."""
+    ssa = folder.ssa
+    cfg = ssa.cfg
     if (
-        following is None
-        or following.kind not in ("call", "return")
+        after >= len(cfg.code)
+        or after in folder.targets
+        or following is None
         or following.start != after
         or following.pc < after
         or cfg.owner[following.pc] != cfg.owner[after]
+        or base not in ssa.writes[after]
+        or base in ssa.reads[after]
     ):
         return False
+    if following.kind == "assign" and len(following.lhs) == 1:
+        local = following.lhs[0]
+        scope = folder.names.scopes.get(local.text)
+        return (
+            local.kind == "reg"
+            and local.reg == base
+            and scope is not None
+            and scope[0] == following.last + 1
+        )
     tail = cfg.code[following.pc]
     return (
-        tail.name in ("CALL", "TAILCALL", "RETURN")
+        following.kind in ("call", "return")
+        and tail.name in ("CALL", "TAILCALL", "RETURN")
         and tail.a == base
-        and base in folder.ssa.writes[after]
-        and base not in folder.ssa.reads[after]
     )
 
 
-def _upvalue_pairs(folder: Folder, items: list[Statement]) -> set[int]:
-    """Find adjacent private operands followed by two reverse SETUPVAL stores."""
-    if not folder.jit:
-        return set()
-    cfg = folder.ssa.cfg
-    pairs: dict[int, int] = {}
-    for end in range(len(items) - 1, 2, -1):
-        left, right, right_store, left_store = items[end - 3 : end + 1]
-        if not left_store.rhs or (base := left_store.rhs[0].reg) < 0:
-            continue
+@dataclass(frozen=True, slots=True)
+class _UpvalueGroup:
+    first: int
+    base: int
+    sources: int
+    omitted: bool
+
+
+def _jit_upvalue_operand(folder: Folder, store: Statement) -> int | None:
+    """Identify a register store or a native immediate store (indicated by -1)."""
+    if (
+        not (jit := folder.jit)
+        or store.kind != "assign"
+        or store.local
+        or not 0 <= store.start <= store.pc == store.last
+        or len(store.lhs) != 1
+        or store.lhs[0].kind != "name"
+        or "[" in store.lhs[0].text
+        or len(store.rhs) != 1
+    ):
+        return None
+    code = folder.ssa.cfg.code
+    op = code[store.pc]
+    if op.name != "SETUPVAL":
+        return None
+    ref = store.rhs[0]
+    if store.start == store.pc and ref.kind == "reg" and (ref.reg, ref.pc) == (op.a, op.pc):
+        return ref.reg
+    if (
+        ref.kind == "literal"
+        and store.start + 1 == store.pc
+        and (code[store.start].name, code[store.start].a) == ("LOADK", op.a)
+        and jit.native_pcs[store.start] == jit.native_pcs[store.pc]
+    ):
+        # USETP, USETN and USETS lower to a synthetic constant load.
+        return -1
+    return None
+
+
+def _jit_upvalue_tail(folder: Folder, store: Statement, base: int) -> tuple[int, ...]:
+    """Find store PCs in a folded open-result write or omitted nil result."""
+    jit = folder.jit
+    if (
+        jit is None
+        or store.kind != "assign"
+        or store.local
+        or not 0 <= store.start <= store.pc <= store.last
+        or len(store.rhs) != 1
+        or not store.lhs
+        or any(e.kind != "name" or "[" in e.text for e in store.lhs)
+    ):
+        return ()
+    ssa = folder.ssa
+    code = ssa.cfg.code
+    op = code[store.pc]
+    width = len(store.lhs)
+    if width == 1:
         if (
-            not _upvalue_source(folder, left, left_store, base)
-            or not _upvalue_source(folder, right, right_store, base + 1)
-            or left.last + 1 != right.start
-            or right.last + 1 != right_store.pc
-            or right_store.pc + 1 != left_store.pc
-            or cfg.owner[left.start] != cfg.owner[left_store.pc]
-            or any(
-                node.reg >= base or node.kind == "function"
-                for part in (left, right)
-                for node in part.rhs[0].walk()
+            store.rhs[0] == Expr("literal", "nil")
+            and store.start + 1 == store.pc == store.last
+            and (code[store.start].name, code[store.start].a) == ("LOADK", base)
+            and (op.name, op.a) == ("SETUPVAL", base)
+            and jit.native_pcs[store.start] + 1 == jit.native_pcs[store.pc]
+            and (source := ssa.writes[store.start].get(base)) is not None
+            and ssa.uses.get(source) == [store.pc]
+        ):
+            # A physical KPRI followed by USETV supplies a padded result.
+            return (store.pc,)
+        return ()
+
+    if (
+        op.name not in ("CALL", "VARARG")
+        or op.a != base
+        or (op.c if op.name == "CALL" else op.b) != width + 1
+        or store.rhs[0].kind not in ("call", "method", "vararg")
+        or not store.rhs[0].expand
+        or any(node.kind == "function" for node in store.rhs[0].walk())
+        or store.last != store.pc + width
+    ):
+        return ()
+    pcs = tuple(range(store.last, store.pc, -1))
+    for reg, pc in enumerate(pcs, base):
+        source = ssa.writes[op.pc].get(reg)
+        if (
+            (code[pc].name, code[pc].a) != ("SETUPVAL", reg)
+            or source is None
+            or ssa.uses.get(source) != [pc]
+        ):
+            return ()
+    return pcs
+
+
+def _upvalue_groups(folder: Folder, items: list[Statement]) -> dict[int, _UpvalueGroup]:
+    """Find private RHS values followed by LuaJIT's right-to-left upvalue stores."""
+    if not folder.jit:
+        return {}
+    cfg = folder.ssa.cfg
+    groups: dict[int, _UpvalueGroup] = {}
+    starts: dict[int, int] = {}
+    limit = len(items)
+    for end in range(len(items) - 1, 1, -1):
+        if end >= limit or (base := _jit_upvalue_operand(folder, items[end])) is None or base < 0:
+            continue
+        stores: list[Statement] = []
+        store_pcs: list[int] = []
+        omitted = False
+        tail: tuple[int, ...] = ()
+        for index in range(end, -1, -1):
+            store = items[index]
+            if stores and store.last + 1 != stores[-1].start:
+                break
+            reg = _jit_upvalue_operand(folder, store)
+            next_reg = base + len(stores)
+            if reg == next_reg:
+                stores.append(store)
+                store_pcs.append(store.pc)
+                continue
+            if reg is not None and reg < base:
+                tail = (store.pc,)
+            elif reg is None and stores:
+                tail = _jit_upvalue_tail(folder, store, next_reg)
+                omitted = len(tail) == 1
+            else:
+                tail = ()
+            break
+        sources = len(stores)
+        if tail:
+            stores.append(store)
+            store_pcs.extend(tail)
+        count = len(store_pcs)
+        first = end + 1 - len(stores) - sources
+        if count < 2 or first < 0 or sources == 0:
+            continue
+        producers = items[first : first + sources]
+        start = producers[0].start
+        if (
+            start < 0
+            or cfg.owner[start] != cfg.owner[items[end].pc]
+            or producers[-1].last + 1 != stores[-1].start
+            or any(a.last + 1 != b.start for a, b in pairwise(producers))
+            or not all(
+                _upvalue_source(folder, part, store, base + offset)
+                and all(node.reg < base and node.kind != "function" for node in part.rhs[0].walk())
+                for offset, (part, store) in enumerate(
+                    zip(producers, stores[:sources], strict=True)
+                )
             )
         ):
             continue
-        destinations = (cfg.code[left_store.pc].b, cfg.code[right_store.pc].b)
-        if destinations[0] == destinations[1] or left_store.lhs == right_store.lhs:
+        destinations = [cfg.code[pc].b for pc in store_pcs]
+        if (
+            len(set(destinations)) != count
+            or len({value.text for store in stores for value in store.lhs}) != count
+        ):
             continue
-        # The parser resolves both destinations before seeing any RHS.
-        # A separate pair of local initializers can first mention these
-        # upvalues in a different order.
+        # LuaJIT resolves all destinations before evaluating any RHS.
+        # Previously numbered captures preserve their original positions.
         first_use = folder.first_upvalue_uses()
-        introduced = [uv for uv in destinations if first_use[uv] >= left.start]
+        introduced = [uv for uv in destinations if first_use[uv] >= start]
         if introduced and (
             introduced != sorted(introduced)
             or any(
-                uv < introduced[-1] and uv not in destinations and left.start <= pc < right_store.pc
+                uv < introduced[-1] and uv not in destinations and start <= pc <= store_pcs[-1]
                 for uv, pc in first_use.items()
             )
         ):
             continue
-        after = left_store.pc + 1
+        after = items[end].pc + 1
         following = items[end + 1] if end + 1 < len(items) else None
-        if (
-            following is not None and following.start == after and pairs.get(end + 4) == base
-        ) or _released_pair(folder, following, after, base):
-            # A later pair using these same slots can also establish
-            # release, provided it is itself followed by a scratch window.
-            pairs[end] = base
-    return set(pairs)
+        released = (
+            following is not None and following.start == after and starts.get(end + 1) == base
+        ) or _released_pair(folder, following, after, base)
+        if not released and not (
+            after < len(cfg.code)
+            and cfg.code[after].name == "RETURN"
+            and all(reg < base for reg in cfg.effects[after].reads)
+            and sum(first_use[uv] == pc for uv, pc in zip(destinations, store_pcs, strict=True))
+            >= 2
+        ):
+            # A terminal return need not allocate a new slot. Two captures
+            # numbered opposite their first stores show they were LHS names.
+            continue
+        groups[end] = _UpvalueGroup(first, base, sources, omitted)
+        starts[first] = base
+        limit = first
+    return groups
 
 
 def _literal_fields(
@@ -814,29 +962,33 @@ def assignments(folder: Folder, items: list[Statement]) -> None:
     """Track bindings in this lexical block while consuming private copies."""
     first_write: dict[int, int] = {}
     out: list[Statement] = []
-    pairs = _upvalue_pairs(folder, items)
+    groups = _upvalue_groups(folder, items)
     puc51 = folder.paired_tests and not folder.jit and folder.infer_order
     for index, stmt in enumerate(items):
         if stmt.kind == "assign":
             if puc51:
                 _puc_upvalue_pair(folder, out, stmt, first_write)
-            if (
-                index in pairs
-                and len(out) >= 3
-                and all(a is b for a, b in zip(out[-3:], items[index - 3 : index], strict=True))
-            ):
-                left, right, other = out[-3:]
-                base = left.lhs[0].reg
-                if all(
-                    first_write.get(reg) == len(out) - 3 + offset
-                    for offset, reg in enumerate((base, base + 1))
+            if (group := groups.get(index)) is not None:
+                original = items[group.first : index]
+                first = len(out) - len(original)
+                if (
+                    first >= 0
+                    and all(a is b for a, b in zip(out[first:], original, strict=True))
+                    and all(
+                        first_write.get(group.base + i) == first + i for i in range(group.sources)
+                    )
                 ):
-                    stmt.lhs += other.lhs
-                    stmt.rhs = (_single_value(left), _single_value(right))
-                    stmt.start = left.start
-                    del first_write[base]
-                    del first_write[base + 1]
-                    del out[-3:]
+                    producers = original[: group.sources]
+                    stores = [stmt, *reversed(original[group.sources :])]
+                    values = tuple(_single_value(part) for part in producers)
+                    if len(values) < len(stores) and not group.omitted:
+                        values += stores[-1].rhs
+                    stmt.lhs = tuple(value for store in stores for value in store.lhs)
+                    stmt.rhs = values
+                    stmt.start = producers[0].start
+                    for reg in range(group.base, group.base + group.sources):
+                        del first_write[reg]
+                    del out[first:]
             following = items[index + 1] if index + 1 < len(items) else None
             _nil_field_stores(folder, out, stmt, following, first_write)
             _literal_fields(folder, out, stmt, first_write)

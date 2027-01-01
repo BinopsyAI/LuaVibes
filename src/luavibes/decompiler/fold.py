@@ -1928,6 +1928,8 @@ class Folder:
             return False
         target = matches[0]
         edge = (prev.pc, target.pc)
+        if edge in self.retained_slots:
+            return False
         if s.kind == "return" and self.returned_local(prev, s):
             self.retained_slots.add(edge)
             return False
@@ -4212,12 +4214,13 @@ class Folder:
             or read.reg != op.c
             or op.c not in self.ssa.phis.get(store.start, {})
             or any(node.reg == op.c for expr in tmp.rhs for node in expr.walk())
-            or not self.reclaimed(op.a, store.pc + 1)
             or receiver.pc < 0
             or (not modern and code[receiver.pc].name not in ("GETUPVAL", "GETGLOBAL", "GETTABLE"))
         ):
             return 0
-        if key is not None and (key.kind != "literal" or self.jit):
+        if key is not None and (
+            key.kind != "literal" or (self.jit and not key.text.startswith('"'))
+        ):
             if (
                 key.kind != "reg"
                 or key.pc != store.pc
@@ -4229,7 +4232,21 @@ class Folder:
         elif op.b < op.rk_base:
             return 0
         value = self.inline_temporary(tmp, store, store.rhs[0])
-        if value is None or self._field_order(tmp, store) == "value":
+        if value is None:
+            return 0
+        order = self._field_order(tmp, store)
+        if order == "value":
+            return 0
+        if not self.reclaimed(op.a, store.pc + 1) and not (
+            self.jit
+            and code[receiver.pc].name == "GETUPVAL"
+            and store.pc + 2 == len(code)
+            and code[-1].name == "RETURN"
+            and code[-1].b == 1
+            and order == "key"
+        ):
+            # At a terminal LuaJIT store, a key interned before the RHS
+            # distinguishes the assignment from a separate value binding.
             return 0
         if key_init is None:
             address = self.inline_temporary(receiver, replace(store, start=tmp.start), left)
@@ -4330,7 +4347,20 @@ class Folder:
                 ):
                     return False
             elif self.jit:
-                return False
+                if not key.text.startswith('"') or tmp.start < 0:
+                    return False
+                first = self.ssa.cfg.code[tmp.start]
+                # An interned key by itself says nothing about whether
+                # the RHS had a separate local. Check for a read of
+                # the same field or a TESTSET into a reused scratch slot.
+                if self._field_order(tmp, store) != "key" and (
+                    not (
+                        (first.name, first.a, first.b, first.c) == ("GETTABLE", op.c, op.a, op.b)
+                        or (first.name == "TESTSET" and first.b < first.a == op.c)
+                    )
+                    or not self.reclaimed(op.c, store.pc + 1)
+                ):
+                    return False
         if (
             base.kind != "reg"
             or (

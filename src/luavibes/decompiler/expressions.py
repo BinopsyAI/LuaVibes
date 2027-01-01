@@ -7,7 +7,7 @@ from dataclasses import replace
 
 from ..opcodes.tables import BINARY, COMPARE, MM, UNARY
 from .assignments import assignments
-from .ast import Expr, Statement, invert
+from .ast import Expr, Statement, invert, truth
 from .fold import Folder, _before, _key, _record_minimum, _single_value, _table_sizes
 from .jit_tables import place_constants, positional
 
@@ -116,6 +116,57 @@ def _return_test(
     return None
 
 
+def _tested_default(
+    folder: Folder, flat: list[Statement], at: int, predicate: Expr, ref: Expr
+) -> tuple[int, Expr] | None:
+    """A defaulted value compared just before the result's Boolean loads."""
+    if at < 3:
+        return None
+    test = flat[at]
+    left, gate, right = flat[at - 3 : at]
+    ssa = folder.ssa
+    code = ssa.cfg.code
+    reg = ref.reg
+    if (
+        not 0 <= test.start == test.pc
+        or code[test.pc].semantic not in COMPARE
+        or not _binding(left)
+        or not _binding(right)
+        or not left.last + 1 == gate.start == gate.pc
+        or code[gate.pc].name != "TEST"
+        or code[gate.pc].a != reg
+        or _return_test(folder, gate, right.start) is None
+        or gate.dest != test.pc
+        or right.last + 1 != test.pc
+        or right.rhs[0].kind != "literal"
+        or not 0 <= left.start
+        or any(
+            (part.lhs[0].reg, part.lhs[0].text) != (reg, ref.text)
+            or (part.pc, use) in folder.retained_slots
+            or (part.pc, use) in folder.guidance.retain
+            for part, use in ((left, gate.pc), (right, test.pc))
+        )
+        or (initial := ssa.writes[left.pc].get(reg)) is None
+        or ssa.reads[gate.pc].get(reg) != initial
+        or (final := ssa.writes[right.pc].get(reg)) is None
+        or not (phi := ssa.phis.get(test.pc, {}).get(reg))
+        or set(phi.incoming.values()) != {initial, final}
+        or ssa.uses.get(phi.value) != [test.pc]
+        or not ssa.private_join(phi, left.start, test.pc)
+    ):
+        return None
+    reads = [e for e in predicate.walk() if e.kind == "reg" and e.reg == reg]
+    if len(reads) != 1 or (reads[0].pc, reads[0].text) != (test.pc, ref.text):
+        return None
+    value = Expr(
+        "bin",
+        "or" if code[gate.pc].c else "and",
+        (_single_value(left), _single_value(right)),
+        span=(left.start, right.last),
+    )
+    return at - 3, predicate.substitute(reads[0], value)
+
+
 def _return_window(
     folder: Folder, flat: list[Statement], stop: int
 ) -> tuple[int, Statement] | None:
@@ -142,7 +193,7 @@ def _return_window(
     jump, no, yes = code[end - 3 : end]
     if (
         jump.name != "JMP"
-        or jump.target != end
+        or jump.target not in (end, yes.pc)
         or (no.name, no.a, no.b, no.c) != ("LOADBOOL", reg, 0, 1)
         or (yes.name, yes.a, yes.b, yes.c) != ("LOADBOOL", reg, 1, 0)
     ):
@@ -174,7 +225,24 @@ def _return_window(
             return None
     transfer = flat[at]
     tail = flat[at - 1]
-    if (
+    joined_guard = False
+    operand = False
+    boolean = False
+    normalize = False
+
+    def convert(value: Expr) -> Expr:
+        return Expr("un", "not ", (Expr("un", "not ", (value,)),))
+
+    if jump.target == yes.pc:
+        condition = _return_test(folder, transfer, no.pc)
+        if condition is None:
+            return None
+        boolean = True
+        if merged := _tested_default(folder, flat, at, condition, ref):
+            at, condition = merged
+            joined_guard = True
+        expr = truth(condition)
+    elif (
         transfer.kind != "jump"
         or transfer.body
         or not transfer.start == transfer.pc == transfer.last == jump.pc
@@ -183,9 +251,24 @@ def _return_window(
     ):
         return None
 
-    expr = _single_value(tail)
-    at -= 1
-    joined_guard = False
+    else:
+        expr = _single_value(tail)
+        # PUC pushes a final double negation to the last value. Earlier
+        # tests in the same expression jump straight to the Boolean
+        # loads. Preserve the conversion on the group, once.
+        if (
+            expr.kind == "un"
+            and expr.text == "not "
+            and expr.args[0].kind == "un"
+            and expr.args[0].text == "not "
+            and jump.pc >= 2
+            and all(
+                (op.name, op.a, op.b) == ("NOT", reg, reg) for op in code[jump.pc - 2 : jump.pc]
+            )
+        ):
+            normalize = True
+            expr = expr.args[0].args[0]
+        at -= 1
     while at and stop - at < 64:
         tail_start = flat[at].start
         test = flat[at - 1]
@@ -193,18 +276,31 @@ def _return_window(
         # that preserves nil or another non-Boolean in the result slot.
         if test.dest in (no.pc, yes.pc):
             predicate = _return_test(folder, test, tail_start)
-            if predicate is None or code[test.pc].name == "TEST":
+            if predicate is None:
                 break
             positive = test.dest == yes.pc
+            joined_guard |= code[test.pc].name == "TEST" and boolean
+            boolean = True
+            at -= 1
+            if merged := _tested_default(folder, flat, at, predicate, ref):
+                at, predicate = merged
+                joined_guard = True
+            condition = predicate if positive else invert(predicate)
+            if code[test.pc].name == "TEST":
+                prior_not = test.pc > test.start and code[test.pc - 1].name == "NOT"
+                # A separate conversion can cover a larger subexpression
+                # than the value immediately preceding this TEST. Leave
+                # its boundary to the ordinary Boolean structurer.
+                if normalize and prior_not:
+                    return None
+                if not normalize and not prior_not and truth(condition) is not condition:
+                    return None
             expr = Expr(
                 "bin",
                 "or" if positive else "and",
-                (predicate if positive else invert(predicate), expr),
+                (condition if normalize else truth(condition), expr),
             )
-            at -= 1
             continue
-        if flat[at] is tail:
-            return None
         if (
             test.dest != end
             or not 0 <= test.pc < end
@@ -257,11 +353,19 @@ def _return_window(
             )
             at -= 1
             joined_guard = True
+        # A direct jump to RETURN can preserve a non-Boolean operand.
+        # It lies outside any conversion on the fall-through value.
+        if normalize:
+            expr = convert(expr)
+            normalize = False
+        operand = True
         expr = Expr("bin", "or" if native.c else "and", (left, expr))
 
+    if normalize:
+        expr = convert(expr)
     start = flat[at].start
     if (
-        not joined_guard
+        not (joined_guard or (operand and boolean))
         or any(
             node.reg >= reg or node.kind in ("function", "wrapped", "raw") for node in expr.walk()
         )
@@ -864,14 +968,14 @@ def _logical_index_store(folder: Folder, out: list[Statement], stmt: Statement) 
 
 
 def _jit_field_fallback(folder: Folder, out: list[Statement], store: Statement) -> None:
-    """A folded arithmetic default can complete a read-or-write of the same field."""
+    """Recognize a lazy arithmetic or concatenation operand before a field write."""
     if (
         not folder.jit
         or len(out) < 2
         or store.kind != "assign"
         or len(store.lhs) != 1
         or len(store.rhs) != 1
-        or store.lhs[0].kind != "field"
+        or store.lhs[0].kind not in ("field", "index")
         or store.rhs[0].kind != "reg"
         or store.pc != store.start
     ):
@@ -879,7 +983,7 @@ def _jit_field_fallback(folder: Folder, out: list[Statement], store: Statement) 
     init, guard = out[-2:]
     if (
         not _binding(init)
-        or init.rhs[0].kind != "field"
+        or init.rhs[0].kind not in ("field", "index")
         or not 0 <= init.start == init.pc == init.last
         or init.last + 1 != guard.pc
         or guard.start != guard.pc
@@ -894,7 +998,7 @@ def _jit_field_fallback(folder: Folder, out: list[Statement], store: Statement) 
         or fallback.start != guard.last + 1
         or fallback.pc != fallback.last
         or fallback.last + 1 != store.pc
-        or fallback.rhs[0].kind != "bin"
+        or fallback.rhs[0].kind not in ("bin", "concat")
     ):
         return
     ssa = folder.ssa
@@ -906,11 +1010,20 @@ def _jit_field_fallback(folder: Folder, out: list[Statement], store: Statement) 
         read.name != "GETTABLE"
         or write.name != "SETTABLE"
         or not 0 <= write.a == read.b < reg == write.c < write.rk_base
-        or not read.c == write.b >= write.rk_base
+        or read.c < read.rk_base
+        or write.b < write.rk_base
         or (test.name, test.a, test.c) != ("TEST", reg, 1)
         or branch.name != "JMP"
         or branch.target != store.pc
-        or code[fallback.pc].semantic not in BINARY
+        or not (
+            (fallback.rhs[0].kind == "bin" and code[fallback.pc].semantic in BINARY)
+            or (
+                fallback.rhs[0].kind == "concat"
+                and code[fallback.pc].name == "CONCAT"
+                and code[fallback.pc].b == reg
+                and all(x.reg < reg for x in fallback.rhs[0].walk())
+            )
+        )
         or any(
             x.kind != "reg" or x.reg != reg or x.text != init.lhs[0].text
             for x in (guard.rhs[0].args[0], fallback.lhs[0], store.rhs[0])
@@ -920,11 +1033,21 @@ def _jit_field_fallback(folder: Folder, out: list[Statement], store: Statement) 
         or ssa.reads[guard.pc].get(reg) != start
         or (phi := ssa.phis.get(store.pc, {}).get(reg)) is None
         or phi.incoming != {ssa.cfg.owner[branch.pc]: start, ssa.cfg.owner[fallback.pc]: finish}
-        or not folder.reclaimed(reg, store.pc + 1)
+        or not (
+            folder.reclaimed(reg, store.pc + 1)
+            or (
+                store.pc + 2 == len(code)
+                and code[-1].name == "RETURN"
+                and code[-1].b in (1, 2)
+                and all(r < reg for r in ssa.reads[-1])
+            )
+        )
     ):
         return
     value = Expr("bin", "or", (_single_value(init), _single_value(fallback)))
     tmp = replace(fallback, rhs=(value,), start=init.start)
+    if read.c != write.b and folder._field_order(tmp, store) != "key":
+        return
     if folder._conditional_store(tmp, store):
         del out[-2:]
 
@@ -1717,7 +1840,24 @@ def _upvalue_store_guard(folder: Folder, out: list[Statement], stmt: Statement) 
 
 
 def _late_field_guard(folder: Folder, out: list[Statement], store: Statement) -> None:
-    """A recovered key can expose a private short circuit feeding SETFIELD."""
+    """Retry a lazy field write after its key or value has been recovered."""
+    if folder.jit:
+        # The operand pass can finish the call inside the RHS after the
+        # initial attempt to join it with its saved address.
+        if saved := folder._saved_conditional_store(out, store):
+            del out[-saved:]
+        elif (
+            out
+            and _binding(out[-1])
+            and store.kind == "assign"
+            and len(store.lhs) == 1
+            and store.lhs[0].kind in ("field", "index")
+            and folder._field_order(out[-1], store) == "key"
+            and folder._conditional_store(out[-1], store)
+        ):
+            # The key still precedes the RHS when the receiver is a local.
+            out.pop()
+        return
     if (
         not out
         or store.kind != "assign"

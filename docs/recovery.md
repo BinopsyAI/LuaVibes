@@ -154,6 +154,10 @@ LuaJIT can fill several registers with nil in one instruction. For `row.left, ro
 
 When Lua 5.1 compiles `counts[k] = (counts[k] or 0) + 1`, the addition can overwrite the register that held the short-circuit result. LuaVibes checks that the addition is the only reader of that result before combining the expression. If a later operation uses the old count, the saved value needs its own binding.
 
+A jump to `LOADBOOL` and a jump directly to `RETURN` can have different results. In `return ok and not not (a and b)`, a nil `ok` can reach the return unchanged. When the second expression runs, its result is always a Boolean. LuaVibes follows each jump to place the conversion around the appropriate subexpression.
+
+Two LuaJIT 2.0 writers can produce the same empty template from different source. One writer can omit the reservations for a table's function fields. Another can store a closure from a local into a completed table. When the object order supports both forms, LuaVibes can use one local for successive closures. This preserves the order in which the compiler records each closure and its field name.
+
 When the dump retains the reserved keys, LuaVibes can try several positions for literal fields and compare the resulting hash layout with the serialized one. The search is bounded and keeps the computed values in evaluation order. Several source spellings can still produce identical bytecode. Use `--jit-live-tables` when the order observed by a running program matters. Compiling source directly and loading a dump can give different iteration orders.
 
 ## Sparse LuaJIT lists

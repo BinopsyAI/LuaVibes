@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from itertools import pairwise
 from typing import NamedTuple
 
 from ..literals import literal
@@ -127,6 +128,18 @@ def _record_prefix(folder: Folder, start: int) -> None:
     if (
         hint.dump_nil_keys
         and not jit.templates[start]
+        and keep == len(writes) == len(uses) - 1
+        and _returned_closure_record(folder, start, base, writes, uses[-1])
+    ):
+        # An empty template can come from a historical constructor or from
+        # separate stores on a writer that records nil field reservations.
+        # Allocate each closure before its key while keeping the empty
+        # template and the original stores.
+        folder.retained_slots.update((before + 1, pc) for before, pc in pairwise(writes))
+        return
+    if (
+        hint.dump_nil_keys
+        and not jit.templates[start]
         and all(pc == start + 2 * i and pc - 1 in jit.templates for i, pc in enumerate(writes, 1))
     ):
         # A run of TDUP/TSETS pairs has its own boundary rule. After
@@ -152,6 +165,46 @@ def _record_prefix(folder: Folder, start: int) -> None:
         or (len(computed) > 1 and keep == len(writes))
     ):
         folder.record_fields.update(writes[:keep])
+
+
+def _returned_closure_record(
+    folder: Folder, start: int, base: int, writes: list[int], exit_pc: int
+) -> bool:
+    """Recognize a local-valued field followed by private closure literals."""
+    jit = folder.jit
+    assert jit is not None
+    ssa = folder.ssa
+    cfg = ssa.cfg
+    ret = cfg.code[exit_pc]
+    if (
+        len(writes) < 2
+        or writes[0] != start + 1
+        or cfg.code[writes[0]].c >= base
+        or exit_pc != writes[-1] + 1
+        or (ret.name, ret.a, ret.b) != ("RETURN", base, 2)
+        or cfg.owner[start] != cfg.owner[exit_pc]
+        or jit.jit_tables[start].previous_object_pc > jit.native_pcs[start]
+    ):
+        return False
+    for before, pc in pairwise(writes):
+        value = cfg.code[before + 1]
+        store = cfg.code[pc]
+        if (
+            value.name != "CLOSURE"
+            or value.a != base + 1
+            or store.c != value.a
+            or jit.native_pcs[value.pc] + 1 != jit.native_pcs[pc]
+            or any(at not in cfg.bindings for at in range(value.pc + 1, pc))
+            or any(reg >= base for reg in cfg.effects[value.pc].reads)
+            or (child := ssa.writes[value.pc].get(value.a)) is None
+            or child in folder.local_starts
+            or ssa.reads[pc].get(value.a) != child
+            or ssa.uses.get(child) != [pc]
+            # A later assignment interns its key before compiling its value.
+            or folder._constant_order(Statement("assign", value.pc), pc) != "value"
+        ):
+            return False
+    return True
 
 
 class _Shape(NamedTuple):
