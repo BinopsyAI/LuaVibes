@@ -30,7 +30,7 @@ def _private_value(
     *,
     paired: bool = False,
     receiver: bool = False,
-    closed_callee: bool = False,
+    closed_capture: bool = False,
 ) -> bool:
     """Require a unique definition, or a closed join whose only reader is ref."""
     slot = part.lhs[0]
@@ -40,7 +40,7 @@ def _private_value(
         or (slot.reg, slot.text) != (ref.reg, ref.text)
         or part.last + 1 != end
         or slot.text in folder.local_names
-        or (not closed_callee and folder.observed(ref, ref.pc))
+        or (not closed_capture and folder.observed(ref, ref.pc))
         or (part.pc, ref.pc) in folder.guidance.retain
         # A previous pass can establish that the source occupied
         # a separate lower slot. Keep that decision across joins.
@@ -720,7 +720,7 @@ def _operands(
                 end,
                 paired=paired,
                 receiver=id(ref) in receivers,
-                closed_callee=ref is closed_callee
+                closed_capture=ref is closed_callee
                 and folder.ssa.cfg.code[part.pc].name == "GETGLOBAL",
             )
             or folder.ssa.cfg.code[ref.pc].name == "MOVE"
@@ -1233,6 +1233,100 @@ def _tested_comparison(folder: Folder, out: list[Statement], stmt: Statement) ->
     elif after >= len(folder.ssa.writes) or ref.reg not in folder.ssa.writes[after]:
         return
     stmt.rhs = (stmt.rhs[0].substitute(ref, _single_value(part)),)
+    stmt.start = out.pop().start
+
+
+def _length_arm_reuses_slot(folder: Folder, stmt: Statement, reg: int) -> bool:
+    """Find an arm whose first call opens at the retired length register."""
+    ssa = folder.ssa
+    code = ssa.cfg.code
+    jump = code[stmt.pc + 1]
+    tail = code[stmt.last]
+    for arm in (stmt.body, stmt.other):
+        if (
+            not arm
+            or len(arm[0].rhs) != 1
+            or arm[0].start not in (tail.pc + 1, tail.target, jump.target)
+        ):
+            continue
+        first = arm[0]
+        call = first.rhs[0]
+        if (
+            call.kind in ("call", "method")
+            and call.pc >= first.start
+            and ssa.cfg.owner[call.pc] == ssa.cfg.owner[first.start]
+            and code[call.pc].name in ("CALL", "TAILCALL")
+            and code[call.pc].a == reg
+            and reg in ssa.writes[first.start]
+            and reg not in ssa.reads[first.start]
+        ):
+            return True
+    return False
+
+
+def _tested_length(folder: Folder, out: list[Statement], stmt: Statement) -> None:
+    """Rejoin a conditional value whose length is tested in its scratch slot."""
+    if (
+        stmt.kind != "if"
+        or not out
+        or not _binding(out[-1])
+        or len(stmt.rhs) != 1
+        or not 0 <= out[-1].start <= out[-1].last == stmt.start - 1 < stmt.pc < stmt.last
+    ):
+        return
+    ssa = folder.ssa
+    cfg = ssa.cfg
+    code = cfg.code
+    part = out[-1]
+    length, test, jump = code[stmt.start], code[stmt.pc], code[stmt.pc + 1]
+    reg = length.a
+    comparison = test.semantic in COMPARE
+    value = part.rhs[0]
+    if (
+        length.name != "LEN"
+        or reg != length.b
+        or reg not in ssa.phis.get(length.pc, {})
+        or value.kind != "bin"
+        or value.text not in ("and", "or")
+        or cfg.owner[length.pc] != cfg.owner[test.pc]
+        or jump.name != "JMP"
+        or (not comparison and test.name != "TEST")
+        or (result := ssa.writes[length.pc].get(reg)) is None
+        or ssa.reads[test.pc].get(reg) != result
+        or ssa.uses.get(result) != [test.pc]
+    ):
+        return
+
+    jit = folder.jit
+    if jit and comparison:
+        # The comparison jump records the first free slot, after
+        # releasing the synthesized length and its other operand.
+        if jit.jit_jump_bases.get(jit.native_pcs[jump.pc]) != reg:
+            return
+    elif not _length_arm_reuses_slot(folder, stmt, reg):
+        # Truth tests can record the slot before releasing the operand.
+        # PUC jumps do not encode a scratch boundary at all.
+        return
+
+    predicate = stmt.rhs[0]
+    refs = [
+        node.args[0]
+        for node in predicate.walk()
+        if node.kind == "un"
+        and node.text == "#"
+        and (node.args[0].reg, node.args[0].pc) == (reg, length.pc)
+    ]
+    if len(refs) != 1 or not _before(predicate, refs[0], folder.captured, False):
+        return
+    ref = refs[0]
+    closed = bool(
+        folder.observed(ref, ref.pc)
+        and folder.visible
+        and not any(folder.visible[pc] & (1 << reg) for pc in range(part.start, test.pc + 1))
+    )
+    if not _private_value(folder, part, ref, length.pc, closed_capture=closed):
+        return
+    stmt.rhs = (predicate.substitute(ref, _single_value(part)),)
     stmt.start = out.pop().start
 
 
@@ -3114,6 +3208,7 @@ def recover_values(folder: Folder, items: list[Statement], helper: str | None) -
                 _jit_lazy_index_store(folder, out, stmt)
                 _upvalue_key(folder, out, stmt)
                 _tested_comparison(folder, out, stmt)
+                _tested_length(folder, out, stmt)
                 _tested_receiver(folder, out, stmt)
                 _operands(folder, out, stmt)
                 if (

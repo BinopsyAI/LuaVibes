@@ -950,6 +950,44 @@ class Folder:
             return True
         producer = cfg.code[prev.pc]
         if (
+            op.semantic in BINARY
+            and op.a == op.b == producer.a == reg
+            and consumer.kind == "assign"
+            and len(consumer.lhs) == 1
+            and consumer.lhs[0].reg == reg
+            and op.pc == consumer.pc
+            and (prior := self.ssa.writes[prev.pc].get(reg)) is not None
+            and self.ssa.reads[op.pc].get(reg) == prior
+        ):
+            if (
+                producer.semantic in BINARY
+                and producer.b == reg
+                and prev.start < prev.pc
+                and producer.c == reg + 1
+                and producer.c in self.ssa.reads[prev.pc]
+                and prev.rhs[0].kind == "bin"
+                and prev.rhs[0].args[0].reg == reg
+                and prev.rhs[0].args[0].text == target.text
+            ):
+                # A single expression would keep its partial sums in a
+                # free register above the local until its final operation.
+                return True
+            if (
+                op.c == reg + 1
+                and op.c in self.ssa.reads[op.pc]
+                and producer.name in ("LOADK", "LOADI", "LOADF")
+                and prev.rhs[0].kind == "literal"
+                and isinstance(seed := self.ssa.constants.get(prior), (int, float))
+                and not isinstance(seed, bool)
+                and -128 <= seed <= 127
+                and (producer.name != "LOADK" or producer.bx < producer.rk_base)
+                and op.semantic == "ADD"
+                and consumer.start < op.pc
+            ):
+                # A small numeric literal could use a constant operand.
+                # A load below the computed addend starts a local.
+                return True
+        if (
             not self.paired_tests
             and (op.name == "RETURN1" or (op.name == "RETURN" and op.b == 2))
             and producer.name == "MOVE"
@@ -3187,7 +3225,7 @@ class Folder:
             and not self.jit.templates[init.pc]
             and init.rhs[0].args[0].pc == init.pc + 2
             and hint.previous_object_pc == self.jit.native_pcs[init.pc + 1]
-            and self._private_template_field(init, store.start, store.pc)
+            and self.private_template_field(init.pc, store.start, store.pc)
         )
         first = store.pc + 1
         for pc in range(store.pc + 1, min(len(cfg.code), store.pc + 65)):
@@ -3202,7 +3240,7 @@ class Folder:
                     or not base < op.c < op.rk_base
                 ):
                     return False
-                if table_run and not self._private_template_field(init, first, pc):
+                if table_run and not self.private_template_field(init.pc, first, pc):
                     return False
                 order = self._constant_order(replace(store, start=first, last=pc - 1), pc)
                 if order is not None:
@@ -3232,23 +3270,23 @@ class Folder:
                 first = pc + 1
         return False
 
-    def _private_template_field(self, init: Statement, start: int, pc: int) -> bool:
+    def private_template_field(self, alloc: int, start: int, pc: int) -> bool:
         """Match a single-use TDUP value immediately before its TSETS."""
         jit = self.jit
         if jit is None or start + 1 != pc or start not in jit.templates:
             return False
         ssa = self.ssa
         cfg = ssa.cfg
-        base = init.lhs[0].reg
+        base = cfg.code[alloc].a
         op = cfg.code[pc]
-        owner = ssa.writes[init.pc].get(base)
+        owner = ssa.writes[alloc].get(base)
         child = ssa.writes[start].get(base + 1)
         return (
             op.name == "SETTABLE"
             and op.a == base
             and op.b >= op.rk_base
             and op.c == base + 1
-            and cfg.owner[init.pc] == cfg.owner[start] == cfg.owner[pc]
+            and cfg.owner[alloc] == cfg.owner[start] == cfg.owner[pc]
             and jit.native_pcs[start] + 1 == jit.native_pcs[pc]
             and owner is not None
             and ssa.reads[pc].get(base) == owner
@@ -3958,6 +3996,37 @@ class Folder:
         # SETTABUP reads the upvalue after evaluation of the RHS.
         return self.inline_temporary(tmp, store, value)
 
+    def _guarded_compare_operand(self, stmt: Statement, test: Expr) -> Expr:
+        """Find a single-result call at the start of a LuaJIT comparison."""
+        code = self.ssa.cfg.code
+        if (
+            test.kind != "bin"
+            or test.text not in ("==", "~=", "<", "<=", ">", ">=")
+            or stmt.pc < 0
+            or code[stmt.pc].semantic not in COMPARE
+        ):
+            return test
+        left, right = test.args
+        call = left if left.kind == "call" else right
+        if (
+            call.kind != "call"
+            or call.expand
+            or not 0 <= call.pc < stmt.pc
+            or stmt.start != (call.span[0] if call.span else call.pc)
+            or code[call.pc].name != "CALL"
+            or code[call.pc].c != 2
+        ):
+            return test
+        # A register read on the left may be observable. A materialized
+        # literal on the left can also have been loaded after a reversed
+        # comparison's call, so leave its register order alone.
+        if call is right and (
+            (left.kind == "literal" and left.span)
+            or not _before(test, call, self.captured, self.delayed_method)
+        ):
+            return test
+        return call
+
     def guarded_calls(self, items: list[Statement], *, else_start: int | None = None) -> None:
         """Recover short-circuit expressions in structured statement lists."""
         if self.stack_version or self.delayed_method:
@@ -4012,6 +4081,8 @@ class Folder:
                         call.kind == "bin" and call.text in ("and", "or")
                     ):
                         call = call.args[0]
+                    if self.jit and stmt.kind == "if":
+                        call = self._guarded_compare_operand(stmt, call)
                 if (
                     call.kind == "call"
                     and len(call.args) > 1

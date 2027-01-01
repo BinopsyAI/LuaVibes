@@ -97,6 +97,9 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 - [x] Preserve a LuaJIT receiver while evaluating nested calls and concatenations in a conditional field update.
 - [x] Check the order of LuaJIT upvalue writes against capture numbering and retain the arity of a final call or vararg.
 - [x] Recover closure assignments that reproduce the same empty template on both historical and current LuaJIT 2.0 writers.
+- [x] Retain successive arithmetic updates when intermediate results overwrite a live local. Check the corresponding single-expression form separately.
+- [x] Distinguish a temporary length test from an explicit local and recover a guarded argument in a LuaJIT comparison.
+- [x] Keep a named child ahead of the dense list fields of a LuaJIT template when the object order records that choice.
 
 ## Completion criteria
 

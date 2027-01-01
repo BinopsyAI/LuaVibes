@@ -34,12 +34,69 @@ def mark_record_prefixes(folder: Folder) -> None:
         _record_prefix(folder, start)
 
 
+def _array_with_children(folder: Folder, start: int) -> None:
+    """Keep dense list literals behind a child that allocated the template."""
+    jit = folder.jit
+    assert jit is not None
+    ssa = folder.ssa
+    code = ssa.cfg.code
+    hint = jit.jit_tables[start]
+    slots = jit.templates[start]
+    base = code[start].a
+    if (
+        not slots
+        or len(slots) + 1 != hint.capacity
+        or not all(type(k) is int and k == n and v is not None for n, (k, v) in enumerate(slots, 1))
+        or (owner := ssa.writes[start].get(base)) is None
+        or not (uses := ssa.uses.get(owner, []))
+    ):
+        return
+    # All stores before publication must consume an adjacent private
+    # child. A fresh key before that child indicates a later assignment.
+    fields = []
+    last = start
+    for pc in uses:
+        if (
+            not folder.private_template_field(start, last + 1, pc)
+            or not isinstance(jit.constants[code[pc].b - code[pc].rk_base], bytes)
+            or folder._constant_order(Statement("assign", last + 1), pc) == "key"
+        ):
+            break
+        fields.append(pc)
+        last = pc
+    if not fields:
+        return
+    if hint.previous_object_pc == jit.native_pcs[start + 1]:
+        folder.record_fields.add(fields[0])
+    if len(uses) != len(fields) + 1 or uses[-1] != last + 1:
+        return
+    put = code[uses[-1]]
+    if (
+        put.name == "SETTABLE"
+        and put.a + 1 == base == put.c
+        and put.b >= put.rk_base
+        and type(slot := jit.constants[put.b - put.rk_base]) is int
+        and (parent := ssa.reads[put.pc].get(put.a)) is not None
+        and parent[1]
+        and (at := ssa.lifetimes[parent][0]) < start
+        and ssa.cfg.owner[at] == ssa.cfg.owner[start] == ssa.cfg.owner[put.pc]
+        and (array := jit.jit_tables.get(at))
+        and not array.hash_bits
+        and at not in jit.templates
+        and 0 < slot < array.capacity
+    ):
+        folder.record_fields.update(fields)
+
+
 def _record_prefix(folder: Folder, start: int) -> None:
     jit = folder.jit
     assert jit is not None
     cfg = folder.ssa.cfg
     hint = jit.jit_tables[start]
-    if hint.capacity or start in folder.private_arguments:
+    if start in folder.private_arguments:
+        return
+    if hint.capacity:
+        _array_with_children(folder, start)
         return
     reservations = {k for k, v in jit.templates[start] if isinstance(k, bytes) and v is None}
     if start not in folder.string_templates and len(reservations) < 2:
