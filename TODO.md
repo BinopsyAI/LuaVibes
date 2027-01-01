@@ -77,6 +77,7 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 - [x] Preserve nil, false and single-result calls in interleaved Lua 5.1 return expressions.
 - [x] Rejoin nested method calls and their optional arguments, including a final argument that returns multiple values.
 - [x] Recheck direct runtime controls and expand instruction coverage on paths where the reconstruction differs.
+- [x] Report distinct and shared outcomes for unstable input vectors, including cases where only table lengths changed.
 
 ## Completion criteria
 

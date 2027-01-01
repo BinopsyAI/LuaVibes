@@ -289,9 +289,26 @@ def assessment(samples: list[tuple[Reply, Reply]]) -> dict[str, Any]:
             values.append(item)
         return values
 
-    return dict(
+    report: dict[str, Any] = dict(
         grade=grade, reason=reason, original=observations(left), reconstructed=observations(right)
     )
+    if reason == "unstable-observations":
+        # Diagnose raw observations only after grading. A hole in an input
+        # table can affect the length operator even on a no-op invocation.
+        originals, reconstructions = set(left), set(right)
+        variants = originals | reconstructions
+        lengths_only = (
+            all(outcome(r) == "ok" for r in variants)
+            and len({re.sub(rb"(\{[0-9]+)#[0-9]+:", rb"\1#:", r.output) for r in variants}) == 1
+        )
+        report["variation"] = dict(
+            original_distinct=len(originals),
+            reconstructed_distinct=len(reconstructions),
+            shared_distinct=len(originals & reconstructions),
+            equal_rounds=sum(a == b for a, b in samples),
+            table_lengths_only=lengths_only,
+        )
+    return report
 
 
 def check_transport(profile: str) -> None:

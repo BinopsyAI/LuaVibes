@@ -45,6 +45,7 @@ def test_assessment_preserves_stable_outcomes(
 ) -> None:
     report = assessment([(left, right), (left, right)])
     assert report["grade"] == grade and report["reason"] == reason
+    assert "variation" not in report
     for name, reply in (("original", left), ("reconstructed", right)):
         rows = report[name]
         assert len(rows) == 2
@@ -61,6 +62,47 @@ def test_unstable_side_prevents_a_match_or_mismatch(samples: list[tuple[Reply, R
     assert report["grade"] == "inconclusive"
     assert report["reason"] == "unstable-observations"
     assert len({row["sha256"] for row in report["reconstructed"]}) == 2
+    assert not report["variation"]["table_lengths_only"]
+
+
+def test_sparse_table_borders_are_reported_without_granting_credit() -> None:
+    lo = Reply(0, b"ok|0:|1:{1#0:d2=f,d3=t}")
+    hi = Reply(0, b"ok|0:|1:{1#3:d2=f,d3=t}")
+    result = assessment([(lo, hi), (hi, lo), (hi, hi)])
+    assert result["grade"] == "inconclusive"
+    assert result["variation"] == {
+        "original_distinct": 2,
+        "reconstructed_distinct": 2,
+        "shared_distinct": 2,
+        "equal_rounds": 1,
+        "table_lengths_only": True,
+    }
+    assert result["original"][0]["sha256"] != result["original"][1]["sha256"]
+    assert assessment([(lo, hi)] * 3)["grade"] == "behavior-mismatch"
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        Reply(0, b"ok|0:|1:{2#3:d2=f,d3=t}"),
+        Reply(0, b"ok|0:|1:{1#3:d2=t,d3=t}"),
+        Reply(0, b"ok|0:|1:s7b3123333a"),
+        Reply(0, b"limit"),
+        Reply(301, b""),
+    ],
+)
+def test_unstable_replies_keep_identities_values_and_failures_distinct(other: Reply) -> None:
+    lo = Reply(0, b"ok|0:|1:{1#0:d2=f,d3=t}")
+    hi = Reply(0, b"ok|0:|1:{1#3:d2=f,d3=t}")
+    result = assessment([(lo, other), (hi, other)])
+    assert result["grade"] == "inconclusive"
+    assert result["variation"] == {
+        "original_distinct": 2,
+        "reconstructed_distinct": 1,
+        "shared_distinct": 0,
+        "equal_rounds": 0,
+        "table_lengths_only": False,
+    }
 
 
 def test_read_vectors_decodes_typed_values_and_defaults() -> None:
