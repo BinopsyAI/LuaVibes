@@ -16,6 +16,7 @@ if jit then assert(not jit.status()) end
 local denied, exhausted, unsupported, event_limit = {}, {}, {}, {}
 local blocked = false
 local dependency, opaque, anonymous = nil, false, 0
+local allow_global_writes=false
 local env, mocks = {}, {}
 local invocations, pending = {}, {}
 local event_targets, retained_events = {}, {}
@@ -88,7 +89,7 @@ local function encode(nodes)
     if (category=="function" or category=="table") and mocks[v] then return mocks[v] end
     -- A dependency may retain a callback, or a module may export it.
     -- Shapes alone are insufficient to label the run a behavioral match.
-    if category=="function" and (dependency or invocations[1]) then
+    if category=="function" and (dependency or invocations[1] or allow_global_writes) then
       if invocations[1] then pending[v]=true else opaque=true end
       anonymous=anonymous+1
       mocks[v]="opaque"..anonymous
@@ -385,6 +386,11 @@ if options then
     assert(libraries and mode~="C" and random_seed<=65535)
     extra=read("*l")
   end
+  if extra=="G" then
+    assert(mode~="C")
+    allow_global_writes=true
+    extra=read("*l")
+  end
   if extra then
     local total=tonumber(assert(extra:match("^V(%d+)$")))
     assert(total>=1 and total<=15 and repeats==1 and mode~="C")
@@ -470,6 +476,24 @@ local suppressed = {
   getmetatable=true, setmetatable=true, getfenv=true, setfenv=true, _G=true,
 }
 local published, assigned={},{}
+if allow_global_writes and libraries then
+  -- Keep all writes behind the environment's observer, including
+  -- reassignments. Expose the public keys without returning its backing
+  -- table as the state object of a generic iterator.
+  allowed.rawget=function(t,k)
+    if t==env then return rawget(published,k) end
+    return rawget(t,k)
+  end
+  local function next_key(t,k)
+    if t==env then return next(published,k) end
+    return next(t,k)
+  end
+  allowed.next=next_key
+  allowed.pairs=function(t)
+    if t==env then return next_key,env,nil end
+    return pairs(t)
+  end
+end
 -- OS, stream and package slots use fresh tables with no fallback. The
 -- computational libraries can receive specific nonstandard methods.
 if next(recorder_inputs) then
@@ -594,7 +618,9 @@ setmetatable(env,{
     return published[k]
   end,
   __newindex=function(_,k,v)
-    if not dependency or suppressed[k] then return deny() end
+    if suppressed[k] or (not dependency and (not allow_global_writes or type(k)~="string")) then
+      return deny()
+    end
     note("publish",k,v)
     assigned[k]=true
     published[k]=v

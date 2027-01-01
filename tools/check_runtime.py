@@ -175,6 +175,7 @@ def read_vectors(data: bytes) -> list[dict[str, Any]]:
             "recorders",
             "mock_results",
             "random_seed",
+            "allow_global_writes",
         }:
             raise ValueError("expected a list or a vector with args and optional test settings")
         args = item.get("args")
@@ -185,6 +186,10 @@ def read_vectors(data: bytes) -> list[dict[str, Any]]:
         if type(calls) is not int or not 1 <= calls <= 4:
             raise ValueError("calls must be an integer from 1 through 4")
         row = dict(args=args, captures=captures, calls=calls)
+        if "allow_global_writes" in item:
+            if type(item["allow_global_writes"]) is not bool:
+                raise ValueError("allow_global_writes must be a Boolean")
+            row["allow_global_writes"] = item["allow_global_writes"]
         if "globals" in item or "modules" in item or "recorders" in item:
             values, modules = item.get("globals", {}), item.get("modules", {})
             recorders = item.get("recorders", {})
@@ -333,6 +338,7 @@ def evaluate(
             fixtures=row.get("fixtures"),
             mock_results=row.get("mock_results", ()),
             random_seed=row.get("random_seed"),
+            allow_global_writes=row.get("allow_global_writes", False),
         )
         size += sum(map(len, item))
         if size > MAX_CASE_BYTES:
@@ -355,6 +361,8 @@ def evaluate(
                 rounds.append(execute_pairs(pair.profile, block))
         for index, pairs in enumerate(zip(*rounds, strict=True), start):
             record = dict(index=index, **assessment(list(pairs)))
+            if vectors[index].get("allow_global_writes"):
+                record["allow_global_writes"] = True
             if follow := vectors[index].get("invoke"):
                 record["invocations"] = len(follow)
             if fixtures := vectors[index].get("fixtures"):
@@ -413,6 +421,11 @@ def main() -> int:
         "--libraries", action="store_true", help="offer the guest's limited computational libraries"
     )
     run.add_argument(
+        "--allow-global-writes",
+        action="store_true",
+        help="record assignments in each private guest environment without resolving missing globals",
+    )
+    run.add_argument(
         "--substitutes",
         choices=SUBSTITUTES,
         help="replace unresolved dependencies with inert recorders and choose their synthetic result",
@@ -459,6 +472,9 @@ def main() -> int:
             return 0
         inputs = read_regular(args.inputs, MAX_INPUT)
         vectors = read_vectors(inputs)
+        if args.allow_global_writes:
+            for vector in vectors:
+                vector["allow_global_writes"] = True
         raw = read_regular(args.chunk, MAX_INPUT)
         path = "main" if args.module else args.function
         pair = prepare(

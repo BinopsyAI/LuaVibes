@@ -61,6 +61,7 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 - [x] Distinguish LuaJIT literal choices from statement branches by following the jump that skips the enclosing alternative.
 - [x] Recover negation groups from LuaJIT jump frames, fold private iterator receivers and preserve conditional method arguments.
 - [x] Recover parallel upvalue pairs and reverse field stores only when operand order and slot lifetimes support the assignment.
+- [x] Allow guest programs to publish their own named globals under an explicit option while leaving unprovided names unavailable.
 
 ## Completion criteria
 

@@ -109,6 +109,20 @@ By default the test environment blocks external lookups. `--libraries` exposes s
 
 The runner records lookups, writes and calls. It never resolves vendor packages. Treat these results as evidence about the simulated interaction only. Two matching closure shapes remain inconclusive. A different visible field, a different result type or a one-sided error can still disprove agreement. File access, OS commands and dynamic loading stay unavailable to the test program.
 
+### Globals created by the program
+
+Use `--allow-global-writes` to let a program assign globals in its private guest environment. Each side starts with a fresh environment for each input and round. A program can read back its own assignments, including an explicit nil, across repeated calls on that input. Assignments are logged in order, and later mutations of a published table remain observable. Unresolved names stay blocked unless you explicitly choose a substitute policy. Restricted names and host state remain inaccessible.
+
+For finer control, set `"allow_global_writes": true` on individual vectors. The command-line flag enables the option for all vectors. An enabled vector carries the same field in the results. This setting supplies no synthetic globals or imports.
+
+For example, a module that defines `function double(x) return x * 2 end` publishes the name and function as the first event. To check the function itself, call the second argument of that event.
+
+```json
+[{"args":[],"allow_global_writes":true,"invoke":[{"event":1,"argument":2,"args":[6]}]}]
+```
+
+Without an invocation, an exported closure provides only partial evidence. A matching result requires every observed closure to be exercised.
+
 ### Typed dependency fixtures
 
 The `missing` substitute policy returns nil for an unknown global or a missing field of an imported recorder. The existing `nil` policy still supplies a recorder and returns nil **when called**. Choose `missing` to exercise fallback paths such as `if optional then ... end`.

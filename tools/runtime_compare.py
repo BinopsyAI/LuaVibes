@@ -296,7 +296,10 @@ def packet(
     fixtures: Fixtures | None = None,
     mock_results: tuple[Returns | None, ...] = (),
     random_seed: int | None = None,
+    allow_global_writes: bool = False,
 ) -> bytes:
+    if type(allow_global_writes) is not bool or (mode == "C" and allow_global_writes):
+        raise ValueError("allow_global_writes requires a Boolean on an execution packet")
     if (
         mode not in ("B", "S", "M", "T", "C", "R")
         or not 0 < len(body) <= MAX_PACKET
@@ -323,7 +326,15 @@ def packet(
         raise ValueError("invalid capture or repeat count")
     if invoke and (len(invoke) > MAX_INVOCATIONS or repeats != 1 or mode == "C"):
         raise ValueError(f"use up to {MAX_INVOCATIONS} invocations after a single test call")
-    if bindings or repeats != 1 or libraries or wide or substitutes is not None or invoke:
+    if (
+        bindings
+        or repeats != 1
+        or libraries
+        or wide
+        or substitutes is not None
+        or invoke
+        or allow_global_writes
+    ):
         buf.extend(f"O {len(bindings)} {repeats} {int(libraries)} {int(wide)}\n".encode("ascii"))
         for binding in bindings:
             buf.extend(value(binding, seen=seen))
@@ -376,6 +387,8 @@ def packet(
         ):
             raise ValueError("random_seed requires libraries and an integer from 0 to 65535")
         buf.extend(f"J{random_seed}\n".encode("ascii"))
+    if allow_global_writes:
+        buf.extend(b"G\n")
     if invoke:
         supplied = len(seen)
         buf.extend(f"V{len(invoke)}\n".encode("ascii"))
@@ -427,6 +440,7 @@ class Pair:
         fixtures: Fixtures | None = None,
         mock_results: tuple[Returns | None, ...] = (),
         random_seed: int | None = None,
+        allow_global_writes: bool = False,
     ) -> tuple[bytes, bytes]:
         if len(captures or []) != self.capture_count:
             raise ValueError("supply one synthetic value per upvalue")
@@ -447,6 +461,7 @@ class Pair:
                 fixtures=fixtures,
                 mock_results=mock_results,
                 random_seed=random_seed,
+                allow_global_writes=allow_global_writes,
             )
 
         if self.module:

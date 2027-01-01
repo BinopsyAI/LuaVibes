@@ -84,6 +84,7 @@ def line_report(
                 fixtures=item.get("fixtures"),
                 mock_results=item.get("mock_results", ()),
                 random_seed=item.get("random_seed"),
+                allow_global_writes=item.get("allow_global_writes", False),
                 wide=pair.capture_table,
             )
             if body is marked:
