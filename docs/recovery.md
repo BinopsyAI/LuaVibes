@@ -102,6 +102,10 @@ Some Lua 5.1 compilers supply an implicit `arg` table for a variadic function. I
 
 In a Lua 5.1 loop, a close before the backward jump can end a captured local's lifetime on every iteration. LuaVibes checks which declaration reaches the closure and where it appears in the rebuilt loop. If the evidence cannot establish a separate local for each iteration, the output can use a helper table to keep callbacks from different iterations independent.
 
+For example, the binding captured in `for _, item in ipairs(rows) do save(function() return item end) end` can reuse the slot of an earlier temporary. LuaVibes gives the loop variable a separate name when its value comes from the iterator, stays in the loop and reaches every capture unchanged. A `break` can close that variable on the way out. Consecutive closes can also mark a nested `do` block inside the loop.
+
+An initial Boolean can still reach a closure even when another arm overwrites it before the first closure in the listing. LuaVibes checks both arms and keeps the declaration in their shared scope. For LuaJIT, it checks a trailing `elseif` or `else` arm against the original close before replacing a helper table with a local.
+
 A recursive local and its sibling readers can also share a single closed binding. LuaVibes checks that every reader sees the closure's own destination in the same nonrepeating block. If folding prevents the declaration from landing at the original scope boundary, reconstruction retries with a shared cell.
 
 A short-circuit expression can also supply an operand to an arithmetic expression, as in `result = (enabled and f(1) or f(2)) + 3`. The emitter checks the operation immediately before the store and the uses of the temporary before merging the expressions. A local that must survive a later read or capture stays separate.

@@ -63,6 +63,9 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 - [x] Recover parallel upvalue pairs and reverse field stores only when operand order and slot lifetimes support the assignment.
 - [x] Allow guest programs to publish their own named globals under an explicit option while leaving unprovided names unavailable.
 - [x] Compare changes to published tables after a global or nested field is cleared, and apply the string limit before encoding an event.
+- [x] Recover a captured iteration variable across a Lua 5.1 `break` and distinguish it from earlier scratch slots and later local declarations.
+- [x] Check that a loop's nested `do` blocks, Boolean initializers and LuaJIT `elseif` captures end at their original close instructions.
+- [x] Preserve the order of conditional field writes and table constructors when a callback can reassign the destination.
 
 ## Completion criteria
 

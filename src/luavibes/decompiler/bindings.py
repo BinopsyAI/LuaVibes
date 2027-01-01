@@ -7,6 +7,7 @@ from collections import defaultdict, deque
 
 from ..analysis import SSA, Value
 from ..opcodes import Instruction
+from ..opcodes.tables import TESTS
 from .names import Names
 
 
@@ -110,7 +111,24 @@ def _iteration(code: list[Instruction], pc: int) -> tuple[int, int, int, int] | 
     return start, after, first, count
 
 
-def iterator_captures(ssa: SSA, masks: dict[int, int], visible: list[int]) -> set[int]:
+def _iteration_label(names: Names, start: int, first: int, owner: Value) -> str:
+    """Keep a single loop result separate from other uses of the slot."""
+    reg = owner[0]
+    name = names.allocate(f"item{reg - first + 1}")
+    names.starts[start, reg] = name
+    names.values[owner] = name
+    return name
+
+
+def iterator_captures(
+    ssa: SSA,
+    names: Names,
+    masks: dict[int, int],
+    visible: list[int],
+    slots: dict[int, set[str]],
+    *,
+    split_reused: bool,
+) -> set[int]:
     """Recognize a captured iteration variable closed immediately at its latch."""
     cfg = ssa.cfg
     captured: dict[int, list[int]] = {}
@@ -118,6 +136,18 @@ def iterator_captures(ssa: SSA, masks: dict[int, int], visible: list[int]) -> se
         if ins.name == "CLOSURE":
             for reg in cfg.effects[pc].reads:
                 captured.setdefault(reg, []).append(pc)
+    first_write: dict[int, int] = {}
+    merged: set[Value] = set()
+    if split_reused:
+        for pc, writes in enumerate(ssa.writes):
+            for reg in writes:
+                first_write.setdefault(reg, pc)
+        merged = {
+            v
+            for group in ssa.phis.values()
+            for phi in group.values()
+            for v in phi.incoming.values()
+        }
     result = set()
     for pc in range(len(cfg.code)):
         loop = _iteration(cfg.code, pc)
@@ -131,12 +161,20 @@ def iterator_captures(ssa: SSA, masks: dict[int, int], visible: list[int]) -> se
             if after < len(cfg.code) and reg in cfg.blocks[cfg.owner[after]].live_in:
                 continue
             # In 5.2 and 5.3 two closing jumps can target the same latch.
-            # The earlier one can be the only reachable close.
+            # The earlier one can be the only reachable close. In Lua 5.1
+            # a break closes the same binding and jumps past the latch.
             ends = [at for at, mask in masks.items() if mask & (1 << reg)]
             if not ends or any(
                 at != pc - 1
                 and not (
                     start <= at < pc and cfg.code[at].name == "JMP" and cfg.code[at].target == pc
+                )
+                and not (
+                    start <= at < pc - 2
+                    and cfg.code[pc].version == "5.1"
+                    and cfg.code[at].name == "CLOSE"
+                    and cfg.code[at + 1].name == "JMP"
+                    and cfg.code[at + 1].target == after
                 )
                 for at in ends
             ):
@@ -153,6 +191,23 @@ def iterator_captures(ssa: SSA, masks: dict[int, int], visible: list[int]) -> se
                 start <= k < pc - 1 and ssa.reads[k].get(reg) == owner for k in sites
             ):
                 result.add(reg)
+                if (
+                    split_reused
+                    and cfg.code[pc].name == "TFORLOOP"
+                    and first_write[reg] < start
+                    and owner not in merged
+                    and all(start <= at < pc for at in ssa.uses.get(owner, ()))
+                    and not any(reg in row for row in ssa.writes[start:pc])
+                    and not any(reg in row and row[reg] != owner for row in ssa.reads[start:pc])
+                    and not any(
+                        mask & (1 << reg) and not start <= at < pc
+                        for at, mask in enumerate(visible)
+                    )
+                ):
+                    # The latch supplies the value captured and closed in each
+                    # iteration. Do not mark earlier scratch uses of its slot
+                    # as upvalue accesses.
+                    slots[reg] = {_iteration_label(names, start, first, owner)}
     return result
 
 
@@ -581,6 +636,70 @@ def short_circuit_call(ssa: SSA, visible: list[int], join: int, reg: int) -> int
     return None
 
 
+def _boolean_capture_initializer(
+    ssa: SSA,
+    reg: int,
+    override: int,
+    end: int,
+    sites: list[int],
+    first: int,
+    stop: int,
+) -> Value | None:
+    """Recover the Boolean that reaches a capture in the sibling arm."""
+    cfg = ssa.cfg
+    write = cfg.code[override]
+    if (write.name, write.a, write.c) != ("LOADBOOL", reg, 0) or write.b not in (0, 1):
+        return None
+    arm = cfg.blocks[cfg.owner[override]]
+    if (
+        any(op.name != "LOADBOOL" or op.c or op.a == reg for op in cfg.code[arm.start : override])
+        or len(arm.predecessors) != 1
+        or arm.predecessors[0] < 0
+        or cfg.dominates(arm.start, cfg.owner[end])
+    ):
+        return None
+    branch = cfg.blocks[arm.predecessors[0]]
+    if len(branch.successors) != 2 or cfg.code[branch.stop - 1].name not in TESTS:
+        return None
+    sibling = next(target for target in branch.successors if target != arm.start)
+    if cfg.dominates(sibling, arm.start):
+        return None
+    overwritten = ssa.writes[override].get(reg)
+    if overwritten is None:
+        return None
+    initial = None
+    for index in range(first, stop):
+        site = sites[index]
+        value = ssa.reads[site].get(reg)
+        if value is None or not value[1]:
+            return None
+        if value == overwritten:
+            if not cfg.dominates(arm.start, cfg.owner[site]):
+                return None
+        elif (
+            (initial is not None and value != initial)
+            or not cfg.dominates(sibling, cfg.owner[site])
+            or cfg.dominates(arm.start, cfg.owner[site])
+        ):
+            return None
+        else:
+            initial = value
+    if initial is None:
+        return None
+    start = ssa.lifetimes[initial][0]
+    if not 0 <= start < branch.stop - 1 or cfg.owner[start] != branch.start:
+        return None
+    init = cfg.code[start]
+    if (
+        (init.name, init.a, init.c) == ("LOADBOOL", reg, 0)
+        and init.b == 1 - write.b
+        and ssa.writes[start].get(reg) == initial
+        and cfg.dominates(branch.start, cfg.owner[end])
+    ):
+        return initial
+    return None
+
+
 def closed_intervals(
     ssa: SSA,
     names: Names,
@@ -628,7 +747,14 @@ def closed_intervals(
                 # variable with separate instructions before the latch.
                 previous = cfg.code[op.pc - 1]
                 if (
-                    level <= first
+                    (
+                        level <= first
+                        or (
+                            terminal_captures
+                            and level >= first + count
+                            and close_level(previous) > level
+                        )
+                    )
                     and close_level(previous) >= first + count
                     and (previous.name == "CLOSE" or previous.target == op.pc)
                 ):
@@ -660,8 +786,9 @@ def closed_intervals(
             continue
         groups: dict[int, tuple[int, set[Value]]] = {}
         checked_loops: set[int] = set()
+        loop_slots: dict[int, tuple[int, int, Value]] = {}
         expanded = False
-        for pc in sites:
+        for site_index, pc in enumerate(sites):
             at = bisect_left(ends, pc)
             terminal = at == len(ends)
             if cfg.code[pc].a == reg:
@@ -696,6 +823,39 @@ def closed_intervals(
             else:
                 end = ends[at]
             physical_close = terminal_captures and not terminal and cfg.code[end].name == "CLOSE"
+            if end in loop_slots:
+                continue
+            if (
+                physical_close
+                and infer_closed_captures
+                and end in loop_locals
+                and sites[-1] > end
+                and (loop := _iteration(cfg.code, end + 1))
+            ):
+                head, after, first, count = loop
+                if (
+                    cfg.code[end + 1].name == "TFORLOOP"
+                    and first <= reg < first + count
+                    and head <= pc < end
+                    and not visible[end + 1] & (1 << reg)
+                    and after < len(cfg.code)
+                    and reg not in cfg.blocks[cfg.owner[after]].live_in
+                    and (owner := ssa.writes[end + 1].get(reg)) is not None
+                    and owner not in merged
+                    and all(head <= at < end for at in ssa.uses.get(owner, ()))
+                    and not any(reg in row for row in ssa.writes[head:end])
+                    and not any(reg in row and row[reg] != owner for row in ssa.reads[head:end])
+                    and all(
+                        ssa.reads[k].get(reg) == owner
+                        for k in sites[site_index : bisect_left(sites, end, site_index)]
+                    )
+                ):
+                    # The loop declares and closes its iteration variable.
+                    # Require a separate, proven lifetime for every later
+                    # capture of the same physical slot.
+                    loop_slots[end] = head, first, owner
+                    expanded = True
+                    continue
             if end in groups:
                 if physical_close or terminal_tail:
                     start, values = groups[end]
@@ -707,6 +867,22 @@ def closed_intervals(
                 break
             start = ssa.lifetimes[value][0]
             through_test = False
+            if (
+                physical_close
+                and infer_closed_captures
+                and cfg.code[start].name == "LOADBOOL"
+                and cfg.code[end].a <= reg
+                and (
+                    initial := _boolean_capture_initializer(
+                        ssa, reg, start, end, sites, site_index, bisect_left(sites, end, site_index)
+                    )
+                )
+                is not None
+            ):
+                # Keep the earlier declaration in the shared region. The
+                # ordinary interval checks below still validate its lifetime.
+                start, value = ssa.lifetimes[initial][0], initial
+                expanded = True
             if (
                 not terminal
                 and (physical_close or (jit_closes or {}).get(end, 0) & (1 << reg))
@@ -828,7 +1004,7 @@ def closed_intervals(
                     continue
             if terminal_tail and len(names.scopes) + len(names.regs) + len(groups) > 145:
                 continue
-            labels = set()
+            labels = {_iteration_label(names, *group) for group in loop_slots.values()}
             for end, (start, values) in groups.items():
                 prior = start - 1
                 if (

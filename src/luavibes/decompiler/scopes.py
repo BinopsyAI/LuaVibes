@@ -111,7 +111,7 @@ def defer_storage(items: list[Statement], lift: Lifter, top: list[str], prelude:
 def declared_loop_captures(items: list[Statement], lift: Lifter) -> bool:
     """Check that each inferred iteration binding was declared in its loop body."""
     expected = lift.names.loop_captures
-    declared = set()
+    declared: set[str] = set()
     for item in items:
         for loop in item.walk():
             if not loop.latch or not loop.body:
@@ -119,6 +119,24 @@ def declared_loop_captures(items: list[Statement], lift: Lifter) -> bool:
             block = loop.body
             end = loop.latch.pc - 1
             if loop.kind in ("for", "forin"):
+                if lift.folder.jit:
+                    # A trailing elseif has its own lexical arm. The
+                    # inferred binding must still end at its proven close.
+                    for scope in block[-1].walk():
+                        if scope.kind != "if":
+                            continue
+                        for branch in (scope.body, scope.other):
+                            if not branch:
+                                continue
+                            close = _arm_end(branch)
+                            if close in (end - 1, end) and lift.code[close].name == "CLOSE":
+                                declared.update(
+                                    slot.text
+                                    for stmt in branch
+                                    if stmt.local
+                                    for slot in stmt.lhs
+                                    if expected.get(slot.text) == (stmt.pc, close)
+                                )
                 # The guard branches over the locals' close. A second
                 # CLOSE may release the iteration variable at the latch.
                 arm = block[-1]
@@ -132,11 +150,16 @@ def declared_loop_captures(items: list[Statement], lift: Lifter) -> bool:
                 block = arm.body
             elif loop.kind != "while":
                 continue
-            for stmt in block:
-                if stmt.local:
-                    for slot in stmt.lhs:
-                        if expected.get(slot.text) == (stmt.pc, end):
-                            declared.add(slot.text)
+            while block:
+                for stmt in block:
+                    if stmt.local:
+                        for slot in stmt.lhs:
+                            if expected.get(slot.text) == (stmt.pc, end):
+                                declared.add(slot.text)
+                inner = block[-1]
+                if inner.kind != "do" or inner.latch is None or inner.latch.pc != end - 1:
+                    break
+                end, block = inner.latch.pc, inner.body
     return declared == expected.keys()
 
 
@@ -162,6 +185,12 @@ def _closed_capture_entry(
     return None
 
 
+def _arm_end(block: list[Statement]) -> int:
+    # Include the latch of a final nested loop. In Lua 5.1 its
+    # TFORLOOP and JMP follow the last body line.
+    return max(max(s.last, s.latch.last if s.latch else -1) for s in block[-1].walk()) + 1
+
+
 def declared_closed_captures(items: list[Statement], lift: Lifter) -> bool:
     """Require every new lexical binding to end at the proven physical close."""
     pending = dict(lift.names.closed_captures)
@@ -175,12 +204,7 @@ def declared_closed_captures(items: list[Statement], lift: Lifter) -> bool:
                 if scope.kind == "do" and scope.latch is not None:
                     end = scope.latch.pc
                 elif scope.kind in ("do", "if", "while", "for", "forin", "repeat"):
-                    # Include the latch of a final nested loop. In Lua
-                    # 5.1 its TFORLOOP and JMP follow the last body line.
-                    end = (
-                        max(max(s.last, s.latch.last if s.latch else -1) for s in block[-1].walk())
-                        + 1
-                    )
+                    end = _arm_end(block)
                 else:
                     continue
                 for statement in block:
@@ -754,7 +778,7 @@ def _nested_closes(
         if (
             level <= outer_level
             or not outer_start < first < len(out)
-            or native[close] + 1 != native[close + 1]
+            or (native and native[close] + 1 != native[close + 1])
             or (
                 inner_block != outer_block
                 and (
@@ -796,11 +820,9 @@ def _nested_closes(
         ):
             return []
         captures = [(part, slot) for part, slot in slots if slot.text in lift.volatile]
-        if any(
-            slot.text not in lift.names.scopes
-            or not mentions.get(slot.text)
-            or body[mentions[slot.text][0]] is not part
-            for part, slot in captures
+        if any(slot.text not in lift.names.scopes for _, slot in captures) or any(
+            not mentions.get(slot.text) or body[mentions[slot.text][0]] is not part
+            for part, slot in (captures if native else slots)
         ):
             return []
         registers = {slot.reg for _, slot in captures}
@@ -808,6 +830,22 @@ def _nested_closes(
         if len(registers) != len(captures) or sum(1 << r for r in registers) != released:
             return []
     return boundaries[1:]
+
+
+def _wrap_nested_closes(out: list[Statement], boundaries: list[tuple[int, int, int]]) -> None:
+    """Wrap each proven suffix from the innermost scope out."""
+    for first, _, close in reversed(boundaries):
+        declaration = out[first]
+        out[first:] = [
+            Statement(
+                "do",
+                declaration.pc,
+                body=out[first:],
+                start=declaration.start,
+                last=close,
+                latch=Statement("boundary", close),
+            )
+        ]
 
 
 def restore_scopes(items: list[Statement], lift: Lifter) -> None:
@@ -850,7 +888,9 @@ def restore_scopes(items: list[Statement], lift: Lifter) -> None:
     if not ends and not lift.p.locals and not saved:
         return
 
-    def visit(body: list[Statement], depth: int) -> None:
+    puc51 = lift.v == "5.1" and lift.folder.jit is None and lift.folder.paired_tests
+
+    def visit(body: list[Statement], depth: int, tail: int = -1) -> None:
         if depth > 120:
             return
         if lift.folder.jit and ends:
@@ -860,9 +900,32 @@ def restore_scopes(items: list[Statement], lift: Lifter) -> None:
             for t in stmt.walk():
                 for name in _refs((*t.lhs, *t.rhs)):
                     mentions[name].append(i)
-            for arm in (stmt.body, stmt.other):
-                if arm:
-                    visit(arm, depth + 1)
+            inner_tail = -1
+            if puc51 and stmt.kind in ("for", "forin") and stmt.latch is not None:
+                latch = code[stmt.latch.pc]
+                floor = latch.a + 3 + (1 if stmt.kind == "for" else latch.c)
+                inner_tail = latch.pc - 1
+                # The latch can release captured iteration variables
+                # separately from the loop body. Leave both implicit.
+                if 0 <= ends.get(inner_tail, -1) < floor:
+                    inner_tail -= 1
+                if ends.get(inner_tail, -1) < floor:
+                    inner_tail = -1
+            elif (
+                i == len(body) - 1
+                and tail >= 0
+                and stmt.kind == "if"
+                and not stmt.other
+                and 0 <= stmt.last < tail
+                and code[stmt.last].name == "JMP"
+                and code[stmt.last].target == tail + 1
+            ):
+                # The guard skips the whole suffix, including its closes.
+                inner_tail = tail
+            if stmt.body:
+                visit(stmt.body, depth + 1, inner_tail)
+            if stmt.other:
+                visit(stmt.other, depth + 1)
         out: list[Statement] = []
         active: dict[int, int] = {}
         expires: dict[int, int] = {}
@@ -878,9 +941,7 @@ def restore_scopes(items: list[Statement], lift: Lifter) -> None:
                 following = body[i + 1]
             elif (
                 depth == 0
-                and lift.v == "5.1"
-                and lift.folder.jit is None
-                and lift.folder.paired_tests
+                and puc51
                 and len(code) >= 2
                 and len(code) - 2 in ends
                 and stmt.last == len(code) - 3
@@ -1027,25 +1088,9 @@ def restore_scopes(items: list[Statement], lift: Lifter) -> None:
                         lift, body, out, active, ends, mentions, depth, (start, reg, end)
                     )
                     if boundaries:
-                        # Assemble from the deepest block outward so
-                        # each closing line retains its native boundary.
-                        nested: list[Statement] = []
-                        stop = len(out)
-                        for first, _, close in reversed(boundaries):
-                            inner_decl = out[first]
-                            nested = [
-                                Statement(
-                                    "do",
-                                    inner_decl.pc,
-                                    body=out[first:stop] + nested,
-                                    start=inner_decl.start,
-                                    last=close,
-                                    latch=Statement("boundary", close),
-                                )
-                            ]
-                            placed.append((inner_decl, close))
-                            stop = first
-                        region = out[start:stop] + nested
+                        placed.extend((out[first], close) for first, _, close in boundaries)
+                        _wrap_nested_closes(out, boundaries)
+                        region = out[start:]
                 # Clear a pending proof when its exact declaration moves
                 # to the matching native boundary.
                 if physical:
@@ -1070,6 +1115,19 @@ def restore_scopes(items: list[Statement], lift: Lifter) -> None:
                     )
                 ]
                 active = {r: at for r, at in active.items() if at < start}
+        if (
+            tail - 1 in ends
+            and (level := ends.get(tail, -1)) in active
+            and (first := active[level]) < len(out)
+            and lift.names.scopes.get(out[first].lhs[0].text, (-1, -1))[1] == tail
+        ):
+            # The body or its final guard already owns the outer close.
+            # Only materialize the explicit scopes that end before it.
+            boundaries = _nested_closes(
+                lift, body, out, active, ends, mentions, depth, (first, level, tail)
+            )
+            if boundaries and boundaries[-1][2] - 1 not in ends:
+                _wrap_nested_closes(out, boundaries)
         body[:] = out
 
     visit(items, 0)

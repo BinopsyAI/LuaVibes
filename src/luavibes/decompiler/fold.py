@@ -457,17 +457,7 @@ class Folder:
             return True
         if after >= len(code) or after in self.targets:
             return False
-        if (
-            code[after].name == "TESTSET"
-            and code[after].a == target.reg
-            and code[after].b < target.reg
-            and after + 2 < len(code)
-            and code[after + 1].name == "JMP"
-            and target.reg in self.ssa.writes[after + 2]
-            and target.reg not in self.ssa.reads[after + 2]
-        ):
-            # TESTSET writes only on the taken edge. Its fallback also
-            # initializes the same slot, releasing the previous value.
+        if self._testset_reclaims(target.reg, after):
             return True
         if (
             self.jit
@@ -491,6 +481,19 @@ class Folder:
                 and self.jit.jit_jump_bases.get(self.jit.native_pcs[after]) == target.reg
             )
         return self.reclaimed(target.reg, after)
+
+    def _testset_reclaims(self, reg: int, pc: int) -> bool:
+        """The test takes a lower value or initializes the same slot on fall-through."""
+        code = self.ssa.cfg.code
+        return (
+            pc + 2 < len(code)
+            and code[pc].name == "TESTSET"
+            and code[pc].a == reg
+            and code[pc].b < reg
+            and code[pc + 1].name == "JMP"
+            and reg in self.ssa.writes[pc + 2]
+            and reg not in self.ssa.reads[pc + 2]
+        )
 
     def reclaimed(
         self, reg: int, pc: int, *, lower_tables: bool = False, guard_transfers: bool = False
@@ -1128,6 +1131,22 @@ class Folder:
                     or (
                         self.jit is not None
                         and producer.rhs[0].kind in ("table", "call", "method")
+                        and self._constant_order(producer, op.pc) == "key"
+                    )
+                    or (
+                        self.paired_tests
+                        and not self.jit
+                        and self.infer_order
+                        and producer.rhs[0].kind == "table"
+                        and producer.start == producer.pc
+                        and (allocation := cfg.code[producer.pc]).name == "NEWTABLE"
+                        and allocation.a == target.reg
+                        and producer.last == op.pc - 1
+                        and cfg.owner[producer.pc] == cfg.owner[op.pc]
+                        and not any(
+                            child.name == "CLOSURE" and base.reg in cfg.effects[child.pc].reads
+                            for child in cfg.code[producer.pc : op.pc]
+                        )
                         and self._constant_order(producer, op.pc) == "key"
                     )
                     or (
@@ -3578,9 +3597,9 @@ class Folder:
         left = store.lhs[0]
         base = left.args[0]
         register_key = left.kind == "index" and left.args[1].kind == "reg"
-        # The assignment may evaluate its address before the RHS. A
-        # native TSETS using the captured slot directly still reads it
-        # at the store. A saved address would require a separate MOVE.
+        # Some assignments snapshot the receiver before the RHS. A native
+        # TSETS or a Lua 5.1 named-field store can instead read the captured
+        # receiver directly after the RHS has run.
         op = self.ssa.cfg.code[store.pc]
         if left.kind == "index":
             key = left.args[1]
@@ -3613,11 +3632,25 @@ class Folder:
             or (
                 self._conditional_address_observed(base, op.pc, register_key)
                 and not (
-                    self.jit
-                    and op.name == "SETTABLE"
+                    op.name == "SETTABLE"
                     and op.b >= op.rk_base
                     and op.a == base.reg < op.c == store.rhs[0].reg
                     and base.pc == store.pc
+                    and (
+                        self.jit
+                        or (
+                            self.paired_tests
+                            and left.kind == "field"
+                            and op.c < op.rk_base
+                            and (
+                                self.reclaimed(op.c, op.pc + 1)
+                                or (
+                                    op.pc + 1 not in self.targets
+                                    and self._testset_reclaims(op.c, op.pc + 1)
+                                )
+                            )
+                        )
+                    )
                 )
             )
             or "[" in base.text

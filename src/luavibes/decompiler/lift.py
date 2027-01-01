@@ -227,8 +227,18 @@ class Lifter:
             separate = bindings.separate_captures(
                 ssa, names, self.reset_slots, visible, capture_names
             )
+            puc51 = version == "5.1" and (variant == "standard" or variant.startswith("lnum"))
             if version >= "5.1":
-                separate.update(bindings.iterator_captures(ssa, self.reset_slots, visible))
+                separate.update(
+                    bindings.iterator_captures(
+                        ssa,
+                        names,
+                        self.reset_slots,
+                        visible,
+                        capture_names,
+                        split_reused=puc51,
+                    )
+                )
                 separate.update(
                     bindings.isolated_captures(
                         ssa,
@@ -252,7 +262,6 @@ class Lifter:
                     )
                 )
             if version >= "5.1" and not p.stack_version and variant != "luau-ir":
-                puc51 = version == "5.1" and (variant == "standard" or variant.startswith("lnum"))
                 separate.update(
                     bindings.closed_intervals(
                         ssa,
