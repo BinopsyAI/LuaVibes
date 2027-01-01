@@ -1,0 +1,28 @@
+# LuaVibes TODO
+
+The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/tag/v0.7.2). Work proceeds in priority order. Each function has one current priority, even when it has several open questions.
+
+| Priority | Status | Work | Evidence needed |
+|---|---|---|---|
+| 1 | In progress | Structural reconstruction without a runtime match | Find a reproducible, observable input. Compare the changed instructions and their dependencies. |
+| 2 | Queued | Structural reconstruction with assisted matches only | Isolate the dependency on a substitute and try the same operation with explicit arguments and captures. |
+| 3 | Queued | Structural reconstruction with a direct match | Recover compiler choices, including register reuse, branch layout, closure bindings, and table construction. Recompile and compare the executable fields. |
+| 4 | Queued | Exact reconstruction without a runtime match | Exercise unobserved paths with typed inputs, bounded callbacks, and observable results. |
+| 5 | Backlog | Exact reconstruction with assisted matches only | Seek a direct match without automatic global substitutes. |
+| 6 | Backlog | Disjoint runtime observations | Repeat the same input, preserve raw outcomes, and distinguish variable results from reproducible differences. |
+| 7 | Complete at baseline | Matches without any recorded instruction positions | Keep position coverage under regression tests and record separate follow-up attempts. |
+| 8 | Backlog | Missing individual reviews | Review the outstanding source and bytecode comparisons alongside the applicable inspection views. |
+
+## Related work
+
+- [ ] Improve exact whole-program and standalone function reconstruction alongside in-context accuracy.
+- [ ] Improve argument and capture inference, including callback argument and result shapes.
+- [ ] Increase coverage at differing instructions, especially on unobserved branches.
+- [ ] Track header-only formats separately from supported decompilation targets.
+- [x] Verify lossless assembly round trips for the supported baseline.
+
+## Completion criteria
+
+An exact result requires a compatible compiler to reproduce the executable fields. A runtime match requires a successful comparison of observable results and effects on a recorded input. Direct and assisted results stay separate. Shared errors, timeouts, and unstable observations earn no match credit.
+
+For each change, add a small regression test, compare affected reconstruction and inspection outputs, and rerun the relevant suites. Keep the original cohorts fixed for measuring progress and record newly assigned priorities separately. The local tracker in `artifacts/firmware-progress/TODO.md` holds the private inventory and counts.
