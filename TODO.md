@@ -119,6 +119,9 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 - [x] Accept explicit data-only fixtures for extra library members. Keep the numbered recorder slots stable and test missing, reserved and duplicate names.
 - [x] Reconstruct the last short-circuit field of a private table and keep a captured receiver's lookup in its original position.
 - [x] Restore LuaJIT parallel field stores when the saved values, write order and first use of field names agree.
+- [x] Rejoin short-circuit callees and preserve leading nil values in conditional return lists.
+- [x] Recover LuaJIT method calls with several conditional arguments. Test the time at which an open final call reads captured arguments.
+- [x] Preserve Lua 5.1 parallel assignments through multiple field receivers, including writes to aliased tables.
 
 ## Completion criteria
 

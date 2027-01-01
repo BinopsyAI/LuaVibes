@@ -517,6 +517,53 @@ def _saved_first_argument(
     )
 
 
+def _jit_open_return_copy(folder: Folder, stmt: Statement, part: Statement, ref: Expr) -> bool:
+    """A fixed result or argument snapshots its register before the open call.
+
+    LuaJIT emits an eager MOV for each such list item. The caller also
+    checks the temporary's lifetime and its evaluation order.
+    """
+    jit = folder.jit
+    if (
+        jit is None
+        or stmt.kind != "return"
+        or len(stmt.rhs) < 2
+        or not part.start == part.pc == part.last
+    ):
+        return False
+    code = folder.ssa.cfg.code
+    ret = code[stmt.pc]
+    tail = stmt.rhs[-1]
+    if (
+        ret.name != "RETURN"
+        or ret.b != 0
+        or tail.kind != "call"
+        or not tail.expand
+        or not 0 <= tail.pc == ret.pc - 1
+    ):
+        return False
+    call = code[tail.pc]
+    move = code[part.pc]
+    source = part.rhs[0]
+    if (
+        call.name != "CALL"
+        or call.c != 0
+        or call.b < 2
+        or call.b != len(tail.args)
+        or call.a != ret.a + len(stmt.rhs) - 1
+        or (move.name, move.a, move.b) != ("MOVE", ref.reg, source.reg)
+        or source.pc != move.pc
+        or not 0 <= source.reg < ret.a
+        or "[" in source.text
+    ):
+        return False
+    if ref.pc == ret.pc:
+        index = ref.reg - ret.a
+        return 0 <= index < len(stmt.rhs) - 1 and stmt.rhs[index] is ref
+    index = ref.reg - call.a - jit.call_gap
+    return ref.pc == call.pc and 0 < index < call.b and tail.args[index] is ref
+
+
 def _operands(
     folder: Folder, out: list[Statement], stmt: Statement, *, minimum: int | None = None
 ) -> None:
@@ -728,6 +775,7 @@ def _operands(
                 value.kind == "reg"
                 and value.text in folder.captured
                 and not _saved_first_argument(folder, stmt, op.pc, part, ref, args)
+                and not _jit_open_return_copy(folder, stmt, part, ref)
             )
             or not _before(root, ref, volatile, folder.delayed_method)
         ):
@@ -2258,10 +2306,9 @@ def _saved_index_receiver(folder: Folder, out: list[Statement], store: Statement
 
 
 def _method_field_store(folder: Folder, out: list[Statement], store: Statement) -> None:
-    """Recover a PUC 5.1 short-circuit receiver in a field's RHS window."""
+    """Recover a short-circuit method receiver in a field's RHS window."""
     if (
-        folder.jit
-        or not out
+        not out
         or store.kind != "assign"
         or len(store.lhs) != 1
         or store.lhs[0].kind != "field"
@@ -2281,10 +2328,14 @@ def _method_field_store(folder: Folder, out: list[Statement], store: Statement) 
         op.version != "5.1"
         or op.name != "SETTABLE"
         or not op.a < slot < op.rk_base <= op.b
-        or not 0 <= store.start == receiver.pc < method.pc == store.pc - 1
-        or (lookup := code[receiver.pc]).name != "SELF"
-        or lookup.a != slot
+        or not 0 <= store.start <= receiver.pc < method.pc == store.pc - 1
+        or (lookup := code[receiver.pc]).a != slot
         or lookup.b != slot
+        or (
+            not (receiver.pc == store.start + 1 and folder.method_base(store.start) == slot)
+            if folder.jit
+            else not (receiver.pc == store.start and lookup.name == "SELF")
+        )
         or (call := code[method.pc]).name != "CALL"
         or call.a != slot
         or call.c != 2
@@ -2295,15 +2346,15 @@ def _method_field_store(folder: Folder, out: list[Statement], store: Statement) 
         or part.rhs[0].kind != "bin"
         or part.rhs[0].text not in ("and", "or")
         or slot not in ssa.phis.get(store.start, {})
-        or not _private_value(folder, part, receiver, store.start)
+        or not _private_value(folder, part, receiver, store.start, receiver=folder.jit is not None)
         or folder._field_order(replace(store, start=part.start, last=call.pc), store) == "value"
     ):
         return
-    # SELF overwrites the joined value in the same slot that supplies
-    # the field result. An existing local receiver would be below it.
+    # The method setup overwrites the joined receiver in the slot that
+    # supplies the field result. A named receiver would be below it.
     store.rhs = (replace(method, args=(_single_value(part), *method.args[1:])),)
     store.start = out.pop().start
-    if not out:
+    if folder.jit or not out:
         return
     address = out[-1]
     left = store.lhs[0]
@@ -3254,7 +3305,25 @@ def recover_values(folder: Folder, items: list[Statement], helper: str | None) -
                 _tested_comparison(folder, out, stmt)
                 _tested_length(folder, out, stmt)
                 _tested_receiver(folder, out, stmt)
+                prior = stmt.start
                 _operands(folder, out, stmt)
+                if (
+                    stmt.kind == "return"
+                    and stmt.start < prior
+                    and out
+                    and len(out[-1].lhs) > 1
+                    and not out[-1].local
+                    and 0 <= out[-1].pc == out[-1].last == stmt.start - 1
+                    and stmt.start not in folder.targets
+                    and (out[-1].pc, stmt.pc) not in folder.retained_slots
+                    and (out[-1].pc, stmt.pc) not in folder.guidance.retain
+                    and folder.ssa.cfg.code[out[-1].pc].name == "LOADNIL"
+                    and out[-1].lhs[0].reg == folder.ssa.cfg.code[stmt.pc].a
+                    and folder._fold(out[-1], stmt)
+                ):
+                    # The last conditional operand can expose an earlier
+                    # run of nil results only after the return has folded.
+                    stmt.start = out.pop().start
                 if (
                     _binding(stmt)
                     and out

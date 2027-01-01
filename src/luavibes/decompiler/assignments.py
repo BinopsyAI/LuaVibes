@@ -995,16 +995,191 @@ def _nil_field_stores(
     del out[first:]
 
 
+def _puc_receiver_order(
+    folder: Folder, sources: list[Statement], stmt: Statement
+) -> tuple[bool, bool]:
+    """Check parser order and whether it distinguishes saved receivers from locals."""
+    cfg = folder.ssa.cfg
+    first_use = folder._first_puc_constant_uses()
+    start = sources[0].start
+    receivers: list[int] = []
+    interleaved: list[int] = []
+    stores = [cfg.code[pc].b - cfg.code[pc].rk_base for pc in range(stmt.last, stmt.pc, -1)]
+    for source, key in zip(sources, stores, strict=True):
+        path = [op.c - op.rk_base for op in cfg.code[source.start : source.pc + 1]]
+        receivers.extend(path)
+        interleaved.extend((*path, key))
+    rhs = sorted(
+        {slot for pc in range(stmt.start, stmt.pc + 1) for slot in cfg.effects[pc].constants}
+    )
+
+    def introduced(slots: list[int]) -> list[int]:
+        return list(dict.fromkeys(slot for slot in slots if first_use[slot] >= start))
+
+    # Lua interns the final key while parsing each destination, before
+    # evaluating the next receiver and long before the reverse stores.
+    ordered = introduced(interleaved + rhs)
+    return ordered == sorted(ordered), ordered != introduced(receivers + stores + rhs)
+
+
+def _puc_receiver_path(folder: Folder, source: Statement, reg: int, base: int) -> bool:
+    """Each successive literal lookup overwrites the same address temporary."""
+    code = folder.ssa.cfg.code
+    table = source.rhs[0]
+    for pc in range(source.pc, source.start - 1, -1):
+        lookup = code[pc]
+        if (
+            table.kind not in ("field", "index")
+            or (table.kind == "index" and table.args[1].kind != "literal")
+            or (lookup.name, lookup.a) != ("GETTABLE", reg)
+            or lookup.c < lookup.rk_base
+            or (pc != source.start and lookup.b != reg)
+        ):
+            return False
+        table = table.args[0]
+    return table.kind == "reg" and 0 <= table.reg == code[source.start].b < base
+
+
+def _puc_receiver_group(
+    folder: Folder, items: list[Statement], index: int, released: dict[int, int]
+) -> int | None:
+    """Find the private GETTABLE receivers of an already joined multires assignment."""
+    stmt = items[index]
+    width = len(stmt.lhs)
+    first = index - width
+    ssa = folder.ssa
+    cfg = ssa.cfg
+    if (
+        width < 2
+        or first < 0
+        or stmt.kind != "assign"
+        or stmt.local
+        or not 0 <= stmt.start <= stmt.pc
+        or not stmt.last == stmt.pc + width < len(cfg.code)
+        or len(stmt.rhs) != 1
+        or not stmt.rhs[0].expand
+        or stmt.rhs[0].kind not in ("call", "method", "vararg")
+    ):
+        return None
+    producer = cfg.code[stmt.pc]
+    base = producer.a - width
+    sources = items[first:index]
+    start = sources[0].start
+    if (
+        producer.name not in ("CALL", "VARARG")
+        or producer.count != width + 1
+        or base < 0
+        or not 0 <= start < stmt.start
+        or cfg.owner[start] != cfg.owner[stmt.start]
+        or cfg.owner[stmt.pc] != cfg.owner[stmt.last]
+        or not _puc_rhs_window(folder, stmt.start, stmt.pc, producer.a)
+        or any(ref.reg >= base or ref.kind == "function" for ref in stmt.rhs[0].walk())
+    ):
+        return None
+
+    cursor = start
+    for offset, (source, target) in enumerate(zip(sources, stmt.lhs, strict=True)):
+        reg = base + offset
+        pc = source.pc
+        if (
+            source.kind != "assign"
+            or source.local
+            or not cursor == source.start <= pc == source.last < stmt.start
+            or len(source.lhs) != 1
+            or source.lhs[0].kind != "reg"
+            or source.lhs[0].reg != reg
+            or source.lhs[0].text in folder.names.scopes
+            or reg in folder.first_capture
+            or len(source.rhs) != 1
+            or target.kind not in ("field", "index")
+            or not _puc_receiver_path(folder, source, reg, base)
+        ):
+            return None
+        cursor = source.last + 1
+        store = cfg.code[stmt.last - offset]
+        ref = target.args[0]
+        if (
+            (store.name, store.a, store.c) != ("SETTABLE", reg, producer.a + offset)
+            or store.b < store.rk_base
+            or ref.pc != store.pc
+            or (pc, store.pc) in folder.retained_slots
+            or not _private(folder, source, source.lhs[0], ref)
+            or (value := ssa.writes[pc].get(reg)) is None
+            or ssa.uses.get(value) != [store.pc]
+        ):
+            return None
+
+    if cursor != stmt.start:
+        return None
+    compatible, witnessed = _puc_receiver_order(folder, sources, stmt)
+    if not compatible:
+        return None
+    if witnessed:
+        return base
+    after = stmt.last + 1
+    if index + 1 >= len(items) or (following := items[index + 1]).start != after:
+        return None
+    if released.get(index + 1) == base:
+        return base
+
+    # A scratch call at the old receiver base cannot coexist with
+    # receiver locals in this block, even when none of the keys is new.
+    if (
+        after not in folder.targets
+        and after <= following.pc
+        and cfg.owner[following.pc] == cfg.owner[after]
+        and (lead := cfg.code[after]).name in ("GETGLOBAL", "GETUPVAL", "MOVE")
+        and lead.a == base
+        and (call := cfg.code[following.pc]).name in ("CALL", "TAILCALL")
+        and call.a == base
+    ):
+        return base
+    return None
+
+
+def _puc_receiver_groups(folder: Folder, items: list[Statement]) -> dict[int, int]:
+    groups: dict[int, int] = {}
+    released: dict[int, int] = {}
+    index = len(items) - 1
+    while index >= 0:
+        base = _puc_receiver_group(folder, items, index, released)
+        if base is not None:
+            first = index - len(items[index].lhs)
+            groups[index] = base
+            released[first] = base
+            index = first
+        index -= 1
+    return groups
+
+
 def assignments(folder: Folder, items: list[Statement]) -> None:
     """Track bindings in this lexical block while consuming private copies."""
     first_write: dict[int, int] = {}
     out: list[Statement] = []
     groups = _upvalue_groups(folder, items)
     puc51 = folder.paired_tests and not folder.jit and folder.infer_order
+    receivers = _puc_receiver_groups(folder, items) if puc51 else {}
     for index, stmt in enumerate(items):
         if stmt.kind == "assign":
             if puc51:
                 _puc_upvalue_pair(folder, out, stmt, first_write)
+            if (base := receivers.get(index)) is not None:
+                width = len(stmt.lhs)
+                first = len(out) - width
+                sources = items[index - width : index]
+                if (
+                    first >= 0
+                    and all(a is b for a, b in zip(out[first:], sources, strict=True))
+                    and all(first_write.get(base + i) == first + i for i in range(width))
+                ):
+                    stmt.lhs = tuple(
+                        target.substitute(target.args[0], source.rhs[0])
+                        for target, source in zip(stmt.lhs, sources, strict=True)
+                    )
+                    stmt.start = sources[0].start
+                    for reg in range(base, base + width):
+                        del first_write[reg]
+                    del out[first:]
             if (group := groups.get(index)) is not None:
                 original = items[group.first : index]
                 first = len(out) - len(original)

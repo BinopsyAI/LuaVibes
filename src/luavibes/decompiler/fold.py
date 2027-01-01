@@ -4230,6 +4230,17 @@ class Folder:
                     and stmt.start >= 0
                     and self.ssa.cfg.code[stmt.start].version == "5.1"
                 )
+                jit_lazy = (
+                    self.jit is not None
+                    and stmt.kind in ("assign", "return")
+                    and root.kind == "bin"
+                    and root.text in ("and", "or")
+                )
+                if jit_lazy:
+                    # Recover a call already folded into the always evaluated
+                    # prefix of a lazy value.
+                    while call.kind == "bin" and call.text in ("and", "or"):
+                        call = call.args[0]
                 if stmt.kind == "if" or logical_value:
                     # The first operand is always evaluated. Later operands
                     # can be conditional or observe changes made by this call.
@@ -4250,8 +4261,11 @@ class Folder:
                         and len(output) >= (3 if self.jit else 2)
                         and len(call.args) >= 3
                     ):
-                        self._guarded_method(output, use)
-                    if use.rhs[0].kind == "call" and not logical_value:
+                        if self.jit:
+                            self._guarded_jit_method(output, use, nested=root is not call)
+                        if use.rhs[0].kind == "call" and not jit_lazy:
+                            self._guarded_method(output, use)
+                    if use.rhs[0].kind == "call" and not (logical_value or jit_lazy):
                         self._guarded_arguments(output, use)
                     if root is not call and use.rhs[0] is not call:
                         stmt.rhs = (root.substitute(call, use.rhs[0]),)
@@ -4290,6 +4304,14 @@ class Folder:
             output[-1] = self._threaded_self_choice(output[-1], else_start) or output[-1]
         items[:] = output
 
+    def _first_puc_constant_uses(self) -> dict[int, int]:
+        if self._constant_first_use is None:
+            self._constant_first_use = {}
+            for pc, effects in enumerate(self.ssa.cfg.effects):
+                for slot in effects.constants:
+                    self._constant_first_use.setdefault(slot, pc)
+        return self._constant_first_use
+
     def _field_order(self, tmp: Statement, store: Statement) -> Literal["key", "value"] | None:
         """Which part of the field introduced the earlier constant?"""
         return self._constant_order(tmp, store.pc)
@@ -4311,6 +4333,7 @@ class Folder:
                 return None
             if self._constant_first_use is None:
                 self._constant_first_use = {slot: pc for pc, slot in reversed(slots.items())}
+            first = self._constant_first_use
             refs = (slots[pc] for pc in range(start, stop + 1) if pc in slots)
         else:
             cfg = self.ssa.cfg
@@ -4326,13 +4349,8 @@ class Folder:
             else:
                 return None
             start, stop = tmp.start, tmp.last
-            if self._constant_first_use is None:
-                self._constant_first_use = {}
-                for pc, effects in enumerate(cfg.effects):
-                    for slot in effects.constants:
-                        self._constant_first_use.setdefault(slot, pc)
+            first = self._first_puc_constant_uses()
             refs = (slot for pc in range(start, stop + 1) for slot in cfg.effects[pc].constants)
-        first = self._constant_first_use
         if first.get(key, -1) < start:
             return None
         # A producer can run before SETTABLE even if the parser interned
@@ -5352,7 +5370,18 @@ class Folder:
             if arg.pc != pc or arg.kind != "reg":
                 break
             width += 1
-        if width < 2 or width > len(output):
+        if not width or width > len(output):
+            return
+        # The only remaining prefix may be a selected callee. Argument
+        # recovery has already folded the values evaluated after the join.
+        if width == 1 and (
+            constructor
+            or output[-1].local
+            or (output[-1].pc, pc) in self.retained_slots
+            or len(output[-1].rhs) != 1
+            or output[-1].rhs[0].kind != "bin"
+            or output[-1].rhs[0].text not in ("and", "or")
+        ):
             return
         parts = output[-width:]
         window = self.register_windows or (
@@ -5406,6 +5435,109 @@ class Folder:
         stmt.start = parts[0].start
         stmt.rhs = (replace(call, args=(*values, *call.args[width:])),)
         del output[-width:]
+
+    def _guarded_jit_method(
+        self, output: list[Statement], stmt: Statement, *, nested: bool
+    ) -> None:
+        """Recover the ordered argument prefix of a fixed LuaJIT method call."""
+        call = stmt.rhs[0]
+        pc = call.pc
+        ssa = self.ssa
+        cfg = ssa.cfg
+        if self.jit is None or not 0 <= stmt.start <= pc < len(cfg.code):
+            return
+        op = cfg.code[pc]
+        if (
+            op.name != "CALL"
+            or op.b != len(call.args)
+            or op.c == 0
+            or call.expand
+            or (nested and stmt.start != pc and (not call.span or call.span[0] != stmt.start))
+        ):
+            return
+        width = 0
+        for arg in call.args:
+            if arg.kind != "reg" or arg.pc != pc:
+                break
+            if arg.reg != op.a + width + (self.jit.call_gap if width else 0):
+                return
+            width += 1
+        if not 3 <= width <= len(output):
+            return
+        stop = len(output) - width + 2
+        saved, lookup = output[stop - 2 : stop]
+        receiver, callee = call.args[1], call.args[0]
+        if (
+            any(
+                part.kind != "assign"
+                or part.local
+                or len(part.lhs) != 1
+                or len(part.rhs) != 1
+                or part.lhs[0].kind != "reg"
+                or (part.lhs[0].text, part.lhs[0].reg) != (ref.text, ref.reg)
+                or (part.pc, pc) in self.guidance.retain
+                or (part.pc, pc) in self.retained_slots
+                for part, ref in ((saved, receiver), (lookup, callee))
+            )
+            or not 0 <= saved.start == saved.pc == saved.last == lookup.start - 1
+            or not lookup.pc == lookup.last == output[stop].start - 1
+        ):
+            return
+        parts = output[stop:]
+        values: list[Expr] = []
+        merged = False
+        for i, (part, ref) in enumerate(zip(parts, call.args[2:width], strict=True)):
+            after = parts[i + 1].start if i + 1 < len(parts) else stmt.start
+            if (
+                part.kind != "assign"
+                or part.local
+                or len(part.lhs) != 1
+                or len(part.rhs) != 1
+                or part.lhs[0].kind != "reg"
+                or (part.lhs[0].text, part.lhs[0].reg) != (ref.text, ref.reg)
+                or part.last + 1 != after
+                or ref.text in self.local_names
+                or self.observed(ref, pc)
+                or (part.pc, pc) in self.guidance.retain
+                or (part.pc, pc) in self.retained_slots
+            ):
+                return
+            phi = ssa.phis.get(after, {}).get(ref.reg)
+            if phi is not None:
+                value = part.rhs[0]
+                if (
+                    value.kind != "bin"
+                    or value.text not in ("and", "or")
+                    or ssa.reads[pc].get(ref.reg) != phi.value
+                    or ssa.uses.get(phi.value) != [pc]
+                    or not ssa.private_join(phi, part.start, after)
+                ):
+                    return
+                merged = True
+            elif after in self.targets or not self._single_use(part, ref.reg, ref):
+                return
+            values.append(_single_value(part))
+        # Every intervening path must stay inside the argument window
+        # until the call. The saved receiver must remain untouched.
+        if not merged or not self._private_fill(saved.start, pc, receiver.reg):
+            return
+        fused = replace(call, args=(*call.args[:2], *values, *call.args[width:]))
+        use = replace(stmt, rhs=(fused,), start=saved.start)
+        if not self._saved_method(output, stop, use):
+            return
+        stmt.start, stmt.rhs = use.start, use.rhs
+        del output[stop - 2 :]
+        base = use.rhs[0].args[0]
+        if (
+            output
+            and stmt.start not in self.targets
+            and output[-1].last + 1 == stmt.start
+            and output[-1].kind == "assign"
+            and len(output[-1].lhs) == 1
+            and output[-1].lhs[0].reg == base.reg
+            and self._fold(output[-1], stmt)
+        ):
+            stmt.start = output.pop().start
 
     def _guarded_method(self, output: list[Statement], stmt: Statement) -> None:
         guard = output[-1]
