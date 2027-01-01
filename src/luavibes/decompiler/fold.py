@@ -1903,8 +1903,9 @@ class Folder:
         if prev.kind != "assign" or len(prev.rhs) != 1 or not prev.lhs:
             return False
         if len(prev.lhs) > 1:
+            cfg = self.ssa.cfg
             if (
-                self.ssa.cfg.code[prev.pc].name == "LOADNIL"
+                cfg.code[prev.pc].name == "LOADNIL"
                 and not self.stack_version
                 and self._nil_arguments(prev, s)
             ):
@@ -1923,8 +1924,11 @@ class Folder:
                             and s.dest is not None
                             and s.dest + 2 < len(self.ssa.writes)
                             and not self.observed(a, s.dest + 1)
-                            and s.dest + 2 in self.ssa.cfg.blocks
-                            and a.reg not in self.ssa.cfg.blocks[s.dest + 2].live_in
+                            and s.dest + 2 in cfg.blocks
+                            and (
+                                a.reg not in cfg.blocks[s.dest + 2].live_in
+                                or self._iterator_self_capture(s.dest, a.reg) is not None
+                            )
                         )
                     )
                     for a, b in zip(prev.lhs, s.rhs, strict=True)
@@ -5399,6 +5403,25 @@ class Folder:
         del self.output[-2:]
         return True
 
+    def _iterator_self_capture(self, latch: int, reg: int) -> int | None:
+        """A recursive closure at a loop exit captures its new value."""
+        exit_pc = latch + 2
+        ssa = self.ssa
+        cfg = ssa.cfg
+        if (
+            not self.register_windows
+            or (block := cfg.blocks.get(exit_pc)) is None
+            or (self.visible and self.visible[latch + 1] & (1 << reg))
+        ):
+            return None
+        for pc in range(exit_pc, block.stop):
+            if reg in ssa.reads[pc] or reg in ssa.writes[pc]:
+                op = cfg.code[pc]
+                if op.name == "CLOSURE" and op.a == reg and reg in ssa.reads[pc]:
+                    return pc
+                break
+        return None
+
     def _iterator_inputs(self, loop: Statement) -> bool:
         """Recover the generator, state, initial key and optional closing value."""
         cfg = self.ssa.cfg
@@ -5441,6 +5464,9 @@ class Folder:
                 if value is None:
                     return False
                 uses = self.ssa.uses.get(value, [])
+                if (capture := self._iterator_self_capture(loop.dest, slot.reg)) in uses:
+                    # The closure takes its own slot, not the previous generator.
+                    uses = [pc for pc in uses if pc != capture]
                 if part.rhs[0].kind == "table" and cfg.code[part.pc].name == "NEWTABLE":
                     # The constructor owns its private list and record
                     # stores. A publication or a capture is still a

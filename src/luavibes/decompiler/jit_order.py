@@ -19,6 +19,7 @@ from .ast import Expr, Statement
 
 _MASK = (1 << 32) - 1
 _MAX_KEYS = 256
+_MAX_ORDER_TRIALS = 300
 
 
 def physical_order(chunk: Chunk) -> bool:
@@ -573,6 +574,7 @@ class LegacyOrder:
         constants = [positions[i] for i, key in enumerate(keys) if key not in reserved]
         if -1 in constants:
             return table
+        iterated = self.ssa.writes[pc].get(self.ssa.cfg.code[pc].a) in self.iterated
         live_order = None
         if len(constants) == len(inputs):
             # The reader allocates the full hash part and inserts the wire
@@ -584,8 +586,7 @@ class LegacyOrder:
             loaded = _nodes(constants, buckets, capacity=capacity)
             if loaded != constants:
                 self.iteration_sites.add(pc)
-                owner = self.ssa.writes[pc].get(self.ssa.cfg.code[pc].a)
-                if self.live or (owner is not None and owner in self.iterated):
+                if self.live or iterated:
                     # Keep executable order when iteration is locally visible.
                     # A consumer outside this frame can also request it.
                     live_order = _match(inputs, loaded)
@@ -611,11 +612,19 @@ class LegacyOrder:
         else:
             order = live_order if live_order is not None else _match(inputs, constants, saved)
         if (
+            order is None
+            and saved is None
+            and self.p.jit_tables[pc].dump_nil_keys
+            and not self.live
+            and not iterated
+        ):
+            order = self._reorder_literals(inputs, constants)
+        if (
             saved is not None
             and len(constants) >= 2
             and self.p.jit_tables[pc].dump_nil_keys
             and not self.live
-            and self.ssa.writes[pc].get(self.ssa.cfg.code[pc].a) not in self.iterated
+            and not iterated
         ):
             if extra and order and (order[0] in constants) != (0 in constants):
                 order = None
@@ -626,6 +635,70 @@ class LegacyOrder:
         if pc not in self.live_sites:
             self.changed.add(pc)
         return replace(table, args=tuple(table.args[i] for i in order))
+
+    def _reorder_literals(self, keys: list[bytes], constants: list[int]) -> list[int] | None:
+        """Search nearby literal orders when the writer omitted dynamic reservations."""
+        count = len(keys)
+        if not 3 <= len(constants) <= 8 or count - len(constants) > 3 or len(set(keys)) != count:
+            return None
+        static = set(constants)
+        dynamic = [i for i in range(count) if i not in static]
+        leading = min(constants)
+        mask = (1 << (count - 1).bit_length()) - 1
+        buckets = [_bucket(key) & mask for key in keys]
+        target = [buckets[i] for i in constants]
+        # Literal keys sharing a final bucket collide at every earlier
+        # capacity too. Search one representative of each bucket order.
+        identities = [bucket if i in static else ~i for i, bucket in enumerate(buckets)]
+        seen: set[tuple[int, ...]] = set()
+        ranked: list[tuple[int, list[int]]] = []
+
+        def exhausted() -> bool:
+            return len(seen) >= _MAX_ORDER_TRIALS or self.order_budget < count
+
+        def check(order: list[int]) -> list[int] | None:
+            if order[:leading] != dynamic[:leading] or order[leading] not in static:
+                return None
+            signature = tuple(identities[i] for i in order)
+            if signature in seen or exhausted():
+                return None
+            seen.add(signature)
+            self.order_budget -= count
+            dumped = [i for i in _nodes(order, buckets) if i in static]
+            score = sum(buckets[i] == want for i, want in zip(dumped, target, strict=True))
+            if score == len(constants):
+                matches = dict(zip(dumped, constants, strict=True))
+                return [matches.get(i, i) for i in order]
+            ranked.append((-score, order))
+            return None
+
+        ascending = sorted(constants, key=buckets.__getitem__)
+        for literals in (constants, constants[::-1], ascending, ascending[::-1]):
+            pending = iter(literals)
+            placed = [next(pending) if i in static else i for i in range(count)]
+            # Keep the prefix that determines when the parser interns TDUP.
+            adjacent = [*dynamic[:leading], literals[0], *dynamic[leading:], *literals[1:]]
+            for order in (placed, adjacent):
+                if (match := check(order)) is not None:
+                    return match
+        # Expand the closest candidates by relocating one literal at a
+        # time. The dynamic subsequence never moves relative to itself.
+        for _ in range(4):
+            best = sorted(ranked, key=lambda candidate: candidate[0])[:4]
+            ranked.clear()
+            for _, order in best:
+                for old, item in enumerate(order):
+                    if item not in static:
+                        continue
+                    others = order[:old] + order[old + 1 :]
+                    for new in range(leading, count):
+                        if exhausted():
+                            return None
+                        if new != old:
+                            candidate = [*others[:new], item, *others[new:]]
+                            if (match := check(candidate)) is not None:
+                                return match
+        return None
 
     def _interleave_constants(
         self, pc: int, table: Expr, keys: list[bytes], static: list[int], saved: list[int]

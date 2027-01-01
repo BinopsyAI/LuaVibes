@@ -77,8 +77,10 @@ def open_bindings(ssa: SSA) -> tuple[dict[int, int], list[int]]:
     return closes, visible
 
 
-def _iteration(code: list[Instruction], pc: int) -> tuple[int, int, int, int] | None:
-    """For a latch with an adjacent close, return the body, exit and visible slots."""
+def _iteration(
+    code: list[Instruction], pc: int, *, require_close: bool = True
+) -> tuple[int, int, int, int] | None:
+    """For a recognized latch, return the body, exit and visible slots."""
     if pc < 2 or pc + 1 >= len(code):
         return None
     op = code[pc]
@@ -99,7 +101,7 @@ def _iteration(code: list[Instruction], pc: int) -> tuple[int, int, int, int] | 
     else:
         return None
     close = code[pc - 1]
-    if close.name != "CLOSE" and not (close.name == "JMP" and close.target == pc):
+    if require_close and close.name != "CLOSE" and not (close.name == "JMP" and close.target == pc):
         return None
     if (
         start is None
@@ -828,6 +830,49 @@ def _boolean_capture_initializer(
     return None
 
 
+def _loop_capture_initializer(ssa: SSA, join: int, captured: Value) -> Value | None:
+    """Find a tested local or a Boolean initialized before its guarded override."""
+    cfg = ssa.cfg
+    reg = captured[0]
+    phi = ssa.phis.get(join, {}).get(reg)
+    if not phi or phi.value != captured or len(phi.incoming) != 2:
+        return None
+    for pred, value in phi.incoming.items():
+        if pred < 0 or not value[1]:
+            continue
+        jump = cfg.code[cfg.blocks[pred].stop - 1]
+        if jump.pc <= 0 or (jump.name, jump.target) != ("JMP", join):
+            continue
+        test = cfg.code[jump.pc - 1]
+        start = ssa.lifetimes[value][0]
+        if (
+            (test.name, test.a) == ("TEST", reg)
+            and 0 <= start < test.pc
+            and cfg.owner[start] == cfg.owner[test.pc]
+            and ssa.reads[test.pc].get(reg) == value == ssa.writes[start].get(reg)
+            and ssa.private_join(phi, start, join)
+        ):
+            return value
+    values = set(phi.incoming.values())
+    if len(values) != 2 or any(not value[1] for value in values):
+        return None
+    first, later = sorted(values, key=lambda value: ssa.lifetimes[value][0])
+    start, update = (ssa.lifetimes[value][0] for value in (first, later))
+    if (
+        0 <= start < update < join
+        and cfg.dominates(cfg.owner[start], cfg.owner[update])
+        and cfg.owner[start] != cfg.owner[update]
+        and ssa.private_join(phi, start, join)
+        and all(
+            (cfg.code[pc].name, cfg.code[pc].a, cfg.code[pc].c) == ("LOADBOOL", reg, 0)
+            and ssa.writes[pc].get(reg) == value
+            for pc, value in ((start, first), (update, later))
+        )
+    ):
+        return first
+    return None
+
+
 def closed_intervals(
     ssa: SSA,
     names: Names,
@@ -858,9 +903,18 @@ def closed_intervals(
     loop_locals: dict[int, tuple[int, int]] = {}
     # A 5.1 while loop closes its body locals immediately before jumping back.
     while_closes: dict[int, int] = {}
+    generic_bodies: list[tuple[int, int, int]] = []
     captures: dict[int, list[int]] = {}
     closes: list[tuple[int, int]] = []
     for op in cfg.code:
+        if (
+            terminal_captures
+            and infer_loop_captures
+            and op.name == "TFORLOOP"
+            and (generic := _iteration(cfg.code, op.pc, require_close=False))
+        ):
+            head, _, first, count = generic
+            generic_bodies.append((head, op.pc, first + count))
         if op.name == "CLOSURE":
             for reg in cfg.effects[op.pc].reads:
                 if reg >= params and reg not in excluded:
@@ -994,7 +1048,27 @@ def closed_intervals(
             if not value or not value[1]:
                 break
             start = ssa.lifetimes[value][0]
+            generic_head = (
+                max(
+                    (
+                        head
+                        for head, latch, floor in generic_bodies
+                        if head <= start < pc < end < latch and cfg.code[end].a >= floor
+                    ),
+                    default=-1,
+                )
+                if physical_close and infer_closed_captures
+                else -1
+            )
             through_test = False
+            if (
+                generic_head >= 0
+                and (initial := _loop_capture_initializer(ssa, start, value)) is not None
+                and (init_pc := ssa.lifetimes[initial][0]) >= generic_head
+                and cfg.dominates(cfg.owner[init_pc], cfg.owner[end])
+            ):
+                start, value = init_pc, initial
+                expanded = True
             if (
                 physical_close
                 and infer_closed_captures
@@ -1032,7 +1106,17 @@ def closed_intervals(
                     head_pc = loop_body[0]
                 else:
                     head_pc = while_closes.get(end, -1)
-                if not loop_body or cfg.owner[start] != head_pc:
+                if (
+                    not loop_body
+                    and 0 <= generic_head <= start
+                    and cfg.dominates(cfg.owner[start], cfg.owner[pc])
+                    and cfg.dominates(cfg.owner[start], cfg.owner[end])
+                ):
+                    # An interior arm can close its own local and then
+                    # continue the loop. Validate that exact scope after lifting.
+                    expanded = True
+                    checked_loops.add(end)
+                elif not loop_body or cfg.owner[start] != head_pc:
                     # A trailing guard can skip the declaration and its
                     # CLOSE together. The emitted declaration must stay
                     # in that arm, inside the matching loop.

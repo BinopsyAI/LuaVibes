@@ -100,6 +100,10 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 - [x] Retain successive arithmetic updates when intermediate results overwrite a live local. Check the corresponding single-expression form separately.
 - [x] Distinguish a temporary length test from an explicit local and recover a guarded argument in a LuaJIT comparison.
 - [x] Keep a named child ahead of the dense list fields of a LuaJIT template when the object order records that choice.
+- [x] Recover per-iteration Lua 5.1 locals captured by escaping callbacks, including a branch-local flag updated before its first capture.
+- [x] Use the first access after an iterator exits to distinguish a recursive closure from a read of the old generator.
+- [x] Distinguish an explicit fallback call copied into a local from a short-circuit initializer. Recheck the argument order when a later closure reuses a slot.
+- [x] Try bounded literal orders when a historical LuaJIT writer omitted field reservations, keeping dynamic writes in their recorded order.
 
 ## Completion criteria
 

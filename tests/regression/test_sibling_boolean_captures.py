@@ -2,11 +2,12 @@ import re
 from functools import lru_cache
 
 import pytest
+from check_patterns import grade
 from pattern_compilers import Compiler
 from runtime_engines import engine_path
 from validate import execute
 
-from luavibes import decompile
+from luavibes import reconstruct
 from luavibes.decompiler import bindings
 
 SUBJECT = """
@@ -97,6 +98,13 @@ NEGATIVE_CASES = {
         "    if mode == 1 then",
         "    if mode == 3 then saved[i] = item end\n    if mode == 1 then",
     ),
+    "sibling_is_later_scope": SUBJECT.replace(
+        "    elseif mode == 2 then\n      push(function() return flag, item end)\n    end",
+        "    end\n    if mode == 2 then\n      push(function() return flag, item end)\n    end",
+    ),
+}
+
+CLOSED_CASES = {
     "separate_closed_lifetime": SUBJECT.replace(
         "    local flag = false",
         "    do\n      local previous = false\n"
@@ -110,10 +118,6 @@ NEGATIVE_CASES = {
         "    saved[i] = flag\n    end\n"
         "    do\n      local later = item\n"
         "      push(function() return later, item end)\n    end",
-    ),
-    "sibling_is_later_scope": SUBJECT.replace(
-        "    elseif mode == 2 then\n      push(function() return flag, item end)\n    end",
-        "    end\n    if mode == 2 then\n      push(function() return flag, item end)\n    end",
     ),
 }
 
@@ -142,8 +146,8 @@ def run(profile, source):
 @pytest.mark.parametrize("mode", ["debug", "strip"])
 @pytest.mark.parametrize(
     "case, source",
-    list(POSITIVE_CASES.items()) + list(NEGATIVE_CASES.items()),
-    ids=list(POSITIVE_CASES) + list(NEGATIVE_CASES),
+    list(POSITIVE_CASES.items()) + list(NEGATIVE_CASES.items()) + list(CLOSED_CASES.items()),
+    ids=list(POSITIVE_CASES) + list(NEGATIVE_CASES) + list(CLOSED_CASES),
 )
 def test_boolean_capture(profile, mode, case, source, monkeypatch):
     recognized = []
@@ -156,12 +160,24 @@ def test_boolean_capture(profile, mode, case, source, monkeypatch):
         return initial
 
     monkeypatch.setattr(bindings, "_boolean_capture_initializer", record_initializer)
-    recovered = decompile(compiler(profile, mode).compile(source))
+    writer = compiler(profile, mode)
+    chunk = writer.compile(source)
+    result = reconstruct(chunk)
+    recovered = result.source
     assert run(profile, recovered) == run(profile, source), recovered
     fresh_boolean = re.search(r"^ {4,}local captured_\d+ = (?:false|true)$", recovered, re.M)
-    if mode == "strip" and case in POSITIVE_CASES:
+    if case in CLOSED_CASES:
+        # A physical CLOSE separates these two captures even though
+        # both local bindings occupy the same register.
+        assert result.generated_functions == 0, recovered
+        assert grade(writer, chunk, result) == "exact", recovered
+        if mode == "strip":
+            names = re.findall(r"^ {4,}local (captured_\d+(?:_\d+)?) =", recovered, re.M)
+            assert recognized and fresh_boolean, recovered
+            assert len(names) == len(set(names)) == 2, recovered
+        else:
+            assert not recognized, recovered
+    elif mode == "strip" and case in POSITIVE_CASES:
         assert fresh_boolean and recognized, recovered
-    elif mode == "strip" and case == "slot_reused_after_close":
-        assert recognized and not fresh_boolean, recovered
     else:
         assert not recognized, recovered

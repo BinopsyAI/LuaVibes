@@ -1440,6 +1440,26 @@ class Lifter:
                 # would allocate extra temporaries above the locals.
                 for slot in stmt.lhs:
                     self.folder.add(replace(stmt, lhs=(slot,)))
+            elif (
+                self.v == "5.1"
+                and i.name == "LOADNIL"
+                and 1 < len(stmt.lhs) <= 24
+                and not self.p.stack_version
+                and not self.folder.delayed_method
+                and i.pc + 2 < len(self.code)
+                and self.code[i.pc + 1].name == "SETGLOBAL"
+                and self.code[i.pc + 1].a == i.b
+                and self.code[i.pc + 2].name in ("CLOSURE", "GETGLOBAL", "GETUPVAL")
+                and self.code[i.pc + 2].a == i.b
+                and self.folder.ssa.cfg.owner[i.pc] == self.folder.ssa.cfg.owner[i.pc + 2]
+                and (nil_value := self.folder.ssa.writes[i.pc].get(i.b)) is not None
+                and self.folder.ssa.uses.get(nil_value) == [i.pc + 1]
+                and nil_value not in self.folder.local_starts
+            ):
+                # The last clear supplies a global assignment. The next
+                # expression reuses that slot above the surviving locals.
+                self.folder.add(replace(stmt, lhs=stmt.lhs[:-1]))
+                self.folder.add(replace(stmt, lhs=stmt.lhs[-1:]))
             elif i.name == "LOADNIL" and len(stmt.lhs) > 24:
                 # A single assignment with 150+ destinations can exhaust Lua's
                 # register file when mixed with spill-table writes. Nil loads

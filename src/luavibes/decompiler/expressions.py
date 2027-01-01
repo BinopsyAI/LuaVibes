@@ -2197,50 +2197,63 @@ def _indexed_assignment(folder: Folder, out: list[Statement], store: Statement) 
 def _saved_index_receiver(folder: Folder, out: list[Statement], store: Statement) -> None:
     """Rejoin a saved field address after a guarded argument becomes a method call."""
     if (
-        not folder.jit
+        not folder.register_windows
         or not out
         or store.kind != "assign"
         or len(store.lhs) != 1
-        or store.lhs[0].kind != "index"
+        or store.lhs[0].kind not in ("field", "index")
         or len(store.rhs) != 1
         or store.rhs[0].kind not in ("call", "method")
         or not _binding(out[-1])
     ):
         return
     left = store.lhs[0]
-    base, key = left.args
+    base = left.args[0]
     address = out[-1]
     method = store.rhs[0]
     ssa = folder.ssa
     code = ssa.cfg.code
     after = store.pc + 1
+    op = code[store.pc]
+    if left.kind == "index":
+        key = left.args[1]
+        if (
+            not folder.jit
+            or key.kind != "reg"
+            or not 0 <= key.reg < base.reg
+            or key.text in folder.captured
+            or "[" in key.text
+            or key.pc != store.pc
+            or op.name != "SETTABLE"
+            or op.b != key.reg
+        ):
+            return
+    elif (
+        not ((op.name == "SETTABLE" and op.b >= op.rk_base) or (op.name == "SETFIELD" and not op.k))
+        or folder._field_order(replace(store, last=store.pc - 1), store) != "key"
+    ):
+        return
     if (
         address.rhs[0].kind not in ("field", "index")
         or not 0 <= address.start == address.pc == address.last
-        or code[address.pc].name != "GETTABLE"
+        or code[address.pc].semantic != "GETTABLE"
         or code[address.pc].a != base.reg
-        or key.kind != "reg"
-        or not 0 <= key.reg < base.reg
-        or key.text in folder.captured
-        or "[" in key.text
-        or key.pc != store.pc
         or base.pc != store.pc
         or not address.last < store.start <= method.pc == store.pc - 1
         or (call := code[method.pc]).name != "CALL"
         or call.a != base.reg + 1
         or call.c != 2
-        or (op := code[store.pc]).name != "SETTABLE"
-        or (op.a, op.b, op.c) != (base.reg, key.reg, call.a)
+        or (op.a, op.c) != (base.reg, call.a)
         or after >= len(code)
         or after in folder.targets
-        or code[after].name != "GETGLOBAL"
+        or code[after].name not in ("GETGLOBAL", "GETTABUP")
         or code[after].a != base.reg
         or not _private_value(folder, address, base, store.start)
         or (version := ssa.reads[store.pc].get(call.a)) is None
         or ssa.uses.get(version) != [store.pc]
     ):
         return
-    store.lhs = (replace(left, args=(_single_value(address), key)),)
+    store.lhs = (replace(left, args=(_single_value(address), *left.args[1:])),)
     store.start = out.pop().start
 
 

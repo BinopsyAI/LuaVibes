@@ -1308,6 +1308,26 @@ def _self_fallback(out: list[Statement], arm: Statement, folder: Folder) -> Stat
     return replace(write, start=arm.start, rhs=(replace(value, args=(joined, dst)),))
 
 
+def _joined_call(body: list[Statement], destination: Expr, folder: Folder) -> list[Statement]:
+    """Try a complete guarded call without committing a partial branch rewrite."""
+    if (
+        len(body) > 1
+        and _assignment(call := body[-1])
+        and _same(call.lhs[0], destination)
+        and call.rhs[0].kind == "call"
+        and call.rhs[0].pc == call.pc
+    ):
+        prefix = body[:-1]
+        if all(
+            not part.local and (part.pc, call.pc) not in folder.retained_slots for part in prefix
+        ):
+            joined = replace(call)
+            folder._guarded_arguments(prefix, joined)
+            if not prefix:
+                return [joined]
+    return body
+
+
 def _copied_alternative(arm: Statement, folder: Folder) -> Statement | None:
     """Retry a TESTSET pair after its nested alternative became one value."""
     if arm.pc < 0 or not arm.body or not arm.other:
@@ -1318,10 +1338,13 @@ def _copied_alternative(arm: Statement, folder: Folder) -> Statement | None:
         return None
     yes = arm.body[0]
     copies, fallback = (arm.body, arm.other) if yes.pc == arm.pc else (arm.other, arm.body)
-    if len(copies) != 1 or len(fallback) not in (1, 2):
+    if len(copies) != 1 or not _assignment(copies[0]):
+        return None
+    fallback = _joined_call(fallback, copies[0].lhs[0], folder)
+    if len(fallback) not in (1, 2):
         return None
     copy, alternative = copies[0], fallback[-1]
-    if not _assignment(copy) or not _assignment(alternative):
+    if not _assignment(alternative):
         return None
     if len(fallback) == 2:
         if not 0 <= alternative.pc < len(code) - 1:
@@ -1387,27 +1410,8 @@ def _logical_result(arm: Statement, folder: Folder) -> Statement:
         return arm
 
     body = arm.body
-    if (
-        folder.paired_tests
-        and not folder.jit
-        and len(body) > 1
-        and len(arm.other) == 1
-        and _assignment(call := body[-1])
-        and _same(call.lhs[0], other.lhs[0])
-        and call.rhs[0].kind == "call"
-        and call.rhs[0].pc == call.pc
-    ):
-        # The argument's own Boolean join may have separated the callee
-        # lookup from this branch's result. Stage the entire call so a
-        # failed outer materializer match leaves the branch intact.
-        prefix = body[:-1]
-        if all(
-            not part.local and (part.pc, call.pc) not in folder.retained_slots for part in prefix
-        ):
-            joined = replace(call)
-            folder._guarded_arguments(prefix, joined)
-            if not prefix:
-                body = [joined]
+    if folder.paired_tests and not folder.jit and len(arm.other) == 1:
+        body = _joined_call(body, other.lhs[0], folder)
 
     value = body[0]
     # In "x = predicate and x" the successful path jumps straight
@@ -1549,6 +1553,55 @@ def _private_test_initializer(
     phi = ssa.phis.get(join, {}).get(reg)
     previous = ssa.writes[producer.pc].get(reg)
     alternate = ssa.writes[fallback.pc].get(reg)
+    if (
+        load.semantic == "GETTABLE"
+        and load.a == reg
+        and (test.name, test.a) == ("TEST", reg)
+        and (jump.name, jump.target) == ("JMP", join)
+        and close_level(jump) < 0
+        and previous is not None
+        and alternate is not None
+        and ssa.reads[test.pc].get(reg) == previous
+        and phi is not None
+        and not any(pc in folder.targets for pc in range(producer.start + 1, join))
+        and phi.incoming.get(cfg.owner[jump.pc]) == previous
+        and phi.incoming.get(cfg.owner[fallback.last]) == alternate
+        and join < len(cfg.code)
+        and (first_capture := folder.first_capture.get(reg, -1)) > join
+    ):
+        users = ssa.uses.get(phi.value)
+        if (
+            len(phi.incoming) == 2
+            and fallback.rhs[0].kind == "function"
+            and users == [first_capture]
+            and cfg.code[first_capture].name == "CLOSURE"
+            and ssa.reads[first_capture].get(reg) == phi.value
+            and ssa.private_join(phi, producer.start, join)
+        ):
+            # The conditional chooses a supplied callback or a fresh
+            # closure. Its only consumer captures the completed choice.
+            return True
+        if (
+            users == [join]
+            and (call := cfg.code[join]).name in ("CALL", "TAILCALL")
+            and call.a < reg < call.a + call.b
+            and ssa.reads[join].get(reg) == phi.value
+        ):
+            if len(phi.incoming) == 2 and ssa.private_join(phi, producer.start, join):
+                return True
+            if len(phi.incoming) == 3 and producer.start >= 2:
+                outer, skip = cfg.code[producer.start - 2 : producer.start]
+                # An enclosing TESTSET supplies the remaining edge of
+                # this argument. A later closure reuses the same slot.
+                return (
+                    outer.test_copy
+                    and outer.a == reg
+                    and outer.b < reg
+                    and (skip.name, skip.target) == ("JMP", join)
+                    and (copy := ssa.writes[skip.pc].get(reg)) is not None
+                    and phi.incoming.get(cfg.owner[skip.pc]) == copy
+                    and ssa.private_join(phi, outer.pc, join)
+                )
     # The debug lifetime can start at the join, before the capture
     # but after both operands of the local initializer. In stripped
     # code, a first capture that alone reads this phi proves privacy.
@@ -1677,20 +1730,43 @@ def _prior_receiver(
     return False
 
 
-def _tested_local_update(gate: Statement, write: Statement, reg: int, folder: Folder) -> bool:
+def _tested_local_update(
+    gate: Statement, write: Statement, reg: int, folder: Folder, *, fresh: bool
+) -> bool:
     """Recognize a lazy update that evaluates its copied operand above the local."""
     ssa = folder.ssa
     code = ssa.cfg.code
     join = write.last + 1
     if (
         not folder.register_windows
-        or not code[gate.pc].modern
         or code[gate.pc].a != reg
         or gate.start != gate.pc
         or gate.last != gate.pc + 1
         or write.start != gate.last + 1
         or (code[gate.last].name, code[gate.last].target) != ("JMP", join)
     ):
+        return False
+    move = code[write.last]
+    if (
+        fresh
+        and move.name == "MOVE"
+        and move.a == reg
+        and move.b == reg + 1
+        and write.pc == write.last
+        and write.rhs[0].kind in ("call", "method")
+        and write.rhs[0].pc == write.last - 1
+        and write.start < write.last
+        and (call := code[write.last - 1]).name == "CALL"
+        and call.a == move.b
+        and call.c == 2
+        and (result := ssa.writes[call.pc].get(move.b)) is not None
+        and ssa.reads[move.pc].get(move.b) == result
+        and ssa.uses.get(result) == [move.pc]
+    ):
+        # The caller kept the tested value live throughout the second
+        # call, then copied the result down into that same binding.
+        return True
+    if not code[gate.pc].modern:
         return False
     for op in code[write.start : write.last]:
         if (
@@ -1746,7 +1822,14 @@ def _group(
                 and (
                     initial.get(test.text, s.start) <= result[-1].start
                     or _prior_receiver(result[-1], s, write, test.reg, folder)
-                    or _tested_local_update(s, write, test.reg, folder)
+                    or _tested_local_update(
+                        s,
+                        write,
+                        test.reg,
+                        folder,
+                        fresh=test.text not in assigned_before
+                        and result[-1].rhs[0].kind != "literal",
+                    )
                     or (
                         result[-1].rhs[0].kind == "bin"
                         and result[-1].rhs[0].text in ("==", "~=", "<", "<=", ">", ">=")

@@ -31,6 +31,18 @@ def local_captures(items: list[Statement], lift: Lifter) -> set[str]:
     }
     outside_loop.update(lift.repeat_resources.values())
     outside_loop.update(lift.names.loop_captures)
+    if lift.v == "5.1" and lift.folder.jit is None and lift.p.locals:
+        # A debug lifetime ending at a physical CLOSE can be local to
+        # an interior arm, even when that arm runs on every iteration.
+        masks = lift.reset_slots or {}
+        outside_loop.update(
+            name
+            for (start, reg), name in lift.names.starts.items()
+            if (scope := lift.names.scopes.get(name)) is not None
+            and scope[0] == start
+            and masks.get(scope[1], 0) & (1 << reg)
+            and cfg.code[scope[1]].name == "CLOSE"
+        )
     # The block-local pass will also require a declaration to dominate
     # every read, including the capture. Separate arms may initialize
     # the same slot before either closure is visible on that path.
@@ -111,6 +123,7 @@ def defer_storage(items: list[Statement], lift: Lifter, top: list[str], prelude:
 def declared_loop_captures(items: list[Statement], lift: Lifter) -> bool:
     """Check that each inferred iteration binding was declared in its loop body."""
     expected = lift.names.loop_captures
+    puc51 = lift.v == "5.1" and lift.folder.jit is None
     declared: set[str] = set()
     for item in items:
         for loop in item.walk():
@@ -119,6 +132,49 @@ def declared_loop_captures(items: list[Statement], lift: Lifter) -> bool:
             block = loop.body
             end = loop.latch.pc - 1
             if loop.kind in ("for", "forin"):
+                if puc51:
+                    body_end = _arm_end(block)
+                    if (
+                        body_end in (end - 1, end)
+                        and lift.code[body_end].name == "CLOSE"
+                        and (
+                            body_end == end
+                            or (
+                                lift.code[end].name == "CLOSE"
+                                and lift.code[end].a < lift.code[body_end].a
+                            )
+                        )
+                    ):
+                        # A full body closes its locals before the latch.
+                        # A second close can release the iterator variables.
+                        declared.update(
+                            slot.text
+                            for stmt in block
+                            if stmt.local
+                            for slot in stmt.lhs
+                            if expected.get(slot.text) == (stmt.pc, body_end)
+                        )
+                if puc51 and loop.kind == "forin":
+                    for item in block:
+                        for scope in item.walk():
+                            if scope.kind not in ("do", "if"):
+                                continue
+                            for branch in (scope.body, scope.other):
+                                if not branch:
+                                    continue
+                                close = (
+                                    scope.latch.pc
+                                    if scope.kind == "do" and scope.latch is not None
+                                    else _arm_end(branch)
+                                )
+                                if 0 <= close < end and lift.code[close].name == "CLOSE":
+                                    declared.update(
+                                        slot.text
+                                        for stmt in branch
+                                        if stmt.local
+                                        for slot in stmt.lhs
+                                        if expected.get(slot.text) == (stmt.pc, close)
+                                    )
                 if lift.folder.jit:
                     # A trailing elseif has its own lexical arm. The
                     # inferred binding must still end at its proven close.
@@ -984,6 +1040,27 @@ def restore_scopes(items: list[Statement], lift: Lifter) -> None:
                 and code[stmt.pc].a > base
             ):
                 reg = base
+                reused = True
+            if (
+                reg < 0
+                and puc51
+                and not lift.p.locals
+                and following.local
+                and len(following.lhs) == 1
+                and (fresh := following.lhs[0]).kind == "reg"
+                and fresh.reg in active
+                and fresh.text in lift.volatile
+                and (scope := lift.names.scopes.get(fresh.text)) is not None
+                and 0 <= resume == following.pc == following.last == scope[0] - 1 < len(code)
+                and (code[resume].name, code[resume].a, code[resume].c)
+                == ("LOADBOOL", fresh.reg, 0)
+                and out[active[fresh.reg]].lhs[0].text != fresh.text
+                and (first := out[active[fresh.reg]].start) >= 0
+                and not any(mask >> fresh.reg for mask in lift.folder.visible[first : resume + 1])
+            ):
+                # Before this proven capture starts, a different local
+                # occupied its register without needing a physical CLOSE.
+                reg = fresh.reg
                 reused = True
             if reg not in active or not 0 <= end < len(code):
                 continue
