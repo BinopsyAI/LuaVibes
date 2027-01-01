@@ -16,7 +16,7 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 ## Related work
 
 - [x] Improve exact whole-program and standalone function reconstruction alongside in-context accuracy.
-- [ ] Improve argument and capture inference, including callback argument and result shapes.
+- [x] Improve argument and capture inference, including callback argument and result shapes.
 - [x] Increase coverage at differing instructions, especially on unobserved branches.
 - [ ] Track header-only formats separately from supported decompilation targets.
 - [x] Verify lossless assembly round trips for the supported baseline.
@@ -114,6 +114,7 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 - [x] Check when a return reuses the slot that a field receiver, initial nil or comparison just released.
 - [x] Run a direct control on every function entering priority 4 and try invoking callbacks reachable from those results and events.
 - [x] Record additional environment and stream calls with explicit data-only fixtures. Check that unconfigured operations stay blocked and earlier input IDs keep their meaning.
+- [x] Generate reviewable JSON inputs from register uses. Follow aliased fields, branch joins and captured values that change between closure creation and return.
 
 ## Completion criteria
 

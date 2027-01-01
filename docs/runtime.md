@@ -53,6 +53,29 @@ Choose the matching names when running `prepare`. The runner selects the interpr
 
 The guest uses x86-64 interpreters. Matching the bytecode layout does not recreate a device CPU, its firmware libraries or its hardware. Big-endian dumps, pre-5.1 Lua, Luau and LuaJIT vendor opcodes or FFI-marked dumps are outside this runner's scope.
 
+## Suggesting test inputs
+
+Use `suggest` to prepare a JSON input file from a supported dump. This step runs locally without a guest, interpreter or compiler. It checks the selection, JSON syntax and packet sizes without running the Lua code.
+
+```sh
+python tools/check_runtime.py suggest artifacts/demo/choose.luac \
+  --function main.0 --count 4 > artifacts/demo/suggested.json
+cat artifacts/demo/suggested.json
+```
+
+For the example above, the first argument controls a branch. The suggestions try `true`, `false`, `null` and `0`. After reviewing the inputs, compare both versions with the guest prepared earlier.
+
+```sh
+python tools/check_runtime.py run artifacts/demo/choose.luac \
+  --function main.0 --inputs artifacts/demo/suggested.json --line-events
+```
+
+Select a nested function with `--function` or the top level with `--module`. To exercise the returned closure from the example, use `--module --invoke-return`. This option requires a single directly returned closure. It builds an explicit `invoke` entry and follows the values captured by the child. For tables of callbacks, choose a path yourself using [the invocation format](#calling-returned-closures).
+
+The planner follows register uses, including field reads, calls, comparisons and some assignments. It generates small tables, synthetic callbacks and finite iterators. `--count` limits the number of distinct suggestions to between 1 and 16 and defaults to 4. Short field names and numeric keys can appear in the JSON, so keep private inputs local. The planner does not supply external modules or enable global substitutes.
+
+Treat each row as a hypothesis. Branches can impose conflicting types, loops can change the meaning of a value, and synthetic callbacks cannot infer arbitrary side effects. Add boundary values and explicit dependencies where appropriate. Only the separate `run` command compares observations.
+
 ## Supplying inputs
 
 The input file is a JSON array of 1 to 4,096 test vectors. A vector can be an array of positional arguments or an object with `args`, optional `captures` and optional `calls`. Use explicit `null` for Lua `nil`, including trailing positions. Use finite input numbers with magnitude at most 2⁵³. The selected interpreter determines how it represents those numbers. Nested JSON arrays become one-based tables. Object keys are strings. Use `{"$bytes":"610062"}` for the byte string containing a zero between `a` and `b`.

@@ -47,6 +47,8 @@ from runtime_compare import (
 )
 from runtime_coverage import line_report
 from runtime_engines import HISTORICAL, PROFILES, engine_path, prepare_engines
+from runtime_extract import Extractor
+from runtime_inputs import suggest
 from runtime_vm import DRIVER, INIT, KERNEL, MAX_BATCH, MAX_INPUT, Reply, prepare_vm
 
 from luavibes import __version__, load
@@ -428,11 +430,21 @@ def main() -> int:
     )
     test = sub.add_parser("self-test", help="check guest behavior with synthetic controls")
     test.add_argument("profiles", nargs="+", choices=PROFILES)
+    plan = sub.add_parser("suggest", help="write sample JSON inputs without running the program")
     run = sub.add_parser("run", help="run one explicitly selected function or module")
-    run.add_argument("chunk", type=Path)
-    target = run.add_mutually_exclusive_group(required=True)
-    target.add_argument("-f", "--function", help="nested path, for example main.0")
-    target.add_argument("--module", action="store_true", help="run the top level in isolation")
+    for command in (plan, run):
+        command.add_argument("chunk", type=Path)
+        target = command.add_mutually_exclusive_group(required=True)
+        target.add_argument("-f", "--function", help="nested path, for example main.0")
+        target.add_argument("--module", action="store_true", help="select the top-level chunk")
+    plan.add_argument(
+        "--count", type=int, default=4, help="maximum number of distinct rows (1 to 16)"
+    )
+    plan.add_argument(
+        "--invoke-return",
+        action="store_true",
+        help="include arguments for a directly returned closure",
+    )
     run.add_argument("--inputs", required=True, type=Path, help="JSON list of argument vectors")
     run.add_argument(
         "--libraries", action="store_true", help="offer the guest's limited computational libraries"
@@ -486,6 +498,19 @@ def main() -> int:
             for profile in args.profiles:
                 check_transport(profile)
             print(json.dumps({"passed": args.profiles}))
+            return 0
+        if args.command == "suggest":
+            path = "main" if args.module else args.function
+            selection = Extractor(read_regular(args.chunk, MAX_INPUT))
+            pair = prepare(selection, path, module=args.module, allow_captures=True)
+            rows = suggest(
+                selection.chunk, path, count=args.count, invoke_return=args.invoke_return
+            )
+            rendered = json.dumps(rows, ensure_ascii=True, indent=2)
+            # Check both the JSON grammar and the packet limits used by run.
+            for row in read_vectors(rendered.encode("ascii")):
+                pair.packets(row["args"], captures=row["captures"], invoke=row.get("invoke", ()))
+            print(rendered)
             return 0
         inputs = read_regular(args.inputs, MAX_INPUT)
         vectors = read_vectors(inputs)
