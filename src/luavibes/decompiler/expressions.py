@@ -1753,6 +1753,141 @@ def _list(folder: Folder, out: list[Statement], stmt: Statement) -> bool:
     return True
 
 
+def _jit_published_record(folder: Folder, out: list[Statement], publish: Statement) -> bool:
+    """Recover an empty v2.0 TDUP filled before an indexed publication."""
+    jit, ssa = folder.jit, folder.ssa
+    legacy = folder.legacy_order
+    op = ssa.cfg.code[publish.pc]
+    ref = publish.rhs[0]
+    if (
+        jit is None
+        or legacy is None
+        or legacy.live
+        or publish.start != publish.pc
+        or publish.last != publish.pc
+        or publish.lhs[0].kind != "index"
+        or not op.a < op.b < op.c < op.rk_base
+        or ref.kind != "reg"
+        or ref.reg != op.c
+        or op.c != op.b + 1
+        or ref.pc != publish.pc
+        or folder.observed(ref, publish.pc)
+    ):
+        return False
+    owner = ssa.reads[publish.pc].get(ref.reg)
+    if (
+        owner is None
+        or not owner[1]
+        or folder.local_starts.get(owner, publish.pc + 1) <= publish.pc
+    ):
+        return False
+    start = ssa.lifetimes[owner][0]
+    uses = ssa.uses[owner]
+    if (
+        jit.templates.get(start) != []
+        or ssa.writes[start].get(ref.reg) != owner
+        or not 2 <= len(uses) <= min(32, len(out))
+        or uses[-1] != publish.pc
+    ):
+        return False
+    at = len(out) - len(uses)
+    init = out[at]
+    hint = jit.jit_tables[start]
+    if (
+        not _binding(init)
+        or init.start != start
+        or init.pc != start
+        or init.last != start
+        or init.rhs[0].kind != "table"
+        or (init.lhs[0].reg, init.lhs[0].text) != (ref.reg, ref.text)
+        or init.rhs[0].args != (Expr("literal", "nil", pc=start),)
+        or hint.capacity
+        or not folder._private_fill(start, publish.pc, ref.reg)
+    ):
+        return False
+
+    # The initial named field allocated TDUP after its lazy RHS introduced
+    # an object. The old dump writer can erase every nil hash reservation.
+    first = out[at + 1]
+    if (
+        len(first.rhs) != 1
+        or first.rhs[0].kind != "bin"
+        or first.rhs[0].text not in ("and", "or")
+        or first.rhs[0].args[0].kind not in ("call", "method")
+    ):
+        return False
+    native, slots = jit.native_pcs, jit.jit_gc_slots
+    if folder._constant_first_use is None:
+        folder._constant_first_use = {slot: pc for pc, slot in reversed(slots.items())}
+    first_use = folder._constant_first_use
+    template_slot = slots.get(native[start])
+    key_slot = slots.get(native[first.pc])
+    if (
+        template_slot is None
+        or key_slot is None
+        or first_use[key_slot] >= native[first.start]
+        or not native[first.start] <= hint.previous_object_pc < native[first.pc]
+        or 0 <= hint.next_object_pc < native[first.pc]
+    ):
+        return False
+
+    # Every use before publication must be a contiguous, unique field
+    # write on this receiver. A fresh key following its producer in
+    # the pool distinguishes a constructor field from a later assignment.
+    fields: list[Expr] = []
+    keys: set[int] = set()
+    end = init.last
+    code = ssa.cfg.code
+    for pc, item in zip(uses[:-1], out[at + 1 :], strict=True):
+        field_op = code[pc]
+        key_slot = slots.get(native[pc])
+        if (
+            item.kind != "assign"
+            or len(item.lhs) != 1
+            or len(item.rhs) != 1
+            or item.lhs[0].kind not in ("field", "index")
+            or item.start != end + 1
+            or item.pc != pc
+            or item.last != pc
+            or field_op.name != "SETTABLE"
+            or field_op.a != ref.reg
+            or field_op.c != ref.reg + 1
+            or field_op.b < field_op.rk_base
+            or item.lhs[0].args[0].reg != ref.reg
+            or any(node.reg == ref.reg for node in item.rhs[0].walk())
+            or key_slot is None
+            or key_slot in keys
+        ):
+            return False
+        if fields:
+            read = code[item.start]
+            value_slot = slots.get(native[item.start])
+            if (
+                item.start + 1 != pc
+                or read.name != "GETTABLE"
+                or read.a != field_op.c
+                or read.b >= ref.reg
+                or read.c < read.rk_base
+                or value_slot is None
+                or not template_slot < value_slot <= key_slot
+                or first_use[value_slot] != native[item.start]
+                or (value_slot < key_slot and first_use[key_slot] != native[pc])
+                or item.rhs[0].kind not in ("field", "index")
+            ):
+                return False
+        left = item.lhs[0]
+        fields.append(Expr("pair", left.text, (*left.args[1:], item.rhs[0]), pc=pc))
+        keys.add(key_slot)
+        end = item.last
+    if end + 1 != publish.start:
+        return False
+
+    table = replace(init.rhs[0], args=tuple(fields))
+    folder.consumed.update((pc, ref.reg) for pc in uses[:-1])
+    out[at:] = [replace(init, rhs=(table,), last=end), publish]
+    return True
+
+
 def _jit_record(folder: Folder, out: list[Statement], store: Statement) -> bool:
     """Retry an omitted reservation after reconstructing a short-circuit RHS."""
     jit = folder.jit
@@ -1764,8 +1899,12 @@ def _jit_record(folder: Folder, out: list[Statement], store: Statement) -> bool:
         or len(store.rhs) != 1
         or store.lhs[0].kind not in ("field", "index")
         or (op := folder.ssa.cfg.code[store.pc]).name != "SETTABLE"
-        or op.b < op.rk_base
-        or not (
+    ):
+        return False
+    if op.b < op.rk_base:
+        return _jit_published_record(folder, out, store)
+    if (
+        not (
             op.c == op.a + 1
             or (op.c < op.a and store.rhs[0].kind == "reg" and store.rhs[0].reg == op.c)
         )
@@ -2029,6 +2168,21 @@ def _jit_global_value(folder: Folder, init: Statement, store: Statement) -> Expr
     if following.name == "GETGLOBAL" and following.pc not in folder.targets:
         # GGET allocates at the first free slot. Leave the lookup in
         # place, including a reload of the global just written.
+        return _single_value(init)
+    if (
+        table
+        and following.name == "NEWTABLE"
+        and following.pc not in folder.targets
+        and following.pc in jit.templates
+        and (owner := ssa.writes[following.pc].get(ref.reg)) is not None
+        and (uses := ssa.uses.get(owner))
+        and code[uses[-1]].name == "RETURN"
+        and code[uses[-1]].a == ref.reg
+        and code[uses[-1]].b == 2
+        and all(code[k].name == "SETTABLE" and code[k].a == ref.reg for k in uses[:-1])
+    ):
+        # A second template returned from this slot cannot overlap a
+        # named local still holding the first table.
         return _single_value(init)
     if not table or following.name != "CLOSURE":
         return None

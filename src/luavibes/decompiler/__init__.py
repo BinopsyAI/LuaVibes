@@ -1205,6 +1205,7 @@ def _reconstruct(
         lift.outer_names = occupied
         if legacy_order and p.templates:
             lift.folder.legacy_order = LegacyOrder(p, ssa, live=jit_live_tables)
+            lift.folder.private_arguments.update(lift.folder.legacy_order.returned_tree())
         flat = lift.run()
         if version in ("5.4", "5.5"):
             capture_attributes(lift, upvalue_writes)

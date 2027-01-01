@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import replace
+from itertools import combinations, permutations
 
 from ..analysis import SSA, Value
 from ..chunk.prototype import Chunk, Prototype
@@ -295,6 +296,9 @@ class LegacyOrder:
         self.unmatched_live_sites: set[int] = set()
         self.insertions: set[int] = set()
         self.nested_sites: set[int] = set()
+        # Charge each layout by the number of fields it simulates. All
+        # nested records in this frame draw from the same allowance.
+        self.order_budget = 1 << 19
         self.templates: dict[int, list[bytes]] = {}
         self.reserved: dict[int, set[bytes]] = {}
         self.stores: set[int] = set()
@@ -316,6 +320,123 @@ class LegacyOrder:
                 # A missing home key rules out a table of just these
                 # constants in every insertion order.
                 self._reservations(pc, keys)
+
+    def returned_tree(self) -> set[int]:
+        """A complete LuaJIT 2.0 literal can occupy a stack of private constructors."""
+        p, ssa = self.p, self.ssa
+        code = ssa.cfg.code
+        if (
+            self.live
+            or p.locals
+            or len(code) < 4
+            or len(code) > 4096
+            or not (first := p.jit_tables.get(0))
+            or not first.dump_nil_keys
+            or not any(h.previous_object_pc > p.native_pcs[pc] for pc, h in p.jit_tables.items())
+            or code[-1].name != "RETURN"
+            or code[-1].b != 2
+            or code[-1].a != p.params
+        ):
+            return set()
+        # Every child is consumed exactly once into the immediately lower
+        # table. Do not cross a table read, branch, copy or outside alias.
+        stack: list[int] = []
+        names: dict[int, set[bytes]] = {}
+        sizes: dict[int, int] = {}
+        stored: dict[int, list[bytes]] = defaultdict(list)
+        newest: dict[int, int] = {}
+        interned: set[int] = set()
+        skip = -1
+        for op in code[:-1]:
+            if op.pc <= skip:
+                continue
+            if op.name == "LOADK" and op.pc + 3 < len(code):
+                # A computed string can be a leaf too. The two operands
+                # occupy fresh slots, and neither sees the parent table.
+                lookup, concat, store = code[op.pc + 1 : op.pc + 4]
+                if (
+                    op.a != p.params + len(stack)
+                    or not isinstance(p.constants[op.bx], bytes)
+                    or (lookup.name, lookup.a) != ("GETGLOBAL", op.a + 1)
+                    or (concat.name, concat.a, concat.b, concat.c)
+                    != ("CONCAT", op.a, op.a, op.a + 1)
+                    or store.name != "SETTABLE"
+                    or store.c != op.a
+                ):
+                    return set()
+                stack.append(op.pc)
+                newest[op.pc] = max(
+                    p.jit_gc_slots.get(p.native_pcs[at], -1) for at in (op.pc, lookup.pc)
+                )
+                skip = concat.pc
+                continue
+            if op.name == "NEWTABLE":
+                if op.a != p.params + len(stack) or len(stack) > 60 or op.pc not in p.jit_tables:
+                    return set()
+                stack.append(op.pc)
+                newest[op.pc] = p.jit_gc_slots.get(p.native_pcs[op.pc], -1)
+                continue
+            if (
+                op.name != "SETTABLE"
+                or len(stack) < 2
+                or op.c != op.a + 1
+                or op.c != p.params + len(stack) - 1
+                or op.b < op.rk_base
+            ):
+                return set()
+            child = stack.pop()
+            parent = stack[-1]
+            newest[parent] = max(newest[parent], newest[child])
+            key = p.constants[op.b - op.rk_base]
+            hint = p.jit_tables[parent]
+            if isinstance(key, bytes):
+                if parent not in p.templates or hint.capacity:
+                    return set()
+                if parent not in names:
+                    names[parent] = {
+                        k for k, v in p.templates[parent] if isinstance(k, bytes) and v is not None
+                    }
+                    if len(names[parent]) != len(p.templates[parent]):
+                        return set()
+                if key in names[parent]:
+                    return set()
+                # A fresh assignment name would have been interned before the
+                # child. For constructor syntax both the child and its parent
+                # already have a pool slot when the new name is first used.
+                slot = p.jit_gc_slots.get(p.native_pcs[op.pc])
+                if slot is None or (slot not in interned and slot <= newest[parent]):
+                    return set()
+                interned.add(slot)
+                newest[parent] = max(newest[parent], slot)
+                names[parent].add(key)
+                stored[parent].append(key)
+            elif type(key) is int:
+                if (
+                    parent in p.templates
+                    or hint.hash_bits
+                    or not 0 < key < hint.capacity
+                    or key != sizes.get(parent, 0) + 1
+                ):
+                    return set()
+                sizes[parent] = key
+            else:
+                return set()
+        if stack != [0]:
+            return set()
+        # Older writers drop dynamic placeholders. Check that the parser
+        # can still reproduce the serialized order of every literal group
+        # after inserting the omitted keys in their actual write order.
+        for pc, fields in stored.items():
+            static = self.templates.get(pc)
+            if not static:
+                continue
+            first_field = int(p.jit_tables[pc].previous_object_pc > p.native_pcs[pc])
+            keys = [*fields[:first_field], *static, *fields[first_field:]]
+            fixed = list(range(first_field, first_field + len(static)))
+            order = _match(keys, fixed)
+            if order is None or (order[0] != 0 and first_field):
+                return set()
+        return set(names)
 
     def _name(self, pc: int) -> bytes | None:
         op = self.ssa.cfg.code[pc]
@@ -403,12 +524,19 @@ class LegacyOrder:
             ):
                 self._child(child, store)
 
-    def arrange(self, pc: int, table: Expr, *, only_one_literal: bool = False) -> Expr:
+    def arrange(self, pc: int, table: Expr, *, delayed: bool = False) -> Expr:
         keys = self.templates.get(pc)
         if not keys or not len(keys) <= len(table.args) <= _MAX_KEYS:
             return table
         reserved = self.reserved.get(pc, set())
-        if only_one_literal and (not reserved or len(keys) != len(reserved) + 1):
+        extra = delayed and len(keys) != len(reserved) + 1
+        if delayed and not reserved:
+            return table
+        if extra and (
+            self.live
+            or not self.p.jit_tables[pc].dump_nil_keys
+            or self.ssa.writes[pc].get(self.ssa.cfg.code[pc].a) in self.iterated
+        ):
             return table
         ids = {literal(k, "5.1"): i for i, k in enumerate(keys)}
         inputs: list[bytes] = []
@@ -482,31 +610,96 @@ class LegacyOrder:
             order = self._single_reserved_field(pc, table, inputs, constants[0], saved)
         else:
             order = live_order if live_order is not None else _match(inputs, constants, saved)
+        if (
+            saved is not None
+            and len(constants) >= 2
+            and self.p.jit_tables[pc].dump_nil_keys
+            and not self.live
+            and self.ssa.writes[pc].get(self.ssa.cfg.code[pc].a) not in self.iterated
+        ):
+            if extra and order and (order[0] in constants) != (0 in constants):
+                order = None
+            if order is None:
+                order = self._interleave_constants(pc, table, inputs, constants, saved)
         if order is None or order == list(range(len(inputs))):
             return table
         if pc not in self.live_sites:
             self.changed.add(pc)
         return replace(table, args=tuple(table.args[i] for i in order))
 
+    def _interleave_constants(
+        self, pc: int, table: Expr, keys: list[bytes], static: list[int], saved: list[int]
+    ) -> list[int] | None:
+        """Try literal placements without moving any runtime expression."""
+        if not 2 <= len(static) <= 4 or len(keys) > 32 or len(keys) != len(saved):
+            return None
+        dynamic = [i for i in range(len(keys)) if i not in static]
+        if not dynamic:
+            return None
+        first = table.args[dynamic[0]]
+        native = self.p.native_pcs
+        # A direct local cannot introduce an object before TDUP. A more
+        # complex value must stay on the same side of the initial literal.
+        free = (
+            first.pc == pc + 1
+            and native[first.pc] == native[pc] + 1
+            and first.args[-1].kind == "reg"
+            and self.ssa.cfg.code[first.pc].c < self.ssa.cfg.code[pc].a
+        )
+        buckets = [_bucket(k) for k in keys]
+        capacity = 1 << (len(keys) - 1).bit_length()
+        current = _nodes(list(range(len(keys))), buckets)
+        if current == saved or current == _nodes(saved, buckets, capacity=capacity):
+            return None
+        for places in combinations(range(len(keys)), len(static)):
+            if not free and ((places[0] == 0) != (0 in static)):
+                continue
+            for order in permutations(static):
+                self.order_budget -= len(keys)
+                if self.order_budget < 0:
+                    return None
+                candidate = dynamic.copy()
+                for pos, index in zip(places, order, strict=True):
+                    candidate.insert(pos, index)
+                if _nodes(candidate, buckets) == saved:
+                    return candidate
+        return None
+
     def _single_reserved_field(
         self, pc: int, table: Expr, keys: list[bytes], static: int, saved: list[int]
     ) -> list[int] | None:
         """Place one literal without crossing the field that created the template."""
-        if static == 0 or len(keys) != len(saved):
+        if len(keys) != len(saved) or len(keys) < 2:
             return None
         first = table.args[0]
         hint = self.p.jit_tables[pc]
         native = self.p.native_pcs
-        if not (native[pc] < hint.previous_object_pc <= native[first.pc] <= hint.next_object_pc):
+        if static == 0:
+            # A plain local stored immediately after TDUP introduces no
+            # constant during evaluation. That field can allocate the
+            # template even if its literal sibling comes later.
+            item = table.args[1]
+            if (
+                not hint.dump_nil_keys
+                or self.live
+                or self.ssa.writes[pc].get(self.ssa.cfg.code[pc].a) in self.iterated
+                or item.pc != pc + 1
+                or native[item.pc] != native[pc] + 1
+                or item.args[-1].kind != "reg"
+                or self.ssa.cfg.code[item.pc].c >= self.ssa.cfg.code[pc].a
+            ):
+                return None
+        elif not (native[pc] < hint.previous_object_pc <= native[first.pc] <= hint.next_object_pc):
             return None
         # The first dynamic name already allocated TDUP. After it, moving
         # this constant leaves every runtime write and GC operand in order.
         # Compare the entire serialized hash, including occupied nil keys.
         buckets = [_bucket(key) for key in keys]
         capacity = 1 << (len(keys) - 1).bit_length()
-        if _nodes(saved, buckets, capacity=capacity) != saved:
-            # A constructor with this wire order would disagree with the
-            # layout obtained by loading the original chunk.
+        loaded = _nodes(saved, buckets, capacity=capacity)
+        if loaded != saved and (static or _nodes(list(range(len(keys))), buckets) == loaded):
+            # Preserve a source order that already agrees with the
+            # loaded table when the wire order would disagree.
             return None
         dynamic = [i for i in range(len(keys)) if i != static]
         positions = [static, *range(1, static), *range(static + 1, len(keys))]

@@ -5,8 +5,8 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 | Priority | Status | Work | Evidence needed |
 |---|---|---|---|
 | 1 | Tested, open cases remain | Structural reconstruction without a runtime match | The first pass covered registered callbacks, typed inputs, simulated dependencies and lexical recovery. Retest unresolved cases as the compiler and input models improve. |
-| 2 | In progress | Structural reconstruction with assisted matches only | Repeat assisted inputs without global substitutes, check reachable returns, then pursue exact reconstruction. |
-| 3 | Queued | Structural reconstruction with a direct match | Recover compiler choices, including register reuse, branch layout, closure bindings, and table construction. Recompile and compare the executable fields. |
+| 2 | Tested, open cases remain | Structural reconstruction with assisted matches only | Retried the assisted examples without global substitutes and tested new argument shapes. Keep dependencies explicit when the function needs them on every return path. |
+| 3 | In progress | Structural reconstruction with a direct match | Recover compiler choices, including register reuse, branch layout, closure bindings, and table construction. Recompile and test more paths through differing instructions. |
 | 4 | Queued | Exact reconstruction without a runtime match | Exercise unobserved paths with typed inputs, bounded callbacks, and observable results. |
 | 5 | Backlog | Exact reconstruction with assisted matches only | Seek a direct match without automatic global substitutes. |
 | 6 | Backlog | Disjoint runtime observations | Repeat the same input, preserve raw outcomes, and distinguish variable results from reproducible differences. |
@@ -70,6 +70,9 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 - [x] Distinguish a LuaJIT loop's shared `break` from an independent break in each branch using the jump destinations and stack levels.
 - [x] Separate saved call results from temporary operands across Lua 5.1 guards and later table assignments.
 - [x] Recover lazy LuaJIT indices, arithmetic defaults and an assignment that keeps its previous value on one path.
+- [x] Rebuild nested LuaJIT 2.0 constructors when the child lifetimes, object order and stored keys agree.
+- [x] Recover interleaved literal and computed fields while preserving the order of calls and keeping live-table rendering separate.
+- [x] Isolate variation in the length of a sparse input table with an independent control. Retain the inconclusive result and compare dense inputs separately.
 
 ## Completion criteria
 

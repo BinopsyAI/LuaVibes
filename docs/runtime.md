@@ -61,6 +61,8 @@ The chunk and JSON files each have a 16 MiB limit. A vector allows 64 arguments,
 
 To specify sparse keys, mixed types or an exact assignment order, use `{"$table":[[key,value],...]}`. Each key must be an integer, Boolean, string, `$bytes` value or `$ref` to a table already entered in this vector. Duplicate encoded keys are rejected. If two distinct keys round to the same number on the selected interpreter, the vector is unsupported. Assignment order does not determine the traversal order of `pairs`. This also lets you represent a table that contains a literal member named `$input`.
 
+The observer records the length of each plain table alongside its entries. A sparse table with keys 2 and 3 can have a length of 0 or 3, even when the entries never change. If a replay varies, try the same arguments with a function that leaves them untouched. A second control can fill the missing index with a non-nil value such as `false`. Keep those controls separate from the original result. An unstable input remains inconclusive.
+
 Use `{"$ref":1}` to pass the same table again. Tables are numbered from 1 in depth-first order as the runner reads arguments, then captures. An ordinary array, an ordinary object or a `$table` value gets its number before its children. A callback's return list does not count as a table, but tables inside it do. References cannot point forward or into another vector.
 
 In this example the two arguments are the same table. Its `self` field points back to it. Numeric key `1` and Boolean key `true` have different values.

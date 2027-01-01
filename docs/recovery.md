@@ -136,6 +136,12 @@ In LuaJIT, the order of objects in the constant pool can show that a child table
 
 An assignment such as `x.a, x.b = x:build()` can compile to one call followed by two field stores in reverse order. A later closure may capture either the receiver or a register that formerly held a call result. LuaVibes checks when the register can first become visible to a closure, including paths through a loop back edge. If the earlier results have no other uses and the field addresses are stable, one assignment lets the next call reuse those registers. An active capture or a later use of a result can require separate locals.
 
+## Nested LuaJIT records
+
+Some LuaJIT 2.0 writers omit the temporary keys reserved for computed fields. In a returned table, one register may hold a child only until the next store puts it in its parent. LuaVibes checks the lifetime of each child and when the compiler added the keys and tables to its constant pool. A new field name that precedes its child in the pool can indicate a later assignment.
+
+When the dump retains the reserved keys, LuaVibes can try several positions for literal fields and compare the resulting hash layout with the serialized one. The search is bounded and keeps the computed values in evaluation order. Several source spellings can still produce identical bytecode. Use `--jit-live-tables` when the order observed by a running program matters. Compiling source directly and loading a dump can give different iteration orders.
+
 ## Sparse LuaJIT lists
 
 Consider `{first, nil, nil, tail()}`. LuaJIT can omit the trailing nils from its serialized template while recording the first result index in `TSETM`. The parser may allocate a larger array when it compiles those same fields from source. This can change which valid border the length operator finds on a sparse table. A bytecode comparison alone cannot detect that difference.

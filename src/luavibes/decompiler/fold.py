@@ -223,6 +223,7 @@ class Folder:
         self.global_prefix = 0
         self.consumed: set[tuple[int, int]] = set()
         self.table_keys: dict[int, set[str | None]] = {}
+        self.template_run_ends: dict[int, int] = {}
         self.delayed_tables: dict[int, tuple[int, ...]] = {}
         self.open_offsets: dict[int, int] = {}
         self.fixed_offsets: dict[int, int] = {}
@@ -947,13 +948,17 @@ class Folder:
                 first.semantic in ("LOADK", "LOADBOOL")
                 or (
                     self.paired_tests
-                    and not self.jit
                     and first.name == "NEWTABLE"
                     and not first.b
                     and not first.c
                     and producer.name == "CALL"
                     and producer.a == reg
                     and producer.c == 2
+                    and (
+                        self.jit is None
+                        or self.jit.jit_jump_bases.get(self.jit.native_pcs[target.pc + 1])
+                        == reg + 1
+                    )
                 )
             )
             and first.a == reg
@@ -2736,6 +2741,7 @@ class Folder:
             or store.start > store.pc
             or store.rhs[0].kind == "literal"
             or self.jit.jit_tables[init.pc].capacity
+            or store.pc > self.template_run_ends.get(init.pc, store.pc)
         ):
             return False
         missing = self.legacy_order is not None and store.pc in self.legacy_order.stores
@@ -2783,10 +2789,19 @@ class Folder:
             return True
         if (
             not init.rhs[0].args
-            and self.jit.native_pcs[store.start]
-            <= self.jit.jit_tables[init.pc].previous_object_pc
-            < self.jit.native_pcs[store.pc]
-        ):
+            or (
+                self.legacy_order is not None
+                and not self.legacy_order.live
+                and len(init.rhs[0].args) == 1
+                and self.jit.jit_tables[init.pc].dump_nil_keys
+                and all(
+                    field.kind == "pair" and field.pc < 0 and field.args[-1].kind == "literal"
+                    for field in init.rhs[0].args
+                )
+            )
+        ) and self.jit.native_pcs[store.start] <= self.jit.jit_tables[
+            init.pc
+        ].previous_object_pc < self.jit.native_pcs[store.pc]:
             # An existing key has no new slot, but its value can
             # introduce an object before the outer template itself.
             return True
@@ -2797,6 +2812,19 @@ class Folder:
             return False
         base = init.lhs[0].reg
         cfg = self.ssa.cfg
+        hint = self.jit.jit_tables[init.pc]
+        # This empty TDUP was interned after its first private child.
+        # An older writer omitted the named placeholders for these stores.
+        table_run = (
+            store.rhs[0].kind == "table"
+            and hint.dump_nil_keys
+            and self.legacy_order is not None
+            and not self.legacy_order.live
+            and not self.jit.templates[init.pc]
+            and init.rhs[0].args[0].pc == init.pc + 2
+            and hint.previous_object_pc == self.jit.native_pcs[init.pc + 1]
+            and self._private_template_field(init, store.start, store.pc)
+        )
         first = store.pc + 1
         for pc in range(store.pc + 1, min(len(cfg.code), store.pc + 65)):
             if cfg.owner[pc] != cfg.owner[store.pc] or base in self.ssa.writes[pc]:
@@ -2810,9 +2838,23 @@ class Folder:
                     or not base < op.c < op.rk_base
                 ):
                     return False
+                if table_run and not self._private_template_field(init, first, pc):
+                    return False
                 order = self._constant_order(replace(store, start=first, last=pc - 1), pc)
                 if order is not None:
+                    if (
+                        order == "value"
+                        and table_run
+                        and first > store.pc + 1
+                        and not self.jit.lines
+                    ):
+                        # A later TDUP and TSETS can also come from an
+                        # explicit child local whose debug scope is gone.
+                        self.template_run_ends[init.pc] = pc
                     return order == "value"
+                if table_run:
+                    first = pc + 1
+                    continue
                 # Several closure names can have been interned by an
                 # earlier record. Only bridge consecutive private fields.
                 if (
@@ -2825,6 +2867,33 @@ class Folder:
                     return False
                 first = pc + 1
         return False
+
+    def _private_template_field(self, init: Statement, start: int, pc: int) -> bool:
+        """Match a single-use TDUP value immediately before its TSETS."""
+        jit = self.jit
+        if jit is None or start + 1 != pc or start not in jit.templates:
+            return False
+        ssa = self.ssa
+        cfg = ssa.cfg
+        base = init.lhs[0].reg
+        op = cfg.code[pc]
+        owner = ssa.writes[init.pc].get(base)
+        child = ssa.writes[start].get(base + 1)
+        return (
+            op.name == "SETTABLE"
+            and op.a == base
+            and op.b >= op.rk_base
+            and op.c == base + 1
+            and cfg.owner[init.pc] == cfg.owner[start] == cfg.owner[pc]
+            and jit.native_pcs[start] + 1 == jit.native_pcs[pc]
+            and owner is not None
+            and ssa.reads[pc].get(base) == owner
+            and self.local_starts.get(owner, pc + 1) > pc
+            and child is not None
+            and ssa.reads[pc].get(op.c) == child
+            and ssa.uses.get(child) == [pc]
+            and child not in self.local_starts
+        )
 
     def _computed_record(self, init: Statement, store: Statement) -> bool:
         """Match sequential runtime key lookups in an allocated hash part."""
@@ -4109,7 +4178,7 @@ class Folder:
         if self.jit:
             result = place_constants(self.jit, start, result)
             if self.legacy_order is not None and not self.reserved_keys[start]:
-                result = self.legacy_order.arrange(start, result, only_one_literal=True)
+                result = self.legacy_order.arrange(start, result, delayed=True)
         init.rhs = (result,)
         init.last = store.last
         self.consumed.add((store.pc, reg))
