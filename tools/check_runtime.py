@@ -137,23 +137,34 @@ def _invocation(item: Any, number: int) -> Invocation:
         "event",
         "argument",
         "input_table",
+        "method",
     }:
         raise ValueError("invalid invocation fields")
     args = item.get("args")
     path = item.get("path", [])
+    method = item.get("method", False)
     if not isinstance(args, list) or not isinstance(path, list):
         raise ValueError("invocation args and path must be arrays")
     if "input_table" in item:
-        if set(item) - {"args", "path", "input_table"} or type(item["input_table"]) is not int:
+        if (
+            set(item) - {"args", "path", "input_table", "method"}
+            or type(item["input_table"]) is not int
+        ):
             raise ValueError("input_table selects a path in an input table")
-        return Invocation(tuple(args), path=tuple(path), input_table=item["input_table"])
+        return Invocation(
+            tuple(args), path=tuple(path), input_table=item["input_table"], method=method
+        )
     if "event" in item:
         if "result" in item or "from_call" in item or type(item["event"]) is not int:
             raise ValueError("an event selects an argument instead of a return value")
-        return Invocation(tuple(args), item.get("argument", 1), tuple(path), event=item["event"])
+        return Invocation(
+            tuple(args), item.get("argument", 1), tuple(path), event=item["event"], method=method
+        )
     if "argument" in item:
         raise ValueError("argument requires an event")
-    call = Invocation(tuple(args), item.get("result", 1), tuple(path), item.get("from_call", 0))
+    call = Invocation(
+        tuple(args), item.get("result", 1), tuple(path), item.get("from_call", 0), method=method
+    )
     if call.from_call >= number:
         raise ValueError("from_call must name an earlier invocation")
     return call
@@ -468,6 +479,9 @@ def evaluate(
                 record["allow_global_writes"] = True
             if follow := vectors[index].get("invoke"):
                 record["invocations"] = len(follow)
+                methods = [i for i, call in enumerate(follow, 1) if call.method]
+                if methods:
+                    record["method_invocations"] = methods
             if fixtures := vectors[index].get("fixtures"):
                 record["fixtures"] = dict(
                     globals=len(fixtures.globals), modules=len(fixtures.modules)

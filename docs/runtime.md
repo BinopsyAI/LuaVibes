@@ -284,6 +284,14 @@ Select that function with `--function main.0`. This vector calls the counter twi
 
 By default, each entry selects a one-based `result` from the initial call, defaulting to 1. Omit `path` to call a directly returned closure. A path can contain up to four string or integer keys. The guest looks them up again before each call using raw reads on plain tables. Arguments use the same typed input format, including table references. Keep `calls` at 1 when using `invoke`.
 
+For a Lua method, set `"method": true` on its invocation. The runner prepends the table that owns the last path key as `self`. For example, if the initial call returns `obj`, the following vector calls `obj.counter:add(7)`.
+
+```json
+[{"args":[],"invoke":[{"path":["counter","add"],"method":true,"args":[7]}]}]
+```
+
+The receiver is the original table, so mutations and aliases remain observable. This requires a nonempty path and leaves room for up to 63 explicit arguments. It also works with `from_call`, `event` and `input_table`. An event retains the owner and callback at registration time. The `method_invocations` report lists the one-based invocation numbers that received `self`. Omit the option to call the function without inserting an argument.
+
 When the function installs a callback on a table supplied by the caller, use `input_table` with a nonempty `path`. The ordinal follows the same one-based order as `$ref`, and the table must exist before the invocation list. For instance, after `local t = ...; t.run = function(x) return x + 1 end`, the following module test observes the installed callback.
 
 ```json

@@ -105,9 +105,10 @@ local function encode(nodes, publish, final)
       mocks[v]="opaque"..anonymous
       return mocks[v]
     end
-    if type(v) ~= "table" then return scalar(v) end
+    if category ~= "table" then return scalar(v) end
     if known[v] then return "@" .. known[v] end
-    if getmetatable(v) ~= nil and not prototypes[v] then error(unsupported, 0) end
+    local has_meta=getmetatable(v)~=nil
+    if has_meta and not prototypes[v] then error(unsupported, 0) end
     if not identity[v] then
       next_id = next_id + 1
       identity[v] = next_id
@@ -130,8 +131,8 @@ local function encode(nodes, publish, final)
     end
     table.sort(keys)
     local fields = {}
-    local metadata=prototypes[v]
-    if metadata then
+    if has_meta then
+      local metadata=prototypes[v]
       -- A callback can read through the parent before the caller restores
       -- it. Include the metadata in this snapshot's identity graph. The
       -- reserved marker cannot equal any encoded scalar or input key.
@@ -178,15 +179,15 @@ local function encode(nodes, publish, final)
   return text
 end
 
-local allowed, watched, protected_tables = {}, {}, {}
+local allowed, watched = {}, {}
 local function watch(name, t)
-  protected_tables[t]=true
   local original={}
   for k,v in next,t do original[k]=v end
   watched[#watched+1]={name=name,live=t,original=original}
   return original
 end
 local function select_target(fn, path, retain)
+  local owner
   for level,key in ipairs(path) do
     if type(fn)~="table" or fn==env or mocks[fn] or (getmetatable(fn)~=nil and not prototypes[fn]) then
       return nil
@@ -194,9 +195,9 @@ local function select_target(fn, path, retain)
     -- A table on the selected path can be detached before invocation.
     -- The event row already holds the first object.
     if retain and level>1 then retained_events[#retained_events+1]=pack(fn) end
-    fn=rawget(fn,key)
+    owner,fn=fn,rawget(fn,key)
   end
-  return fn
+  return fn,owner
 end
 -- A registrar can retain an argument even if the program later replaces
 -- it in its original table. Take the reference at the event, not at call
@@ -204,7 +205,7 @@ end
 local function retain_event(row)
   retained_events[#retained_events+1]=row
   for _,call in ipairs(event_targets[events.n]) do
-    call.target=select_target(row[call.result],call.path,true)
+    call.target,call.owner=select_target(row[call.result],call.path,true)
   end
 end
 local function note(event, ...)
@@ -472,10 +473,16 @@ if options then
     local supplied=retained.n
     for i=1,total do
       local spec=assert(read("*l"))
+      local method=spec:sub(1,2)=="M "
+      if method then spec=spec:sub(3) end
       local kind,source,rest=spec:match("^([ERT]) (%d+) (.+)$")
       local index,length,width=(rest or spec):match("^(%d+) ([0-4]) (%d+)$")
       local call={result=assert(tonumber(index)),path={},args={n=assert(tonumber(width))}}
       assert(call.result>=1 and call.result<=256 and call.args.n<=64)
+      if method then
+        assert(tonumber(length)>0 and call.args.n<=63)
+        call.method=true
+      end
       for j=1,tonumber(length) do
         local key=take(0)
         assert(type(key)=="string" or (type(key)=="number" and key%1==0))
@@ -692,6 +699,10 @@ end
 -- tables. Never install a program-supplied metatable or expose the
 -- guest's own metatables. Keep the data graph observable after a call.
 if table_prototypes then
+  -- Set up the model only on request. Later proxy instances already
+  -- carry entries in mocks, including every dynamically returned one.
+  local protected_tables={}
+  for _,item in ipairs(watched) do protected_tables[item.live]=true end
   local function plain(t)
     if type(t)~="table" or protected_tables[t] or mocks[t]
        or (getmetatable(t)~=nil and not prototypes[t]) then return deny() end
@@ -925,17 +936,24 @@ local function run()
   -- can change the exported table before the next path is resolved.
   for _,call in ipairs(invocations) do
     phase="resolve"
-    local fn=call.target
+    local fn,owner=call.target,call.owner
     if call.input_table then
-      fn=select_target(retained[call.input_table],call.path)
+      fn,owner=select_target(retained[call.input_table],call.path)
     elseif not call.event then
       local results=completed[(call.from or 0)+1]
-      fn=select_target(results[call.result],call.path)
+      fn,owner=select_target(results[call.result],call.path)
     end
     if type(fn)~="function" or pending[fn]==nil then error(unsupported,0) end
     local info=debug.getinfo(fn,"S")
     if info.what~="Lua" or info.source==driver_source then error(unsupported,0) end
-    observe(fn,call.args,callback_budget,true)
+    if call.method then
+      -- Keep the receiver as an alias, including a table retained at
+      -- registration time. Use the explicit width to preserve nils.
+      if type(owner)~="table" then error(unsupported,0) end
+      observe(fn,pack(owner,unpack(call.args,1,call.args.n)),callback_budget,true)
+    else
+      observe(fn,call.args,callback_budget,true)
+    end
     pending[fn]=false
   end
   for _,unobserved in pairs(pending) do

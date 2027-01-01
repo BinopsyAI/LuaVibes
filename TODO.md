@@ -136,6 +136,7 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 - [x] Preserve constant order in parallel field assignments and two-field records whose comparison uses the enclosing assignment's key.
 - [x] Recover LuaJIT single-result calls behind Boolean guards after the argument expressions have been reconstructed.
 - [x] Verify closure lifetimes across numeric loop arms, nested loops and sibling iterators that reuse a register. Keep ambiguous cases boxed.
+- [x] Support method invocations through a result, registered event or input table. Preserve the original owner and the number of arguments, including trailing nils.
 
 ## Completion criteria
 

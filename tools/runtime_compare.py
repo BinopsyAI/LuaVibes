@@ -207,6 +207,7 @@ class Invocation:
     from_call: int = 0
     event: int | None = None
     input_table: int | None = None
+    method: bool = False
 
     def __post_init__(self) -> None:
         if type(self.result) is not int or not 1 <= self.result <= 256:
@@ -223,6 +224,10 @@ class Invocation:
                 raise ValueError("input_table must be a positive table ordinal up to 2048")
             if self.event is not None or self.from_call or self.result != 1 or not self.path:
                 raise ValueError("input_table requires its own nonempty path")
+        if type(self.method) is not bool or (self.method and not self.path):
+            raise ValueError("method must be a Boolean and requires a nonempty path")
+        if self.method and isinstance(self.args, tuple) and len(self.args) > 63:
+            raise ValueError("a method accepts up to 63 arguments plus the receiver")
         if not isinstance(self.args, tuple) or len(self.args) > 64:
             raise ValueError("expected up to 64 invocation arguments")
         if (
@@ -440,6 +445,8 @@ def packet(
                 raise ValueError("expected a closure invocation")
             if call.from_call >= number:
                 raise ValueError("from_call must name an earlier invocation")
+            if call.method:
+                buf.extend(b"M ")
             if call.input_table is not None:
                 if call.input_table > supplied:
                     raise ValueError("input_table must refer to a table supplied before invoke")
