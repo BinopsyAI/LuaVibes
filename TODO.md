@@ -112,6 +112,8 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 - [x] Use jump destinations to distinguish a separate assignment from a branch-ending expression. Check the distinction with fresh and pre-existing locals.
 - [x] Recover partial negation groups and literal choices with guarded calls from LuaJIT jump frames.
 - [x] Check when a return reuses the slot that a field receiver, initial nil or comparison just released.
+- [x] Run a direct control on every function entering priority 4 and try invoking callbacks reachable from those results and events.
+- [x] Record additional environment and stream calls with explicit data-only fixtures. Check that unconfigured operations stay blocked and earlier input IDs keep their meaning.
 
 ## Completion criteria
 

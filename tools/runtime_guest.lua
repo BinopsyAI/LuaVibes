@@ -351,9 +351,13 @@ for i=1,n do args[i]=take(0) end
 local bindings, repeats, libraries, wide = {n=0}, 1, false, false
 local global_inputs, module_inputs = {}, {}
 local recorder_inputs,fixture_count={},0
+-- Append-only IDs shared with RECORDER_KEYS. These names select input
+-- records only. Never look them up on an interpreter or host library.
 local recorder_names={"os.time","os.date","os.clock","os.difftime","io.open","io.lines",
                       "io.read","io.write","io.close","io.flush","package.seeall",
-                      "string.split","string.trim","string.__mod","table.find","table.clone"}
+                      "string.split","string.trim","string.__mod","table.find","table.clone",
+                      "os.getenv","os.remove","os.rename","os.tmpname","os.setlocale",
+                      "io.input","io.output","io.tmpfile","io.type","os.execute","io.popen"}
 local options=read("*l")
 if options then
   local count, times, libs, table_mode=options:match("^O (%d+) ([1-4]) ([01]) ([01])$")

@@ -132,6 +132,19 @@ RECORDER_KEYS = (
     "string.__mod",
     "table.find",
     "table.clone",
+    # These are append-only wire identifiers. The guest records arguments
+    # and uses the supplied tuple, without a handle to the real library.
+    "os.getenv",
+    "os.remove",
+    "os.rename",
+    "os.tmpname",
+    "os.setlocale",
+    "io.input",
+    "io.output",
+    "io.tmpfile",
+    "io.type",
+    "os.execute",
+    "io.popen",
 )
 
 

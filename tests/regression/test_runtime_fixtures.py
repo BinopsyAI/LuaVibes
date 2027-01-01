@@ -96,6 +96,10 @@ def test_mock_order_preserves_skips_references_and_empty_tuples() -> None:
         b'"recorders":{"table.insert":{"$returns":[]}}',
         b'"recorders":{"package.loaded":{"$returns":[]}}',
         b'"recorders":{"os.unknown":{"$sequence":[[1]]}}',
+        b'"recorders":{"os.exit":{"$returns":[true]}}',
+        b'"recorders":{"os.getenv":"unavailable"}',
+        b'"recorders":{"io.popen":{"$input":"return-first"}}',
+        b'"recorders":{"os.execute":{"$input":"environment"}}',
         b'"recorders":{"os.time":{"$returns":[]},"os.time":{"$returns":[]}}',
         b'"globals":{}',
         b'"globals":{"io":{}}',
@@ -153,7 +157,78 @@ def test_recorders_require_an_explicit_policy_and_use_bounded_slots() -> None:
             packet("T", b"x", [], fixtures=only, libraries=True)
 
 
+def test_recording_slot_ids_do_not_renumber_existing_inputs() -> None:
+    for index, name in (
+        (1, "os.time"),
+        (5, "io.open"),
+        (16, "table.clone"),
+        (17, "os.getenv"),
+        (26, "os.execute"),
+        (27, "io.popen"),
+    ):
+        data = Fixtures(recorders=((name, Returns(())),))
+        encoded = packet("T", b"x", [], libraries=True, substitutes="missing", fixtures=data)
+        assert encoded.endswith(f"L1\n{index}\nu0\n".encode())
+        with pytest.raises(ValueError, match="explicit substitute"):
+            packet("T", b"x", [], libraries=True, fixtures=data)
+
+
 if os.environ.get("LUAVIBES_TEST_KVM") == "1":
+
+    @pytest.mark.parametrize(
+        "profile",
+        [
+            "lua51",
+            "lua52",
+            "lua53",
+            "lua54",
+            "lua55",
+            "lnum32",
+            "lnum32-float",
+            "luajit-v2.0",
+            "luajit-fr1",
+        ],
+    )
+    def test_simulated_stream_and_environment_calls(profile: str) -> None:
+        (row,) = read_vectors(
+            b'[{"args":[],"recorders":{"os.getenv":{"$returns":["fixture"]},'
+            b'"os.execute":{"$returns":[null,"mock",7]},'
+            b'"io.popen":{"$returns":[{"read":{"$sequence":[["one"],[null]]},'
+            b'"close":{"$returns":[true]}}]}}}]'
+        )
+
+        def make(body: bytes, use: Fixtures | None = row["fixtures"]) -> bytes:
+            return packet("T", body, [], fixtures=use, libraries=True, substitutes="missing")
+
+        source = b"""
+assert(os.getenv("EXAMPLE")=="fixture")
+local a,b,c=os.execute("first")
+assert(a==nil and b=="mock" and c==7)
+local stream=io.popen("second")
+assert(stream:read()=="one" and stream:read()==nil)
+assert(stream:close())
+return true
+"""
+        replies = run_guest(
+            profile,
+            [
+                make(source),
+                make(source),
+                make(source.replace(b"first", b"another")),
+                make(source.replace(b"second", b"another")),
+                make(source.replace(b"EXAMPLE", b"OTHER")),
+                make(b"return io.open"),
+                make(b"return os.exit"),
+                make(b"return os.getenv", None),
+                make(b"return os.execute", None),
+                make(b"return io.popen", None),
+                make(b"return require('os')"),
+            ],
+        )
+        assert list(map(outcome, replies)) == ["ok"] * 5 + ["blocked"] * 6
+        assert compare(replies[0], replies[1]) == "behavior-match"
+        for other in replies[2:5]:
+            assert compare(replies[0], other) == "behavior-mismatch"
 
     @pytest.mark.parametrize(
         "profile",
