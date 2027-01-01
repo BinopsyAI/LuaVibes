@@ -59,6 +59,8 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 - [x] Restore open list assignments, conditional arithmetic indices and recursive locals in a branch, with coverage for aliases and later slot reuse.
 - [x] Preserve the order of mixed computed and named hash fields, and keep effectful key computations separate when the original mapping requires it.
 - [x] Distinguish LuaJIT literal choices from statement branches by following the jump that skips the enclosing alternative.
+- [x] Recover negation groups from LuaJIT jump frames, fold private iterator receivers and preserve conditional method arguments.
+- [x] Recover parallel upvalue pairs and reverse field stores only when operand order and slot lifetimes support the assignment.
 
 ## Completion criteria
 

@@ -208,7 +208,11 @@ def _operands(
         or stmt.kind not in ("assign", "call", "return", "forin")
         or (
             stmt.kind == "forin"
-            and (len(stmt.rhs) != 1 or stmt.rhs[0].kind != "call" or stmt.rhs[0].pc < 0)
+            and (
+                len(stmt.rhs) != 1
+                or stmt.rhs[0].kind not in ("call", "method")
+                or stmt.rhs[0].pc < 0
+            )
         )
         or not stmt.rhs
         or (stmt.kind == "assign" and not _result_window(folder, stmt))

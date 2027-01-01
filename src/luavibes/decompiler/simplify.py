@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import replace
+from itertools import pairwise
 
 from .ast import Expr, Statement, invert, truth
 from .bindings import close_level
@@ -731,6 +732,68 @@ def _jit_negations(stmt: Statement, folder: Folder) -> Expr:
     for left in reversed(groups):
         value = Expr("bin", "or" if root.text == "and" else "and", (left, value))
     return value
+
+
+def _negated_call_value(stmt: Statement, folder: Folder) -> Expr:
+    """Use jump frames to group negations before a final materialized NOT."""
+    root = stmt.rhs[0]
+    jit = folder.jit
+    if jit is None or root.kind != "bin" or root.text not in ("and", "or"):
+        return root
+    op = "or" if root.text == "and" else "and"
+    terms: list[Expr] = []
+    pending = [(root, False)]
+    while pending:
+        part, negated = pending.pop()
+        if part.kind == "bin" and part.text == (op if negated else root.text):
+            pending.extend((item, negated) for item in reversed(part.args))
+        elif not negated and part.kind == "un" and part.text == "not ":
+            pending.append((part.args[0], True))
+        elif negated and part.kind in ("method", "call"):
+            terms.append(part)
+        else:
+            return root
+    if len(terms) < 2:
+        return root
+    ssa = folder.ssa
+    code = ssa.cfg.code
+    if not all(
+        0 <= v.pc < len(code) - 1 and code[v.pc].name == "CALL" and code[v.pc].c == 2 for v in terms
+    ):
+        return root
+    last = terms[-1].pc + 1
+    reg = code[last - 1].a
+    if not stmt.start <= terms[0].pc < last <= stmt.last or (
+        code[last].name,
+        code[last].a,
+        code[last].b,
+    ) != ("NOT", reg, reg):
+        return root
+    group = terms[0]
+    result = None
+    for current, following in pairwise(terms):
+        if current.pc + 2 >= following.pc:
+            return root
+        test, jump = code[current.pc + 1 : current.pc + 3]
+        base = jit.jit_jump_bases.get(jit.native_pcs[jump.pc])
+        if (
+            code[current.pc].a != reg
+            or (test.name, test.a, test.c) != ("TEST", reg, int(op == "or"))
+            or jump.name != "JMP"
+            or jump.target != last + (2 if op == "or" else 4)
+            or base not in (reg, reg + 1)
+            or (owner := ssa.writes[current.pc].get(reg)) is None
+            or ssa.uses.get(owner) != [test.pc]
+        ):
+            return root
+        if base == reg:
+            term = invert(group)
+            result = Expr("bin", root.text, (result, term)) if result else term
+            group = following
+        else:
+            group = Expr("bin", op, (group, following))
+    tail = invert(group)
+    return Expr("bin", root.text, (result, tail)) if result else tail
 
 
 def _logical_value(expr: Expr, outer: str = "") -> Expr:
@@ -1511,6 +1574,8 @@ def simplify(
             for stmt in body:
                 if stmt.kind == "if":
                     stmt.rhs = (_jit_negations(stmt, folder),)
+                elif stmt.kind in ("assign", "return") and len(stmt.rhs) == 1:
+                    stmt.rhs = (_negated_call_value(stmt, folder),)
         if follow and follow.dest is not None:
             if body and body[-1] is follow:
                 body.pop()

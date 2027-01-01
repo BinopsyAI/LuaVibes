@@ -312,6 +312,14 @@ class Folder:
             )
         return False
 
+    def first_upvalue_uses(self) -> dict[int, int]:
+        if self._upvalue_first_use is None:
+            self._upvalue_first_use = {}
+            for pc, effect in enumerate(self.ssa.cfg.effects):
+                for uv in effect.upvalues:
+                    self._upvalue_first_use.setdefault(uv, pc)
+        return self._upvalue_first_use
+
     def _direct_name_write(self, prev: Statement, store: Statement, target: Expr) -> bool:
         """Recognize the scratch slot used to evaluate a bare global or upvalue RHS."""
         if (
@@ -333,12 +341,7 @@ class Folder:
             # x = y.read(), x can be the first capture even though the
             # first executable access loads y. A saved result reverses
             # this order. Only newly introduced upvalues are evidence.
-            if self._upvalue_first_use is None:
-                self._upvalue_first_use = {}
-                for pc, effect in enumerate(self.ssa.cfg.effects):
-                    for uv in effect.upvalues:
-                        self._upvalue_first_use.setdefault(uv, pc)
-            first = self._upvalue_first_use
+            first = self.first_upvalue_uses()
             if first.get(op.b) == op.pc:
                 keys = [
                     uv for uv, at in first.items() if prev.start <= at <= prev.last and uv != op.b
@@ -725,7 +728,7 @@ class Folder:
         # A predicate can run without changing the expression window.
         # A fresh expression above the tested result exposes its local slot.
         return (
-            op.name in ("GETGLOBAL", "GETUPVAL", "NEWTABLE", "SELF")
+            op.name in ("GETGLOBAL", "GETUPVAL", "NEWTABLE", "SELF", "GETTABLE")
             and op.a == reg + 1
             and all(r < reg for r in cfg.effects[pc].reads)
         )
@@ -834,6 +837,27 @@ class Folder:
         if after >= len(cfg.code) or after in self.targets:
             return False
         first = cfg.code[after]
+        if (
+            self.jit
+            and op.name == "TEST"
+            and op.c
+            and producer.name == "CALL"
+            and producer.a == reg
+            and producer.c == 2
+            and prev.pc + 1 == op.pc
+            and not consumer.body
+            and first.name == "RETURN"
+            and first.b == 2
+            and first.a < reg
+            and after + 2 == len(cfg.code)
+            and cfg.code[after + 1].name == "RETURN"
+            and cfg.code[after + 1].b == 1
+            and cfg.code[op.pc + 1].target == after + 1
+            and self.jit.jit_jump_bases.get(self.jit.native_pcs[op.pc + 1]) == reg + 1
+        ):
+            # NOT normally releases the call slot before the jump.
+            # Here the frame still includes the tested result.
+            return True
         if (
             self.paired_tests
             and not self.jit
@@ -1386,6 +1410,27 @@ class Folder:
                     # constructor. A previously created record may
                     # instead be receiving an independently saved RHS.
                     hint = self.jit.jit_tables[at]
+                    # A child initialized with a literal prefix can receive
+                    # a call result just before its parent takes it. The
+                    # next child must reuse the first child's register.
+                    if (
+                        prev.rhs[0].kind in ("call", "method")
+                        and op.a + 1 == ref.reg
+                        and op.pc + 2 < len(code)
+                        and at + 1 == prev.start
+                        and at in self.string_templates
+                        and not hint.capacity
+                        and self.ssa.uses.get(owner) == [op.pc, op.pc + 1]
+                        and self.ssa.cfg.owner[at] == self.ssa.cfg.owner[op.pc + 2]
+                        and (parent := code[op.pc + 1]).name == "SETTABLE"
+                        and parent.c == op.a
+                        and parent.a < op.a
+                        and parent.b >= parent.rk_base
+                        and code[op.pc + 2].name == "NEWTABLE"
+                        and code[op.pc + 2].a == op.a
+                        and self._field_order(prev, store) == "value"
+                    ):
+                        return False
                     if (
                         _key(left) in self.reserved_keys.get(at, {})
                         or (self.legacy_order is not None and store.pc in self.legacy_order.stores)
@@ -3304,14 +3349,26 @@ class Folder:
                 )
             ):
                 root = call = stmt.rhs[0]
-                if stmt.kind == "if":
+                logical_value = (
+                    not self.jit
+                    and stmt.kind in ("assign", "return")
+                    and root.kind == "bin"
+                    and root.text in ("and", "or")
+                    and stmt.start >= 0
+                    and self.ssa.cfg.code[stmt.start].version == "5.1"
+                )
+                if stmt.kind == "if" or logical_value:
                     # The first operand is always evaluated. Later operands
                     # can be conditional or observe changes made by this call.
                     while (call.kind == "un" and call.text == "not ") or (
                         call.kind == "bin" and call.text in ("and", "or")
                     ):
                         call = call.args[0]
-                if call.kind == "call" and len(call.args) > 1:
+                if (
+                    call.kind == "call"
+                    and len(call.args) > 1
+                    and (not logical_value or call.pc == stmt.start)
+                ):
                     use = stmt if root is call else replace(stmt, rhs=(call,))
                     if (
                         stmt.kind != "forin"
@@ -3319,7 +3376,7 @@ class Folder:
                         and len(call.args) >= 3
                     ):
                         self._guarded_method(output, use)
-                    if use.rhs[0].kind == "call":
+                    if use.rhs[0].kind == "call" and not logical_value:
                         self._guarded_arguments(output, use)
                     if root is not call and use.rhs[0] is not call:
                         stmt.rhs = (root.substitute(call, use.rhs[0]),)

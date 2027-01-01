@@ -305,12 +305,260 @@ def _field_stores(
     del out[first:]
 
 
+def _upvalue_source(folder: Folder, part: Statement, store: Statement, reg: int) -> bool:
+    if (
+        store.kind != "assign"
+        or store.local
+        or not 0 <= store.start == store.pc == store.last
+        or len(store.lhs) != 1
+        or len(store.rhs) != 1
+        or store.lhs[0].kind != "name"
+        or "[" in store.lhs[0].text
+        or store.rhs[0].kind != "reg"
+        or store.rhs[0].pc != store.pc
+        or store.rhs[0].reg != reg
+        or part.kind != "assign"
+        or part.local
+        or not 0 <= part.start <= part.pc <= part.last
+        or len(part.lhs) != 1
+        or len(part.rhs) != 1
+        or part.lhs[0].kind != "reg"
+        or folder.ssa.cfg.code[part.pc].name == "MOVE"
+        or part.lhs[0].text in folder.names.scopes
+        or reg in folder.first_capture
+        or (part.pc, store.pc) in folder.retained_slots
+        or not _private(folder, part, part.lhs[0], store.rhs[0])
+    ):
+        return False
+    op = folder.ssa.cfg.code[store.pc]
+    value = folder.ssa.writes[part.pc].get(reg)
+    return (
+        op.name == "SETUPVAL"
+        and op.a == reg
+        and value is not None
+        and folder.ssa.uses.get(value) == [store.pc]
+    )
+
+
+def _released_pair(folder: Folder, following: Statement | None, after: int, base: int) -> bool:
+    """Use a subsequent call or return at the temporary base as scope evidence."""
+    cfg = folder.ssa.cfg
+    if after >= len(cfg.code) or after in folder.targets:
+        return False
+    if (
+        following is None
+        or following.kind not in ("call", "return")
+        or following.start != after
+        or following.pc < after
+        or cfg.owner[following.pc] != cfg.owner[after]
+    ):
+        return False
+    tail = cfg.code[following.pc]
+    return (
+        tail.name in ("CALL", "TAILCALL", "RETURN")
+        and tail.a == base
+        and base in folder.ssa.writes[after]
+        and base not in folder.ssa.reads[after]
+    )
+
+
+def _upvalue_pairs(folder: Folder, items: list[Statement]) -> set[int]:
+    """Find adjacent private operands followed by two reverse SETUPVAL stores."""
+    if not folder.jit:
+        return set()
+    cfg = folder.ssa.cfg
+    pairs: dict[int, int] = {}
+    for end in range(len(items) - 1, 2, -1):
+        left, right, right_store, left_store = items[end - 3 : end + 1]
+        if not left_store.rhs or (base := left_store.rhs[0].reg) < 0:
+            continue
+        if (
+            not _upvalue_source(folder, left, left_store, base)
+            or not _upvalue_source(folder, right, right_store, base + 1)
+            or left.last + 1 != right.start
+            or right.last + 1 != right_store.pc
+            or right_store.pc + 1 != left_store.pc
+            or cfg.owner[left.start] != cfg.owner[left_store.pc]
+            or any(
+                node.reg >= base or node.kind == "function"
+                for part in (left, right)
+                for node in part.rhs[0].walk()
+            )
+        ):
+            continue
+        destinations = (cfg.code[left_store.pc].b, cfg.code[right_store.pc].b)
+        if destinations[0] == destinations[1] or left_store.lhs == right_store.lhs:
+            continue
+        # The parser resolves both destinations before seeing any RHS.
+        # A separate pair of local initializers can first mention these
+        # upvalues in a different order.
+        first_use = folder.first_upvalue_uses()
+        introduced = [uv for uv in destinations if first_use[uv] >= left.start]
+        if introduced and (
+            introduced != sorted(introduced)
+            or any(
+                uv < introduced[-1] and uv not in destinations and left.start <= pc < right_store.pc
+                for uv, pc in first_use.items()
+            )
+        ):
+            continue
+        after = left_store.pc + 1
+        following = items[end + 1] if end + 1 < len(items) else None
+        if (
+            following is not None and following.start == after and pairs.get(end + 4) == base
+        ) or _released_pair(folder, following, after, base):
+            # A later pair using these same slots can also establish
+            # release, provided it is itself followed by a scratch window.
+            pairs[end] = base
+    return set(pairs)
+
+
+def _literal_fields(
+    folder: Folder, out: list[Statement], stmt: Statement, first_write: dict[int, int]
+) -> None:
+    """Restore parallel field writes whose keys were interned before the values."""
+    jit = folder.jit
+    if (
+        not jit
+        or not folder.infer_order
+        or stmt.pc < 0
+        or len(stmt.lhs) != 1
+        or stmt.lhs[0].kind != "field"
+        or len(stmt.rhs) != 1
+        or stmt.rhs[0].kind != "reg"
+    ):
+        return
+    base = stmt.lhs[0].args[0]
+    floor = stmt.rhs[0].reg
+    first = first_write.get(floor)
+    if (
+        first is None
+        or base.kind != "reg"
+        or not 0 <= base.reg < floor
+        or base.text in folder.captured
+        or base.reg in folder.first_capture
+    ):
+        return
+    # The highest literal is already joined to the first native store.
+    # The other n-1 loads are followed by n-1 stores before this one.
+    pairs = len(out) - first
+    width = pairs // 2 + 1
+    cfg = folder.ssa.cfg
+    follow = stmt.pc + 1
+    start = stmt.pc - 2 * width + 1
+    if (
+        pairs < 2
+        or pairs % 2
+        or width > jit.stack
+        or start < 0
+        or cfg.owner[start] != cfg.owner[stmt.pc]
+        or floor + width - 1 in first_write
+        or follow >= len(cfg.code)
+        or follow in folder.targets
+        or floor not in folder.ssa.writes[follow]
+        or floor in folder.ssa.reads[follow]
+    ):
+        return
+    stores = [stmt, *reversed(out[first + width - 1 :])]
+    values = []
+    for i, store in enumerate(stores):
+        high = i == width - 1
+        reg = floor + i
+        if (
+            store.kind != "assign"
+            or store.local
+            or len(store.lhs) != 1
+            or len(store.rhs) != 1
+            or store.lhs[0].kind != "field"
+            or store.pc != stmt.pc - i
+            or store.last != store.pc
+            or store.start != (start + i if high else store.pc)
+            or store.pc in folder.targets
+            or reg in folder.first_capture
+        ):
+            return
+        ref = store.lhs[0].args[0]
+        op = cfg.code[store.pc]
+        load = cfg.code[start + i]
+        if (
+            ref.kind != "reg"
+            or (ref.text, ref.reg) != (base.text, base.reg)
+            or (op.name, op.a, op.c) != ("SETTABLE", base.reg, reg)
+            or op.b < op.rk_base
+            or (load.name, load.a) != ("LOADK", reg)
+            or jit.native_pcs[load.pc] in jit.jit_gc_slots
+        ):
+            return
+        if high:
+            value = folder.ssa.writes[load.pc].get(reg)
+            if (
+                store.rhs[0].kind != "literal"
+                or value is None
+                or folder.ssa.uses.get(value) != [store.pc]
+                or folder.names.at(load.pc, reg, write=True) in folder.local_names
+            ):
+                return
+            values.append(store.rhs[0])
+        else:
+            source = out[first + i]
+            if (
+                first_write.get(reg) != first + i
+                or source.kind != "assign"
+                or source.local
+                or len(source.lhs) != 1
+                or source.lhs[0].kind != "reg"
+                or source.lhs[0].reg != reg
+                or len(source.rhs) != 1
+                or source.rhs[0].kind != "literal"
+                or not source.start == source.pc == source.last == load.pc
+                or not _private(folder, source, source.lhs[0], store.rhs[0])
+            ):
+                return
+            values.append(source.rhs[0])
+    # The first use of each key must be the corresponding TSETS.
+    # An already interned key carries no evidence about this assignment.
+    slots = jit.jit_gc_slots
+    pcs = [jit.native_pcs[s.pc] for s in stores]
+    k = slots.get(pcs[0])
+    if k is None or any(slots.get(pc) != k + i for i, pc in enumerate(pcs)):
+        return
+    if folder._constant_first_use is None:
+        folder._constant_first_use = {idx: site for site, idx in reversed(slots.items())}
+    if any(folder._constant_first_use.get(k + i) != pc for i, pc in enumerate(pcs)):
+        return
+    stmt.lhs = tuple(s.lhs[0] for s in stores)
+    stmt.rhs = tuple(values)
+    stmt.start = start
+    for reg in range(floor, floor + width - 1):
+        del first_write[reg]
+    del out[first:]
+
+
 def assignments(folder: Folder, items: list[Statement]) -> None:
     """Track bindings in this lexical block while consuming private copies."""
     first_write: dict[int, int] = {}
     out: list[Statement] = []
-    for stmt in items:
+    pairs = _upvalue_pairs(folder, items)
+    for index, stmt in enumerate(items):
         if stmt.kind == "assign":
+            if (
+                index in pairs
+                and len(out) >= 3
+                and all(a is b for a, b in zip(out[-3:], items[index - 3 : index], strict=True))
+            ):
+                left, right, other = out[-3:]
+                base = left.lhs[0].reg
+                if all(
+                    first_write.get(reg) == len(out) - 3 + offset
+                    for offset, reg in enumerate((base, base + 1))
+                ):
+                    stmt.lhs += other.lhs
+                    stmt.rhs = (_single_value(left), _single_value(right))
+                    stmt.start = left.start
+                    del first_write[base]
+                    del first_write[base + 1]
+                    del out[-3:]
+            _literal_fields(folder, out, stmt, first_write)
             _field_stores(folder, out, stmt, first_write)
             _parallel(folder, out, stmt, first_write)
             for slot in stmt.lhs:
