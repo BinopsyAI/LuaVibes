@@ -653,17 +653,34 @@ def _close_reused_slots(items: list[Statement], lift: Lifter, top: list[str]) ->
             # name as well as the slot. Its initializer must be private.
             replaceable = {v.text for v in old}
             fresh = {v.text for v in stmt.lhs}
+            # A later immutable capture belongs to a subsequent slot
+            # lifetime. The old local's slot can be reclaimed when the
+            # whole call precedes that first capture.
+            before_immutable_capture = (
+                lift.folder.jit is not None
+                and not lift.p.locals
+                and consumer is stmt
+                and len(stmt.lhs) == 1
+                and stmt.lhs[0].text in replaceable
+                and op.a in lift.folder.immutable_slots
+                and op.a not in lift.cells
+                and lift.folder.first_capture.get(op.a, -1) > stmt.last
+                and bool(lift.folder.visible)
+                and not lift.folder.visible[stmt.pc] & (1 << op.a)
+                and lift.ssa.cfg.owner[region[0].pc] == lift.ssa.cfg.owner[stmt.pc]
+            )
             replacement = (
                 stmt.kind == "assign"
                 and not stmt.local
                 and op.name == "CALL"
                 and op.c == len(stmt.lhs) + 1
                 and len(fresh) == len(stmt.lhs) > 0
-                and not fresh & (_references(stmt.rhs) | lift.volatile | lift.nil_slots)
+                and not fresh & (_references(stmt.rhs) | lift.nil_slots)
+                and (before_immutable_capture or not fresh & lift.volatile)
                 and all(
                     v.kind == "reg"
                     and v.reg == op.a + j
-                    and v.reg not in lift.captured
+                    and (before_immutable_capture or v.reg not in lift.captured)
                     and (v.text in replaceable or (first_use.get(v.text) == i and v.text in top))
                     for j, v in enumerate(stmt.lhs)
                 )
@@ -671,7 +688,11 @@ def _close_reused_slots(items: list[Statement], lift: Lifter, top: list[str]) ->
             if old and all(
                 v.kind == "reg"
                 and v.reg >= op.a
-                and (v.reg not in lift.captured or v.reg in lift.inactive_captures)
+                and (
+                    v.reg not in lift.captured
+                    or v.reg in lift.inactive_captures
+                    or (before_immutable_capture and replacement and v.reg == op.a)
+                )
                 and (last.get(v.text, -1) < i or (replacement and v.text in fresh))
                 and (v.text not in lift.names.scopes or lift.names.scopes[v.text][1] == stmt.start)
                 for v in old

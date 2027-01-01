@@ -345,6 +345,26 @@ class Folder:
                 ]
                 if keys:
                     return op.b < min(keys)
+            # An assignment can read its destination as a call argument.
+            # For a bare upvalue callee and simple arguments, the parser
+            # sees the callee before those arguments. A lower-numbered
+            # capture first read in an argument was resolved at the LHS.
+            callee, call = code[prev.start], code[prev.pc]
+            if (
+                self.paired_tests
+                and not self.jit
+                and call.name == "CALL"
+                and call.a == op.a
+                and call.c == 2
+                and callee.name == "GETUPVAL"
+                and callee.a == call.a
+                and op.b < callee.b
+                and first.get(callee.b) == prev.start
+                and prev.start < first.get(op.b, store.pc) < prev.pc
+                and self.ssa.cfg.owner[prev.start] == self.ssa.cfg.owner[store.pc]
+                and all(arg.name in ("GETUPVAL", "MOVE") for arg in code[prev.start + 1 : prev.pc])
+            ):
+                return True
         if op.name == "SETUPVAL" and prev.rhs[0].kind == "table" and self.jit:
             # A local can hold the replacement table. Require evidence
             # that the same register is already serving a new purpose.
@@ -972,7 +992,19 @@ class Folder:
                         and self._constant_order(producer, op.pc) == "key"
                     )
                 )
-                and not self.observed(target, target.pc)
+                and (
+                    not self.observed(target, target.pc)
+                    or (
+                        self.jit is not None
+                        and bool(self.visible)
+                        and producer.start == producer.pc == producer.last == op.pc - 1
+                        and cfg.owner[producer.pc] == cfg.owner[op.pc]
+                        and cfg.code[producer.pc].name == "GETTABLE"
+                        and cfg.code[producer.pc].b == base.reg
+                        and not (self.visible[producer.pc] | self.visible[op.pc])
+                        & (1 << target.reg)
+                    )
+                )
                 and (
                     (op.name == "SETTABLE" and not op.modern and op.b >= op.rk_base)
                     or (op.name == "SETFIELD" and not op.k)
@@ -2082,7 +2114,22 @@ class Folder:
             return False
         reg = prev.lhs[0].reg
         if self.observed(prev.lhs[0], s.pc):
-            return False
+            # A closed upvalue belongs to an earlier lifetime. A fresh
+            # TDUP and its private closure field can occupy that slot.
+            if (
+                not self.jit
+                or not self.visible
+                or reg < 0
+                or prev.pc not in self.string_templates
+                or s.kind != "store"
+                or s.rhs[0].kind != "function"
+                or prev.last + 1 != s.start
+                or self.ssa.cfg.code[s.start].name != "CLOSURE"
+                or self.jit.native_pcs[s.start] + 1 != self.jit.native_pcs[s.pc]
+                or self.ssa.cfg.owner[prev.pc] != self.ssa.cfg.owner[s.pc]
+                or (self.visible[prev.pc] | self.visible[s.pc]) & (1 << reg)
+            ):
+                return False
         base = s.lhs[0]
         table = prev.rhs[0]
         if self.register_windows and table.pc >= 0 and table.pc != prev.pc:
@@ -2399,19 +2446,33 @@ class Folder:
             return False
         base = init.lhs[0].reg
         cfg = self.ssa.cfg
+        first = store.pc + 1
         for pc in range(store.pc + 1, min(len(cfg.code), store.pc + 65)):
             if cfg.owner[pc] != cfg.owner[store.pc] or base in self.ssa.writes[pc]:
                 break
             if base in self.ssa.reads[pc]:
                 op = cfg.code[pc]
-                return (
-                    op.name == "SETTABLE"
-                    and op.a == base
-                    and op.b >= op.rk_base
-                    and base < op.c < op.rk_base
-                    and self._constant_order(replace(store, start=store.pc + 1, last=pc - 1), pc)
-                    == "value"
-                )
+                if (
+                    op.name != "SETTABLE"
+                    or op.a != base
+                    or op.b < op.rk_base
+                    or not base < op.c < op.rk_base
+                ):
+                    return False
+                order = self._constant_order(replace(store, start=first, last=pc - 1), pc)
+                if order is not None:
+                    return order == "value"
+                # Several closure names can have been interned by an
+                # earlier record. Only bridge consecutive private fields.
+                if (
+                    store.rhs[0].kind != "function"
+                    or self.jit.native_pcs[pc] != self.jit.native_pcs[first] + 1
+                    or cfg.code[first].name != "CLOSURE"
+                    or cfg.code[first].a != op.c
+                    or op.c != base + 1
+                ):
+                    return False
+                first = pc + 1
         return False
 
     def _computed_record(self, init: Statement, store: Statement) -> bool:
