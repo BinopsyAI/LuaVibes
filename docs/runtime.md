@@ -72,7 +72,7 @@ python tools/check_runtime.py run artifacts/demo/choose.luac \
   --function main.0 --inputs artifacts/demo/suggested.json --line-events
 ```
 
-Select a nested function with `--function` or the top level with `--module`. To exercise the returned closure from the example, use `--module --invoke-return`. This option requires a single directly returned closure. It builds an explicit `invoke` entry and follows the values captured by the child. For tables of callbacks, choose a path yourself using [the invocation format](#calling-returned-closures).
+Select a nested function with `--function` or the top level with `--module`. To exercise the returned closure from the example, use `--module --invoke-return`. This option requires a single directly returned closure. It builds an explicit `invoke` entry and follows the values captured by the child. For tables of callbacks, choose a path yourself using [the invocation format](#calling-returned-and-registered-closures).
 
 The planner follows register uses, including field reads, calls, comparisons and some assignments. It generates small tables, synthetic callbacks and finite iterators. `--count` limits the number of distinct suggestions to between 1 and 16 and defaults to 4. Short field names and numeric keys can appear in the JSON, so keep private inputs local. The planner does not supply external modules or enable global substitutes.
 
@@ -89,6 +89,8 @@ To specify sparse keys, mixed types or an exact assignment order, use `{"$table"
 The observer records the length of each plain table alongside its entries. A sparse table with keys 2 and 3 can have a length of 0 or 3, even when the entries never change. If a replay varies, try the same arguments with a function that leaves them untouched. A second control can fill the missing index with a non-nil value such as `false`. Keep those controls separate from the original result. An unstable input remains inconclusive.
 
 For an unstable vector, `variation` reports the distinct replies on each side, how many replies occurred on both sides, and how many individual rounds produced identical replies. The `table_lengths_only` flag is true when all calls succeeded and the only differences were recorded table lengths. These counts describe the observed sample. They do not change the grade or the original digests.
+
+Formatting a Lua value can embed a different object address in a string on every run. When all replies succeed and differ only in text such as `table: 0x12345678`, `variation.object_address_text_only` reports the number of occurrences and distinct tokens per reply. It checks repeated references, including strings in recorded callback arguments. A literal string can also have that format. The result stays inconclusive, and the report keeps the original digests without displaying the addresses.
 
 Use `{"$ref":1}` to pass the same table again. Tables are numbered from 1 in depth-first order as the runner reads arguments, then captures. An ordinary array, an ordinary object or a `$table` value gets its number before its children. A callback's return list does not count as a table, but tables inside it do. References cannot point forward or into another vector.
 
@@ -124,7 +126,7 @@ Use `{"$returns":[7,null,false]}` to supply a callback with an exact result tupl
 
 Use `{"$sequence":[[1,"first"],[2,"second"],[null]]}` for a callback that advances on each call. This example supplies two iterator rows and then stops. A sequence accepts 1 to 64 steps, each containing up to 64 results. An empty step returns zero results. Every call after the last step returns one nil. The position persists across repeated calls in the same vector and resets for each independent replay. Table references can point back to tables from earlier steps.
 
-The event log is shared across a vector's calls. Fixed-result callbacks stop recording at 64 events. Sequences and dependency recorders use a 256-event limit, which leaves room for a terminating call after 64 steps. Reaching a limit makes the comparison unsupported and records `observation-limit` as the reason.
+The event log is shared across a vector's calls. Fixed-result callbacks stop recording at 64 events. Sequences and dependency recorders use a 256-event limit, which leaves room for a terminating call after 64 steps. Reaching the event limit leaves the comparison unsupported with reason `observation-limit` unless the completed calls already demonstrate a mismatch.
 
 The following input supplies a function that returns a table and a trailing nil. The second argument is a distinct recording object. Accessing a missing field on the object creates another recording object. Repeated lookups return the same field until it is assigned a different value. Calls return nil unless you select a different result with `--substitutes`.
 
@@ -345,7 +347,11 @@ The report includes the initial result count followed by each completed invocati
 | `unsupported` | A dependency was blocked, a value could not be represented or a worker reached an event or response limit (`observation-limit`). |
 | `timeout` | A test hit its instruction or time budget. |
 
-The default is three rounds, alternating which side runs first. Set `--samples` between 2 and 8. Repeated trials can expose unordered table traversal and values containing temporary addresses. LuaVibes preserves the individual digests for review. Results include the arity of every call, type-sensitive scalar values in hashed observations, shared table identity, plain-table length, and mutations to input tables even if a call detached them. A failure preserves prior completed calls and records the one-based `failed_call`. A difference in earlier returns, argument mutations or callback order still counts if both sides later raise errors. The driver also records the final state of mutable library fields and objects retained by the simulated dependencies. Stack locations and diagnostic names are outside the comparison.
+The default is three rounds, alternating which side runs first. Set `--samples` between 2 and 8. Repeated trials can expose unordered table traversal and values containing temporary addresses. LuaVibes preserves the individual digests for review. Observations include return counts, scalar types and values, shared table identity, plain-table lengths, and mutations to input tables even if a call detached them. The driver also records the final state of mutable library fields and objects retained by the simulated dependencies. Stack locations and diagnostic names are outside the comparison.
+
+Lua 5.3 through 5.5 preserve the bits of a NaN in the recorded result. On interpreters without native number packing, a NaN makes that observation unsupported. The driver never awards a match based solely on two identical printed NaNs.
+
+When Lua raises an error, the report records the one-based `failed_call`. A later error, blocked dependency, event limit or guest instruction limit preserves the preceding completed calls. A difference in that shared prefix can still demonstrate a mismatch. Equal prefixes alone cannot earn a match. A worker that terminates without a usable reply, for example because its output exceeded the transport limit, has no recoverable prefix.
 
 Exit status 0 requires all vectors to match. A stable mismatch yields 1. An incomplete result, setup failure or invalid plan yields 2. To test a different reconstruction, use `--infer-names` or `--no-patterns`.
 

@@ -683,11 +683,11 @@ def outcome(r: Reply) -> str:
         return "opaque"
     if status == b"unavailable" and sep:
         return "unavailable"
-    if r.output == b"blocked":
+    if status == b"blocked" and (not sep or payload):
         return "blocked"
-    if r.output == b"event-limit":
+    if status == b"event-limit" and (not sep or payload):
         return "event-limit"
-    if r.output == b"limit":
+    if status == b"limit" and (not sep or payload):
         return "timeout"
     if (
         r.output == b"unsupported"
@@ -715,7 +715,11 @@ def completed_steps(reply: Reply) -> list[bytes]:
     if unencoded_result(reply) is not None:
         prior = reply.output.split(b"|", 2)[2]
         return prior.split(b";") if prior else []
-    if outcome(reply) == "unsupported" and b"|" in reply.output:
+    if (
+        not reply.status
+        and outcome(reply) in ("unsupported", "timeout", "blocked", "event-limit")
+        and b"|" in reply.output
+    ):
         return reply.output.partition(b"|")[2].split(b";")
     failed = failure_steps(reply)
     return failed[0] if failed else []
@@ -761,19 +765,20 @@ def compare(left: Reply, right: Reply) -> str:
         # An omitted callback body precludes an equality claim. Other
         # fields in the deterministic projection can still disagree.
         return "behavior-mismatch"
-    if "timeout" in (a, b):
-        return "timeout"
-    if "unavailable" in (a, b) or "unsupported" in (a, b):
+    stopped = {a, b} & {"timeout", "blocked", "event-limit"}
+    if stopped or "unavailable" in (a, b) or "unsupported" in (a, b):
         first, second = completed_steps(left), completed_steps(right)
         width = min(len(first), len(second))
-        if (
-            first[:width] != second[:width]
-            or _contradicts_result(left, len(first), right, second)
-            or _contradicts_result(right, len(second), left, first)
+        if first[:width] != second[:width]:
+            return "behavior-mismatch"
+        if "timeout" in stopped:
+            return "timeout"
+        if _contradicts_result(left, len(first), right, second) or _contradicts_result(
+            right, len(second), left, first
         ):
             return "behavior-mismatch"
         return "unsupported"
-    if {a, b} & {"blocked", "output-limit", "event-limit"}:
+    if "output-limit" in (a, b):
         return "unsupported"
     return "inconclusive"
 

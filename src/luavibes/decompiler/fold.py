@@ -81,6 +81,25 @@ def _key(expr: Expr) -> str | None:
     return None
 
 
+def _record_key(expr: Expr) -> str | None:
+    """Compare signed and fractional PUC record keys without changing the literals."""
+    key = _key(expr)
+    if key is not None or expr.kind != "index":
+        return key
+    operand = expr.args[1]
+    if operand.kind != "literal":
+        return None
+    text = operand.text
+    if text.removeprefix("-").isdecimal():
+        return text
+    # The printer uses a round-tripping decimal. Integral floats can
+    # alias integer keys, even when LNUM keeps their types separate.
+    whole, dot, fraction = text.removeprefix("-").partition(".")
+    if dot and whole.isdecimal() and fraction.isdecimal():
+        return text.removesuffix(".0")
+    return None
+
+
 def _comparison_inputs(op: Instruction) -> tuple[int, int]:
     """5.4 moved the test polarity to k and the operands to A and B."""
     return (op.a, op.b) if op.modern else (op.b, op.c)
@@ -229,6 +248,7 @@ class Folder:
         self.global_prefix = 0
         self.consumed: set[tuple[int, int]] = set()
         self.table_keys: dict[int, set[str | None]] = {}
+        self.computed_key_prefixes: set[int] = set()
         self.template_run_ends: dict[int, int] = {}
         self.delayed_tables: dict[int, tuple[int, ...]] = {}
         self.open_offsets: dict[int, int] = {}
@@ -1032,12 +1052,17 @@ class Folder:
         if not 0 <= pc < len(cfg.code) or pc in self.targets:
             return False
         load = cfg.code[pc]
-        if (
-            load.name not in ("GETUPVAL", "GETGLOBAL", "GETTABUP")
-            or load.a != reg
-            or (callee := ssa.writes[pc].get(reg)) is None
-            or len(users := ssa.uses.get(callee, [])) != 1
-        ):
+        return (
+            load.name in ("GETUPVAL", "GETGLOBAL", "GETTABUP")
+            and load.a == reg
+            and self._direct_callee(pc, reg)
+        )
+
+    def _direct_callee(self, pc: int, reg: int) -> bool:
+        ssa = self.ssa
+        cfg = ssa.cfg
+        callee = ssa.writes[pc].get(reg)
+        if callee is None or len(users := ssa.uses.get(callee, [])) != 1:
             return False
         call = cfg.code[users[0]]
         return (
@@ -1379,6 +1404,92 @@ class Folder:
             )
         return False
 
+    def _puc51_equality_call_slot(self, producer: Instruction, test: Instruction, reg: int) -> bool:
+        """Check the first call frame after comparing a result with a literal."""
+        ssa = self.ssa
+        cfg = ssa.cfg
+        code = cfg.code
+        if (
+            not self.paired_tests
+            or self.jit
+            or (producer.name, producer.a, producer.c) != ("CALL", reg, 2)
+            or test.name != "EQ"
+            or not (
+                (test.b == reg and test.c >= test.rk_base)
+                or (test.c == reg and test.b >= test.rk_base)
+            )
+            or producer.pc + 1 != test.pc
+            or test.pc + 2 >= len(code)
+            or cfg.owner[producer.pc] != cfg.owner[test.pc]
+        ):
+            return False
+
+        jump, first = code[test.pc + 1 : test.pc + 3]
+        owner = cfg.owner[test.pc]
+        limit = jump.target
+        if (
+            jump.name != "JMP"
+            or limit is None
+            or limit <= first.pc
+            or cfg.blocks[jump.pc].predecessors != [owner]
+        ):
+            return False
+        pc = first.pc
+        predecessors = {owner}
+        if first.name == "RETURN" and first.b == 1 and limit == pc + 1:
+            # The return allocates no registers. The jump's sole successor
+            # opens the next expression in the same scope as the test.
+            if cfg.blocks[pc].predecessors != [owner]:
+                return False
+            pc = limit
+            limit = len(code)
+            predecessors = {jump.pc}
+
+        while pc < limit:
+            if set(cfg.blocks[pc].predecessors) != predecessors:
+                return False
+            op = code[pc]
+            if (
+                op.name in ("TEST", "EQ")
+                and pc + 2 < limit
+                and all(slot < reg for slot in cfg.effects[pc].reads)
+                and (code[pc + 1].name, code[pc + 1].target) == ("JMP", pc + 2)
+                and cfg.blocks[pc + 1].predecessors == [pc]
+            ):
+                # Both paths of this empty conditional reach the same
+                # expression without opening any scratch registers.
+                predecessors = {pc, pc + 1}
+                pc += 2
+                continue
+            return self._puc51_guard_call(pc, reg + 1)
+        return False
+
+    def _puc51_guard_call(self, pc: int, base: int) -> bool:
+        """Recognize a call whose fresh callee reserves the first available slot."""
+        ssa = self.ssa
+        cfg = ssa.cfg
+        op = cfg.code[pc]
+        if op.a != base:
+            return False
+        if op.name == "SELF":
+            return op.b < base - 1 and op.c >= op.rk_base and self._direct_callee(pc, base)
+        if op.name not in ("GETUPVAL", "GETGLOBAL"):
+            return False
+        if self._direct_callee(pc, base):
+            return True
+        if pc + 1 >= len(cfg.code) or cfg.owner[pc + 1] != cfg.owner[pc]:
+            return False
+        lookup = cfg.code[pc + 1]
+        # The load can be the receiver of a method or a named field call.
+        return (
+            lookup.name in ("SELF", "GETTABLE")
+            and lookup.a == lookup.b == base
+            and lookup.c >= lookup.rk_base
+            and (receiver := ssa.writes[pc].get(base)) is not None
+            and ssa.uses.get(receiver) == [lookup.pc]
+            and self._direct_callee(lookup.pc, base)
+        )
+
     def _reserved_slot(self, prev: Statement, target: Expr, consumer: Statement) -> bool:
         """Check whether a single-use operand occupied a local below the expression."""
         cfg = self.ssa.cfg
@@ -1531,8 +1642,10 @@ class Folder:
                 if uses and cfg.code[uses[-1]].name == "RETURN" and op.a not in self.first_capture:
                     return False
             return True
-        if self._jit_saved_guard_result(producer, op) or self._puc51_saved_guard_result(
-            producer, op
+        if (
+            self._jit_saved_guard_result(producer, op)
+            or self._puc51_saved_guard_result(producer, op)
+            or self._puc51_equality_call_slot(producer, op, reg)
         ):
             return True
         if op.name == "TEST" or op.semantic in COMPARE:
@@ -1888,8 +2001,31 @@ class Folder:
             or len(store.rhs) != 1
             or store.lhs[0].kind not in ("field", "index")
             or store.lhs[0].args[0] is not ref
-            or self.ssa.cfg.code[prev.pc].name not in ("GETUPVAL", "GETGLOBAL")
         ):
+            return False
+        load = self.ssa.cfg.code[prev.pc]
+        if load.name == "GETTABUP":
+            # A global field receiver has already been read when the
+            # closure is created. A new callee in that same slot proves
+            # the receiver was not a local kept across the next call.
+            cfg = self.ssa.cfg
+            op = cfg.code[store.pc]
+            return (
+                self.register_windows
+                and load.modern
+                and load.a == ref.reg
+                and store.lhs[0].kind == "field"
+                and store.rhs[0].kind == "function"
+                and prev.start == prev.pc == prev.last == store.pc - 2
+                and (op.name, op.a, op.c, op.k) == ("SETFIELD", ref.reg, ref.reg + 1, 0)
+                and (fn := cfg.code[store.pc - 1]).name == "CLOSURE"
+                and fn.a == op.c
+                and (closure := self.ssa.writes[fn.pc].get(fn.a)) is not None
+                and self.ssa.uses.get(closure) == [store.pc]
+                and self.starts_call(store.pc + 1, ref.reg)
+                and cfg.owner[prev.pc] == cfg.owner[store.pc + 1]
+            )
+        if load.name not in ("GETUPVAL", "GETGLOBAL"):
             return False
         if self._constructor_receiver(prev, store, ref):
             return True
@@ -2239,6 +2375,67 @@ class Folder:
             return _comparison_inputs(op) == (left.reg, target.reg)
         return op.name in BINARY and (op.b, op.c) == (left.reg, target.reg)
 
+    def _jit_guarded_store_slot(self, prev: Statement, store: Statement, ref: Expr) -> bool:
+        """Find receiver and RHS locals still allocated at an independent guard."""
+        jit = self.jit
+        ssa = self.ssa
+        cfg = ssa.cfg
+        if jit is None or jit.call_gap or not 0 <= store.pc < len(cfg.code):
+            return False
+        put = cfg.code[store.pc]
+        if (
+            put.name != "SETTABLE"
+            or put.b < put.rk_base
+            or not isinstance(jit.constants[put.b - put.rk_base], bytes)
+            or put.c > put.a + 1
+            or not (ref.reg == put.a or ref.reg == put.c == put.a + 1)
+            or ref.pc != put.pc
+            or put.pc + 3 >= len(cfg.code)
+            or cfg.owner[prev.pc] != cfg.owner[put.pc]
+        ):
+            return False
+        test, jump, arm = cfg.code[put.pc + 1 : put.pc + 4]
+        base = jit.jit_jump_bases.get(jit.native_pcs[jump.pc])
+        if (
+            test.name != "TEST"
+            or test.a >= put.a
+            or cfg.owner[test.pc] != cfg.owner[put.pc]
+            or jump.name != "JMP"
+            or jump.target is None
+            or jump.target <= arm.pc
+            or base is None
+            or base not in (put.a + 1, put.a + 2)
+            or base <= ref.reg
+            or (block := cfg.blocks.get(arm.pc)) is None
+            or block.predecessors != [cfg.owner[test.pc]]
+        ):
+            return False
+
+        # The guard reads a lower local. Its native JMP records the live
+        # frame, and the arm's call starts at that same first free slot.
+        if self.method_base(arm.pc) != base and not self.starts_call(arm.pc, base):
+            return False
+        receiver = ssa.reads[put.pc].get(put.a)
+        if receiver is None or not receiver[1]:
+            return False
+        call = cfg.code[ssa.lifetimes[receiver][0]]
+        if (
+            (call.name, call.a, call.c) != ("CALL", put.a, 2)
+            or cfg.owner[call.pc] != cfg.owner[put.pc]
+            or (callee := ssa.reads[call.pc].get(put.a)) is None
+            or not callee[1]
+        ):
+            return False
+        lookup = ssa.lifetimes[callee][0]
+        return (
+            lookup > 0
+            and cfg.owner[lookup - 1] == cfg.owner[call.pc]
+            and self.method_base(lookup - 1) == put.a
+            and (saved := cfg.code[lookup - 1]).a in ssa.reads[call.pc]
+            and ssa.reads[call.pc][saved.a] == ssa.writes[saved.pc].get(saved.a)
+            and (ref.reg == put.a or (call.pc < prev.start and prev.last + 1 == put.pc))
+        )
+
     def _published_value(self, prev: Statement, store: Statement, ref: Expr) -> bool:
         """Check that a stored value still has a strong reference in a local."""
         cfg = self.ssa.cfg
@@ -2558,6 +2755,9 @@ class Folder:
             # This MOV comes from an ordinary local. Substituting a
             # specialized iterator's spelling would force ISNEXT here,
             # even though the compiler deliberately emitted ITERC.
+            self.retained_slots.add(edge)
+            return False
+        if s.kind == "store" and self._jit_guarded_store_slot(prev, s, target):
             self.retained_slots.add(edge)
             return False
         if s.kind == "store" and self._published_value(prev, s, target):
@@ -3432,9 +3632,11 @@ class Folder:
                 else:
                     keys.add(None)
             self.table_keys[prev.pc] = keys
+            if self.register_windows and not self.jit and not (keys - {None}):
+                self.computed_key_prefixes.add(prev.pc)
         keys = self.table_keys[prev.pc]
         # Both a list flush and an unknown key stop subsequent field folding.
-        key = None
+        key = basic_key = None
         fields: tuple[Expr, ...]
         if s.kind == "setmap":
             if base.reg != reg:
@@ -3460,7 +3662,9 @@ class Folder:
                 return False
             if base.kind not in ("field", "index") or base.args[0].reg != reg:
                 return False
-            key = _key(base)
+            basic_key = key = _key(base)
+            if key is None and self.register_windows and not self.jit:
+                key = _record_key(base)
             if self.register_windows:
                 owner = self.ssa.reads[s.pc].get(reg)
                 if (owner is None and self.jit) or (
@@ -3544,6 +3748,9 @@ class Folder:
                     and not (
                         (
                             keys == {None}
+                            # Signed and fractional keys used to share the
+                            # computed-key path for mixed constructors.
+                            or (key is None and prev.pc in self.computed_key_prefixes)
                             or (
                                 self.paired_tests
                                 and not self.jit
@@ -3591,6 +3798,8 @@ class Folder:
         if key is not None and self.jit and prev.pc in self.reserved_keys:
             self.reserved_keys[prev.pc].pop(key, None)
         keys.add(key)
+        if basic_key is not None:
+            self.computed_key_prefixes.discard(prev.pc)
         self.consumed.add((s.pc, reg))
         s.kind, s.lhs, s.rhs, s.dest = (
             "assign",
@@ -4835,6 +5044,91 @@ class Folder:
         stmt.start = start
         del output[at:]
 
+    def _numeric_for_inputs(self, output: list[Statement], loop: Statement) -> None:
+        """Restore a private short-circuit initializer to a numeric-for header."""
+        ssa = self.ssa
+        cfg = ssa.cfg
+        prep = cfg.code[loop.pc]
+        if prep.name != "FORPREP" or not prep.modern or len(loop.rhs) != 3:
+            return
+
+        # The first lift can fold a straight-line suffix of the control
+        # expressions. A conditional join leaves the earlier inputs as
+        # separate statements until the structured diamond is simplified.
+        pending: list[Expr] = []
+        for offset, ref in enumerate(loop.rhs):
+            if ref.kind == "reg" and (ref.reg, ref.pc) == (prep.a + offset, prep.pc):
+                if offset != len(pending):
+                    return
+                pending.append(ref)
+        if not pending or len(output) < len(pending):
+            return
+
+        parts = output[-len(pending) :]
+        end = loop.start
+        merged = False
+        for part, ref in zip(reversed(parts), reversed(pending), strict=True):
+            if (
+                part.kind != "assign"
+                or part.local
+                or len(part.lhs) != 1
+                or len(part.rhs) != 1
+                or not 0 <= part.start <= part.pc <= part.last == end - 1
+                or (part.lhs[0].kind, part.lhs[0].reg, part.lhs[0].text)
+                != ("reg", ref.reg, ref.text)
+                or ref.text in self.local_names
+                or "[" in ref.text
+                or self.observed(ref, part.last)
+                or (part.pc, prep.pc) in self.retained_slots
+                or (part.pc, prep.pc) in self.guidance.retain
+                or any(
+                    node.reg >= prep.a or node.kind in ("wrapped", "function")
+                    for node in part.rhs[0].walk()
+                )
+            ):
+                return
+            phi = ssa.phis.get(end, {}).get(ref.reg)
+            if phi is not None:
+                value = part.rhs[0]
+                if (
+                    value.kind != "bin"
+                    or value.text not in ("and", "or")
+                    or ssa.reads[prep.pc].get(ref.reg) != phi.value
+                    or ssa.uses.get(phi.value) != [prep.pc]
+                    or not ssa.private_join(phi, part.start, end)
+                ):
+                    return
+                merged = True
+            elif not self._single_use(part, ref.reg, ref):
+                return
+            end = part.start
+
+        # Every path into the recovered header must evaluate its prefix.
+        # A lower slot write or a scope operation would be a separate
+        # statement, even if the visible tail produced a private value.
+        if (
+            not merged
+            or any(
+                any(
+                    pred < 0 or not end < cfg.blocks[pred].stop <= prep.pc
+                    for pred in cfg.blocks[pc].predecessors
+                )
+                for pc in range(end + 1, prep.pc + 1)
+                if pc in cfg.blocks
+            )
+            or any(
+                cfg.code[pc].name in ("CLOSE", "TBC")
+                or any(reg < prep.a for reg in cfg.effects[pc].writes)
+                or (self.visible and self.visible[pc] >> prep.a)
+                for pc in range(end, prep.pc)
+            )
+        ):
+            return
+
+        loop.rhs = (*map(_single_value, parts), *loop.rhs[len(parts) :])
+        loop.start = end
+        del output[-len(parts) :]
+
     def guarded_calls(self, items: list[Statement], *, else_start: int | None = None) -> None:
         """Recover short-circuit expressions in structured statement lists."""
         if self.stack_version or self.delayed_method:
@@ -4925,6 +5219,8 @@ class Folder:
                     if root is not call and use.rhs[0] is not call:
                         stmt.rhs = (root.substitute(call, use.rhs[0]),)
                         stmt.start = use.start
+            if stmt.kind == "for" and stmt.pc >= 0:
+                self._numeric_for_inputs(output, stmt)
             # A private result can also feed another operation or become
             # a local initializer. Keep explicit arms for an older binding.
             if arm and choice and output and output[-1] is choice and not self._choice_slot(arm):

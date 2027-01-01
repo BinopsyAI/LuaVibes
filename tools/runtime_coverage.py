@@ -121,7 +121,7 @@ def line_report(
         trial: dict[str, Any] = dict(
             index=baseline["index"], accepted=accepted, pcs=hits if accepted else []
         )
-        if regular.status == 0 and regular.output == b"limit":
+        if regular.status == 0 and outcome(regular) == "timeout":
             trial["full_status"] = "timeout"
             if not agreed:
                 trial["retry_skipped"] = "unconfirmed-original"
@@ -168,7 +168,7 @@ def line_report(
                     observed=len(hits) if accepted else 0,
                 )
             )
-            if regular.status == 0 and regular.output == b"limit":
+            if regular.status == 0 and outcome(regular) == "timeout":
                 failed.append(i)
             else:
                 callback_limits.discard(i)

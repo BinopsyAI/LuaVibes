@@ -153,6 +153,14 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 - [x] Keep the Lua 5.1 local tested before an early return and reassigned later in the same scope.
 - [x] Reconstruct LuaJIT field assignments with a conditional last value and arithmetic updates through repeated table lookups.
 - [x] Recover field writes immediately before and after a to-be-closed binding. Confirm the stored value and the close behavior on both return paths.
+- [x] Restore Lua 5.4 and 5.5 numeric loop limits with short-circuit inputs and rebuild Lua 5.1 signed and fractional record keys.
+- [x] Preserve nested LuaJIT record calls, mixed arrays in final arguments and a result kept alive by a later conditional frame.
+- [x] Recover a global closure assignment before a call and distinguish saved results from direct comparison operands.
+- [x] Identify unstable observations that differ only in address-like text. Retain the raw outcome digests and the inconclusive grade.
+- [x] Retain earlier completed results when a later call is blocked or reaches a guest limit. Distinguish NaN payloads where the interpreter exposes their bits.
+- [x] Follow assignments through conditional receivers, captures and Lua 5.2 or 5.3 numeric upvalue keys when suggesting arguments.
+- [x] Preserve mixed numeric and computed table fields, including a dynamic key that replaces an earlier signed or fractional key.
+- [x] Preserve LuaJIT array borders for conditional list arguments and return values when later elements can be nil. Compare the loaded dump with direct source execution.
 
 ## Completion criteria
 

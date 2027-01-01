@@ -164,6 +164,8 @@ When the dump retains the reserved keys, LuaVibes can try several positions for 
 
 ## Sparse LuaJIT lists
 
+LuaJIT can trim trailing empty slots when it writes a literal table to a dump. For recovered lists with a conditional element, LuaVibes can keep the fields after the last saved constant as indexed writes. For example, `{flag and "L" or "R", "middle", [3] = a, [4] = b, [5] = c}` keeps the original stores while avoiding extra array space before those writes. If `b` is nil, that space can change which border the length operator finds. The compiler can emit the same bytecode for both spellings.
+
 Consider `{first, nil, nil, tail()}`. LuaJIT can omit the trailing nils from its serialized template while recording the first result index in `TSETM`. The parser may allocate a larger array when it compiles those same fields from source. This can change which valid border the length operator finds on a sparse table. A bytecode comparison alone cannot detect that difference.
 
 LuaVibes reports `jit-open-holes` when it can prove an empty serialized template, one dynamic store to index 1, a gap of 1 to 2,046 nil slots, and an open final call or vararg expression. By default it restores the explicit nil fields for recompilation. To run the result directly, choose the alternate layout.

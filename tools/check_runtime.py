@@ -255,7 +255,9 @@ def read_vectors(data: bytes) -> list[dict[str, Any]]:
     return vectors
 
 
-def assessment(samples: list[tuple[Reply, Reply]]) -> dict[str, Any]:
+def assessment(
+    samples: list[tuple[Reply, Reply]], *, invoke: tuple[Invocation, ...] = ()
+) -> dict[str, Any]:
     """Keep the individual observations. Never turn a failed comparison into a pass."""
     if not samples:
         raise ValueError("no observations")
@@ -275,7 +277,13 @@ def assessment(samples: list[tuple[Reply, Reply]]) -> dict[str, Any]:
         else:
             reason = "incomplete-observation"
     elif grade == "behavior-mismatch":
-        if {outcome(a), outcome(b)} & {"unavailable", "unsupported"}:
+        if {outcome(a), outcome(b)} & {
+            "unavailable",
+            "unsupported",
+            "blocked",
+            "timeout",
+            "event-limit",
+        }:
             reason = "different-completed-calls"
         elif outcome(a) == outcome(b) == "error":
             reason = "effects-before-error"
@@ -340,6 +348,8 @@ def assessment(samples: list[tuple[Reply, Reply]]) -> dict[str, Any]:
             equal_rounds=sum(a == b for a, b in samples),
             table_lengths_only=lengths_only,
         )
+        if not lengths_only and (addresses := _address_text(variants, invoke)):
+            report["variation"]["object_address_text_only"] = addresses
     return report
 
 
@@ -347,10 +357,69 @@ _EVENT = re.compile(
     rb"(?:p[0-9]+\.(?:read|write|call)|c[0-9]+|lookup|import|publish|print|module|random|prototype|cache|package):[0-9]{1,3}:"
 )
 
+_STRING_VALUE = re.compile(rb"(?<![A-Za-z0-9])s((?:[0-9a-f]{2})+)(?=[,=;|}]|$)")
+_OBJECT_TEXT = re.compile(
+    rb"(?<![A-Za-z0-9_])(table|function|thread|userdata|cdata): 0x[0-9a-fA-F]{6,16}(?![0-9a-fA-F])"
+)
+
+
+def _address_pattern(reply: Reply, invoke: tuple[Invocation, ...]) -> tuple[bytes, int, int]:
+    """Represent address-like portions of string values by their first occurrence."""
+    names: dict[bytes, int] = {}
+    count = 0
+
+    def replace_address(match: re.Match[bytes]) -> bytes:
+        nonlocal count
+        count += 1
+        index = names.setdefault(match[0], len(names))
+        return b"\x00" + match[1] + str(index).encode() + b"\x00"
+
+    def strings(data: bytes, *, event_log: bool = False) -> bytes:
+        def rewrite(m: re.Match[bytes]) -> bytes:
+            raw = bytes.fromhex(m[1].decode("ascii"))
+            if event_log:
+                # The recorder serializes each complete event as a string.
+                text = strings(raw)
+            else:
+                # Reserve NUL-delimited markers for this diagnostic.
+                # Distinct addresses must stay distinct within a reply.
+                text = _OBJECT_TEXT.sub(replace_address, raw.replace(b"\x00", b"\x00\x00"))
+            return b"s" + text.hex().encode("ascii")
+
+        return _STRING_VALUE.sub(rewrite, data)
+
+    # Never interpret user result strings or argument strings as a log,
+    # even when they happen to look like encoded callback records.
+    retained = any(step.event is not None for step in invoke)
+    steps = []
+    for call, payload in enumerate(completed_steps(reply), 1):
+        first = (call if invoke else 1) + 1
+        fields = []
+        for position, field in enumerate(payload.split(b"|")):
+            log = not retained and position >= first and _event_rows(field) is not None
+            fields.append(strings(field, event_log=log))
+        steps.append(b"|".join(fields))
+    return b";".join(steps), count, len(names)
+
+
+def _address_text(variants: set[Reply], invoke: tuple[Invocation, ...]) -> dict[str, int] | None:
+    """Explain address-like text without altering any recorded observation."""
+    reference = None
+    for reply in variants:
+        if outcome(reply) != "ok":
+            return None
+        pattern = _address_pattern(reply, invoke)
+        if not pattern[1] or (reference is not None and pattern != reference):
+            return None
+        reference = pattern
+    if reference is None:
+        return None
+    return dict(occurrences=reference[1], distinct=reference[2])
+
 
 def _event_rows(field: bytes) -> list[bytes] | None:
     count, sep, packed = field.partition(b":")
-    if not sep or not count.isdigit() or len(count) > 3 or not 2 <= int(count) <= 256:
+    if not sep or not count.isdigit() or len(count) > 3 or not 1 <= int(count) <= 256:
         return None
     entries = packed.split(b",", 256)
     if len(entries) != int(count):
@@ -471,9 +540,10 @@ def evaluate(
             else:
                 rounds.append(execute_pairs(pair.profile, block))
         for index, pairs in enumerate(zip(*rounds, strict=True), start):
-            record = dict(index=index, **assessment(list(pairs)))
+            invoke = vectors[index].get("invoke", ())
+            record = dict(index=index, **assessment(list(pairs), invoke=invoke))
             if record["reason"] in ("return-or-state", "unstable-observations"):
-                if changes := _event_order(pairs, vectors[index].get("invoke", ())):
+                if changes := _event_order(pairs, invoke):
                     record["event_order_only"] = changes
             if vectors[index].get("allow_global_writes"):
                 record["allow_global_writes"] = True

@@ -1286,6 +1286,63 @@ def _fallback_operand(
     return _single_value(out.pop()), part.start
 
 
+def _jit_released_fallback(out: list[Statement], stmt: Statement, folder: Folder) -> Statement:
+    """Use a comparison at the TESTSET join to identify a released operand."""
+    jit = folder.jit
+    if jit is None or not out or not _assignment(out[-1]) or not _assignment(stmt):
+        return stmt
+    ssa = folder.ssa
+    cfg = ssa.cfg
+    code = cfg.code
+    part = out[-1]
+    value = stmt.rhs[0]
+    if (
+        value.kind != "bin"
+        or value.text not in ("and", "or")
+        or not 0 <= part.start <= part.pc == part.last == stmt.pc - 1
+        or not stmt.start == stmt.pc == stmt.last - 2
+        or stmt.last + 2 >= len(code)
+        or part.local
+        or part.rhs[0].kind not in ("call", "method", "field", "index")
+    ):
+        return stmt
+    ref, fallback = value.args
+    dest = stmt.lhs[0].reg
+    reg = ref.reg
+    producer = code[part.pc]
+    test, jump, load, compare, branch = code[stmt.pc : stmt.last + 3]
+    if (
+        not 0 <= dest < reg
+        or producer.a != reg
+        or not (producer.name == "GETTABLE" or (producer.name == "CALL" and producer.c == 2))
+        or ref.pc != test.pc
+        or fallback.kind != "literal"
+        or (test.name, test.a, test.b, test.c) != ("TESTSET", dest, reg, int(value.text == "or"))
+        or (jump.name, jump.target) != ("JMP", compare.pc)
+        or jit.jit_jump_bases.get(jit.native_pcs[jump.pc]) != reg + 1
+        or set(ssa.writes[load.pc]) != {dest}
+        or compare.semantic not in COMPARE
+        or any(slot >= reg for slot in ssa.reads[compare.pc])
+        or branch.name != "JMP"
+        or (branch.target or 0) <= branch.pc
+        or jit.jit_jump_bases.get(jit.native_pcs[branch.pc]) != reg
+        or cfg.owner[part.start] != cfg.owner[test.pc]
+        or (phi := ssa.phis.get(compare.pc, {}).get(dest)) is None
+        or ssa.reads[compare.pc].get(dest) != phi.value
+        or phi.incoming
+        != {cfg.owner[jump.pc]: ssa.writes[jump.pc].get(dest), load.pc: ssa.writes[load.pc][dest]}
+    ):
+        return stmt
+
+    # TESTSET's own jump includes the tested register even for an inline
+    # operand. The next comparison's jump gives the base after both arms.
+    gate = replace(stmt, last=jump.pc)
+    operand, start = _fallback_operand(out, gate, ref, folder)
+    if operand is ref:
+        return stmt
+    return replace(stmt, start=start, rhs=(replace(value, args=(operand, fallback)),))
+
+
 def _self_fallback(out: list[Statement], arm: Statement, folder: Folder) -> Statement:
     """Recover a destination read which the compiler omitted as a self-copy."""
     if arm.kind != "if" or arm.pc < 0 or len(arm.body) != 1 or not _assignment(arm.body[0]):
@@ -1767,6 +1824,29 @@ def _private_test_initializer(
     phi = ssa.phis.get(join, {}).get(reg)
     previous = ssa.writes[producer.pc].get(reg)
     alternate = ssa.writes[fallback.pc].get(reg)
+    # A field-chain fallback can load its receiver into the new binding's
+    # own slot. A separate assignment to an established local evaluates
+    # that lookup above the local before replacing it.
+    private_field = (
+        folder.paired_tests
+        and load.name in ("GETGLOBAL", "GETUPVAL", "GETTABLE")
+        and load.a == reg
+        and phi is not None
+        and fallback.start < fallback.last == fallback.pc
+        and (receiver := cfg.code[fallback.start]).name in ("GETGLOBAL", "GETUPVAL")
+        and receiver.a == reg
+        and cfg.owner[receiver.pc] == cfg.owner[fallback.last]
+        and all(
+            key.name == "GETTABLE" and key.a == key.b == reg and key.c >= key.rk_base
+            for key in cfg.code[receiver.pc + 1 : fallback.last + 1]
+        )
+        and folder.first_capture.get(reg, -1) >= join
+        and bool(captures := ssa.uses.get(phi.value, []))
+        and all(
+            pc >= join and cfg.code[pc].name == "CLOSURE" and ssa.reads[pc].get(reg) == phi.value
+            for pc in captures
+        )
+    )
     if (
         load.semantic == "GETTABLE"
         and load.a == reg
@@ -1819,7 +1899,7 @@ def _private_test_initializer(
     # The debug lifetime can start at the join, before the capture
     # but after both operands of the local initializer. In stripped
     # code, a first capture that alone reads this phi proves privacy.
-    private_lookup = (
+    private_lookup = private_field or (
         folder.paired_tests
         and load.name == "GETUPVAL"
         and load.a == reg
@@ -2419,7 +2499,8 @@ def simplify(
                 if stmt is not source:
                     # A direct return would allocate a different result slot.
                     retained.add((stmt.pc, stmt.last + 1))
-                joined.append(_logical_result(stmt, folder))
+                stmt = _logical_result(stmt, folder)
+                joined.append(_jit_released_fallback(joined, stmt, folder))
             body[:] = joined
         elif folder.ssa.cfg.code and folder.ssa.cfg.code[0].modern:
             # A close in another block does not alter a private

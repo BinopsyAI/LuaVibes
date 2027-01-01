@@ -52,7 +52,12 @@ local function scalar(v)
   if k == "boolean" then return v and "t" or "f" end
   if k == "string" then return "s" .. hex(v) end
   if k == "number" then
-    if v ~= v then return "d" .. format("%.17g",v) end
+    if v ~= v then
+      -- Decimal formatting discards the NaN payload. A caller can
+      -- distinguish those bits when the interpreter supports packing.
+      if not string.pack then error(unsupported,0) end
+      return "dnan0x" .. hex(string.pack(">n",v))
+    end
     if v == math.huge then return "dinf" end
     if v == -math.huge then return "d-inf" end
     -- LNUM lacks math.type. Subtracting a finite value from itself
@@ -978,16 +983,20 @@ if trace then
   table.sort(pcs)
   write("pc|",table.concat(pcs,","),"|")
 end
-if blocked or result==denied then write("blocked")
-elseif result==exhausted then write("limit")
-elseif result==event_limit then write("event-limit")
+-- A later call can stop before producing an observable result.
+-- Preserve completed snapshots without attempting any further execution.
+local function stopped(reason)
+  write(reason)
+  if steps[1] then write("|",table.concat(steps,";")) end
+end
+if blocked or result==denied then stopped("blocked")
+elseif result==exhausted then stopped("limit")
+elseif result==event_limit then stopped("event-limit")
 elseif result==unsupported and phase=="resolve" then
   write("unavailable|",table.concat(steps,";"))
 elseif result==unsupported and phase=="output" and output_count then
   write("unsupported-result|",output_count,"|",table.concat(steps,";"))
-elseif result==unsupported then
-  if steps[1] then write("unsupported|",table.concat(steps,";"))
-  else write("unsupported") end
+elseif result==unsupported then stopped("unsupported")
 elseif ok and mode=="C" then write(result)
 elseif ok then write(opaque and "opaque|" or "ok|",result)
 elseif phase=="call" then

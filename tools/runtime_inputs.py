@@ -61,11 +61,13 @@ def _field(p: Prototype, ssa: SSA, op: Instruction) -> int | str | None:
         return op.c
     if op.name == "SETI":
         return op.b
-    read = op.name in ("GETTABLE", "SELF")
+    read = op.name in ("GETTABLE", "GETTABUP", "SELF")
     pos = op.c if read else op.b
     if not op.modern and pos >= op.rk_base:
         key = p.constants[pos - op.rk_base]
-    elif op.name in ("GETTABLE", "SETTABLE"):
+    elif op.name in ("GETTABLE", "SETTABLE") or (
+        not op.modern and op.name in ("GETTABUP", "SETTABUP")
+    ):
         key = ssa.constants.get(ssa.reads[op.pc].get(pos, (-1, -1)))
     else:
         return None
@@ -97,24 +99,53 @@ class _Frame:
     returned: tuple[Prototype, list[_Origins]] | None = None
 
 
-_Origins = tuple[_Shape, ...]
+# A missing origin represents a value that the planner cannot tie to an input.
+# Preserve that alternative alongside known origins so a phi does not turn a
+# possible assignment to an input object into a definite assignment.
+_Origins = tuple[_Shape | None, ...]
 
 
 def _merge(groups: Iterable[_Origins]) -> _Origins:
     # A phi may select either input. Retain their order but cap the
     # analysis work on wide branches.
-    origins: dict[_Shape, None] = {}
+    origins: dict[_Shape | None, None] = {}
     for group in groups:
-        for ref in group:
+        for ref in group or (None,):
             origins[ref] = None
             if len(origins) >= 8:
                 return tuple(origins)
-    return tuple(origins)
+    return () if len(origins) == 1 and None in origins else tuple(origins)
 
 
 def _constrain(items: _Origins, kind: str) -> None:
     for item in items:
-        item.kinds.add(kind)
+        if item is not None:
+            item.kinds.add(kind)
+
+
+@dataclass(frozen=True, slots=True)
+class _Assignment:
+    block: int
+    origins: _Origins
+    definite: bool
+
+
+def _record_assignment(history: deque[_Assignment], assignment: _Assignment) -> None:
+    if assignment.definite:
+        while history and history[-1].block == assignment.block:
+            history.pop()
+    history.append(assignment)
+
+
+def _reaching_assignments(
+    s: SSA, block: int, history: deque[_Assignment] | None
+) -> tuple[list[_Origins], bool]:
+    values = []
+    for assignment in reversed(history or ()):
+        values.append(assignment.origins)
+        if assignment.definite and s.cfg.dominates(assignment.block, block):
+            return values, True
+    return values, False
 
 
 def _library_call(lib: str, args: _Origins) -> None:
@@ -197,8 +228,15 @@ def _frame(chunk: Chunk, p: Prototype, up: list[_Origins], *, jit: bool, follow:
     refs: dict[Value, _Origins] = {(k, 0): (item,) for k, item in enumerate(frame.args)}
     closures: dict[Value, Instruction] = {}
     returns: list[tuple[int, Instruction | None]] = []
-    stores: dict[tuple[_Shape, int | str], deque[tuple[int, _Origins]]] = {}
-    bindings = up.copy()
+    stores: dict[tuple[_Shape, int | str], deque[_Assignment]] = {}
+    upvalue_stores: dict[int, deque[_Assignment]] = {}
+
+    def binding(slot: int, block: int) -> _Origins:
+        values, overwritten = _reaching_assignments(s, block, upvalue_stores.get(slot))
+        if not overwritten:
+            values.append(up[slot])
+        return _merge(values)
+
     code = s.cfg.code
     for op in code:
         pc = op.pc
@@ -206,7 +244,7 @@ def _frame(chunk: Chunk, p: Prototype, up: list[_Origins], *, jit: bool, follow:
         if pc in s.cfg.bindings or block not in s.cfg.idom:
             continue
         for phi in s.phis.get(pc, {}).values():
-            refs[phi.value] = _merge(refs[v] for v in phi.incoming.values() if v in refs)
+            refs[phi.value] = _merge(refs.get(v, ()) for v in phi.incoming.values())
         read, write = s.reads[pc], s.writes[pc]
         a, b = op.a, op.b
         name = op.name
@@ -224,42 +262,42 @@ def _frame(chunk: Chunk, p: Prototype, up: list[_Origins], *, jit: bool, follow:
             if follow and src is not None and src in closures and a in write:
                 closures[write[a]] = closures[src]
         elif name == "GETUPVAL":
-            put(a, bindings[b])
+            put(a, binding(b, block))
         elif name == "SETUPVAL":
-            bindings[b] = get(a)
+            history = upvalue_stores.setdefault(b, deque(maxlen=8))
+            _record_assignment(history, _Assignment(block, get(a), definite=True))
         elif name == "GETGLOBAL":
             if isinstance(label := _key(p, s, op), bytes) and len(label) <= 32:
                 put(a, (_Shape(library=label.decode("ascii", "replace")),))
         elif name in ("GETFIELD", "GETI", "GETTABLE", "GETTABUP", "SELF"):
-            parents = bindings[b] if name == "GETTABUP" else get(b)
+            parents = binding(b, block) if name == "GETTABUP" else get(b)
             if name == "SELF":
                 put(a + 1, parents)
             key = _field(p, s, op)
-            values = []
+            values: list[_Origins] = []
             for table in parents:
-                history = stores.get((table, key)) if key is not None else None
-                for owner, origins in reversed(history or ()):
-                    values.append(origins)
-                    if s.cfg.dominates(owner, block):
-                        break
-                else:
+                if table is None:
+                    values.append(())
+                    continue
+                earlier = stores.get((table, key)) if key is not None else None
+                assigned, overwritten = _reaching_assignments(s, block, earlier)
+                values.extend(assigned)
+                if not overwritten:
                     # An assignment on one branch leaves the input field
                     # in place on paths without an executed assignment.
-                    if (field_shape := table.member(key)) is not None:
-                        values.append((field_shape,))
+                    field_shape = table.member(key)
+                    values.append((field_shape,) if field_shape is not None else ())
             put(a, _merge(values))
         elif name in ("SETTABLE", "SETFIELD", "SETI", "SETTABUP", "SETLIST"):
-            parents = bindings[a] if name == "SETTABUP" else get(a)
+            parents = binding(a, block) if name == "SETTABUP" else get(a)
             _constrain(parents, "table")
             if name != "SETLIST" and (key := _field(p, s, op)) is not None:
                 constant = op.k if op.modern else op.c >= op.rk_base
+                entry = _Assignment(block, () if constant else get(op.c), len(parents) == 1)
                 for table in parents:
-                    entry = (block, () if constant else get(op.c))
-                    history = stores.setdefault((table, key), deque(maxlen=8))
-                    if history and history[-1][0] == block:
-                        history[-1] = entry
-                    else:
-                        history.append(entry)
+                    if table is not None:
+                        history = stores.setdefault((table, key), deque(maxlen=8))
+                        _record_assignment(history, entry)
         elif name in ("TEST", "TESTSET", "NOT"):
             for r in read:
                 _constrain(get(r), "boolean")
@@ -286,9 +324,13 @@ def _frame(chunk: Chunk, p: Prototype, up: list[_Origins], *, jit: bool, follow:
             _constrain(get(a), "iterator")
         elif name in ("CALL", "TAILCALL"):
             results: dict[int, list[_Shape]] = {}
+            unknown_result = False
             for fn in get(a):
-                if fn.library:
+                if fn is None:
+                    unknown_result = True
+                elif fn.library:
                     _library_call(fn.library, get(a + 1 + p.call_gap))
+                    unknown_result = True
                 else:
                     fn.kinds.add("call")
                     for reg in write:
@@ -297,7 +339,7 @@ def _frame(chunk: Chunk, p: Prototype, up: list[_Origins], *, jit: bool, follow:
                                 fn.results.setdefault(reg - a, _Shape())
                             )
             for register, inputs in results.items():
-                put(register, tuple(inputs))
+                put(register, (*inputs, None) if unknown_result else tuple(inputs))
         elif follow and name == "CLOSURE" and a in write:
             closures[write[a]] = op
         if follow and name in ("RETURN", "RETURN0", "RETURN1", "TAILCALL"):
@@ -306,8 +348,10 @@ def _frame(chunk: Chunk, p: Prototype, up: list[_Origins], *, jit: bool, follow:
     if follow:
         if len(returns) != 1 or (origin := returns[0][1]) is None:
             raise LuaError("--invoke-return requires a single directly returned closure")
+        ret = returns[0][0]
+        linked = [binding(slot, s.cfg.owner[ret]) for slot in range(len(up))]
         child = p.children[origin.bx]
-        frame.returned = (child, _linked_inputs(p, s, origin, returns[0][0], refs, bindings))
+        frame.returned = (child, _linked_inputs(p, s, origin, ret, refs, linked))
     return frame
 
 

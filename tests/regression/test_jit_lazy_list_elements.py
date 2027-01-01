@@ -66,7 +66,7 @@ def test_lazy_byte_stores_roundtrip(compiler: Compiler, source: str, stores: int
             assert any(row["start_pc"] <= op["pc"] <= row["end_pc"] for row in assignments)
     if source == TEMPLATE:
         assert len(recovered.source.splitlines()) == 2
-        assert 'get(x, "a")) or 0, y, 5, z, get(x, "b") or ""' in recovered.source
+        assert 'get(x, "a")) or 0, y, 5, [5] = z, [6] = (get(x, "b") or "")' in recovered.source
     else:
         assert 'result[5] = settings.left or ""' in recovered.source
         assert 'result[6] = settings.right or ""' in recovered.source

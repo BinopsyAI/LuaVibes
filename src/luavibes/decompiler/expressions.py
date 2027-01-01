@@ -2894,10 +2894,17 @@ def _field_expression(folder: Folder, out: list[Statement], store: Statement) ->
     left = store.lhs[0]
     op = folder.ssa.cfg.code[store.pc]
     key = left.kind == "index" and left.args[1].kind == "concat"
+    named = left.kind == "field" or (
+        folder.jit is not None
+        and left.kind == "index"
+        and op.b >= op.rk_base
+        and isinstance(folder.jit.constants[op.b - op.rk_base], bytes)
+        and store.rhs[0].kind in ("call", "method")
+    )
     if key:
         if store.rhs[0].kind not in ("literal", "reg"):
             return False
-    elif left.kind != "field":
+    elif not named:
         return False
     elif store.rhs[0].kind not in ("call", "concat", "method"):
         if store.pc < 1:
@@ -3007,9 +3014,25 @@ def _field_expression(folder: Folder, out: list[Statement], store: Statement) ->
         return False
     candidate = replace(store, start=part.start, rhs=part.rhs)
     if folder.jit:
-        if not folder._reserved_field([init], candidate):
-            return False
-        del out[at + 1 :]
+        record = [init]
+        if not folder._reserved_field(record, candidate):
+            # Older writers omit nil reservations. Reuse the private record
+            # check with the argument window already folded into this field.
+            if (
+                start not in folder.private_arguments
+                or part.rhs[0].kind not in ("call", "method")
+                or part.rhs[0].pc != store.pc - 1
+            ):
+                return False
+            invoke = folder.ssa.cfg.code[part.rhs[0].pc]
+            if (
+                (invoke.name, invoke.a, invoke.c) != ("CALL", op.a + 1, 2)
+                or invoke.b < 2
+                or folder._field_order(replace(part, last=invoke.pc), store) == "key"
+                or not _jit_record(folder, record, candidate)
+            ):
+                return False
+        out[at:] = record
         return True
     if folder._field_order(replace(part, last=store.pc - 1), store) == "value":
         return False
@@ -3610,7 +3633,7 @@ def _jit_record(folder: Folder, out: list[Statement], store: Statement) -> bool:
 
 
 def _jit_template_array(
-    folder: Folder, init: Statement, owner: Value, additions: list[Expr]
+    folder: Folder, init: Statement, owner: Value, additions: list[Expr], *, call_argument: bool
 ) -> Expr | None:
     """Complete a dense, private TDUP array with folded runtime elements."""
     jit = folder.jit
@@ -3647,7 +3670,8 @@ def _jit_template_array(
         op = ssa.cfg.code[pc]
         if (
             op.name != "SETTABLE"
-            or (op.a, op.c) != (reg, reg + 1)
+            or op.a != reg
+            or not (op.c == reg + 1 or (call_argument and op.c < reg))
             or op.b < op.rk_base
             or native[pc] in jit.jit_gc_slots
             or type(slot := jit.constants[op.b - op.rk_base]) is not int
@@ -3666,6 +3690,10 @@ def _jit_template_array(
         if field is None or slot > len(fields) + 1:
             return None
         value = field.args[-1]
+        # The compiler can store a local directly from below the table
+        # without introducing a producer in the scratch slot.
+        if op.c < reg and (value.kind, value.reg, value.pc) != ("reg", op.c, pc):
+            return None
         if any(node.reg >= reg for node in value.walk()):
             return None
         value = replace(value, span=(first, pc))
@@ -3675,7 +3703,11 @@ def _jit_template_array(
                 return None
             fields[slot - 1] = value
         else:
-            fields.append(value)
+            # TDUP retains array space only through its last serialized
+            # constant. Positional arguments beyond it reserve extra array
+            # slots at parse time and can change #t if a value is nil.
+            # Keep the same TSETB stores without enlarging the template.
+            fields.append(replace(field, args=(*field.args[:-1], value), span=value.span))
     # The first non-nil constant must introduce the template at this
     # point in the pool. A leading erased nil or a literal keyed field
     # may otherwise account for an earlier template allocation.
@@ -3707,8 +3739,8 @@ def _jit_array(
     template = start in jit.templates
     uses = ssa.uses[owner]
     # TNEW has an explicit capacity. TDUP only records the array
-    # through its last non-nil constant. Require the first and only
-    # escape to be the immediately following single-value return.
+    # through its last non-nil constant. Require the first escape of a
+    # TDUP to consume the table directly as a return value or argument.
     if (
         not hint
         or hint.hash_bits
@@ -3717,9 +3749,17 @@ def _jit_array(
         or (not template and hint.capacity != max(3, slot + 1))
     ):
         return False
+    call_argument = False
     if template:
-        ret = ssa.cfg.code[store.pc + 1]
-        if (ret.name, ret.a, ret.b) != ("RETURN", base.reg, 2):
+        consumer = ssa.cfg.code[store.pc + 1]
+        call_argument = (
+            consumer.name in ("CALL", "TAILCALL")
+            and consumer.b >= 2
+            and consumer.a + jit.call_gap + consumer.b - 1 == base.reg
+            and consumer.pc not in folder.targets
+            and ssa.reads[consumer.pc].get(base.reg) == owner
+        )
+        if not call_argument and (consumer.name, consumer.a, consumer.b) != ("RETURN", base.reg, 2):
             return False
     # A slot can hold a child record and then an unrelated captured
     # local. Keeping the record as a separate local shifts every later
@@ -3750,7 +3790,7 @@ def _jit_array(
         return False
     stores = {f.pc for f in additions}
     if template:
-        result = _jit_template_array(folder, init, owner, additions)
+        result = _jit_template_array(folder, init, owner, additions, call_argument=call_argument)
     else:
         table = init.rhs[0]
         fields = (*table.args, *additions)

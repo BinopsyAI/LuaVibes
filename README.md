@@ -102,7 +102,7 @@ LuaJIT can trim trailing nil slots or change the order in which a loaded table v
 
 ## Compare behavior in an isolated guest
 
-A function can return a closure that holds private state. Use an [`invoke` sequence](docs/runtime.md#calling-returned-closures) to exercise that state and compare each call's results and mutations.
+A function can return a closure that holds private state. Use an [`invoke` sequence](docs/runtime.md#calling-returned-and-registered-closures) to exercise that state and compare each call's results and mutations.
 
 When a nested function recompiles exactly in its module but differs after export, try `luavibes script.luac -f main.0 --capture-layout --verify`. For Lua 5.2 through 5.5 and LuaJIT this [export option](docs/recovery.md#preserving-capture-slots) recreates the enclosing slots recorded in the bytecode. Supply the captured values in their original order.
 
