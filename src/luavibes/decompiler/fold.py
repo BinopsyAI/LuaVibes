@@ -4204,7 +4204,7 @@ class Folder:
         return self.inline_temporary(tmp, store, value)
 
     def _guarded_compare_operand(self, stmt: Statement, test: Expr) -> Expr:
-        """Find a single-result call at the start of a LuaJIT comparison."""
+        """Find a single-result call at the start of a comparison."""
         code = self.ssa.cfg.code
         if (
             test.kind != "bin"
@@ -4233,6 +4233,71 @@ class Folder:
         ):
             return test
         return call
+
+    def _guarded_puc_compare(self, output: list[Statement], stmt: Statement, test: Expr) -> None:
+        """Recover a short-circuit argument in the first comparison of a Lua 5.1 guard."""
+        call = self._guarded_compare_operand(stmt, test)
+        if call is test or len(call.args) < 2 or not output:
+            return
+        ssa = self.ssa
+        cfg = ssa.cfg
+        op = cfg.code[call.pc]
+        if (
+            op.b != len(call.args)
+            or (result := ssa.writes[call.pc].get(op.a)) is None
+            or ssa.uses.get(result) != [stmt.pc]
+        ):
+            return
+
+        # Try the existing argument join without consuming any statements
+        # until the entire evaluation prefix has a single entry.
+        parts = output[-len(call.args) :]
+        width = len(parts)
+        use = replace(stmt, rhs=(call,))
+        self._guarded_arguments(parts, use)
+        if len(parts) == width:
+            return
+        start = use.start
+        at = len(output) - (width - len(parts))
+        if any(
+            part.local or (part.pc, call.pc) in self.retained_slots for part in output[at:]
+        ) or any(
+            pred < 0 or not start <= cfg.blocks[pred].stop - 1 < stmt.pc
+            for pc in range(start + 1, stmt.pc + 1)
+            if (block := cfg.blocks.get(pc)) is not None
+            for pred in block.predecessors
+        ):
+            return
+
+        value = test.substitute(call, use.rhs[0])
+        if at and start not in self.targets:
+            previous = output[at - 1]
+            # The other operand may occupy the slot below the callee.
+            # Retry the ordinary comparison fold with the restored call
+            # span so > and >= can preserve the native evaluation order.
+            if (
+                previous.kind == "assign"
+                and not previous.local
+                and len(previous.lhs) == 1
+                and previous.lhs[0].reg == op.a - 1
+                and previous.last + 1 == start
+            ):
+                branch = replace(
+                    stmt,
+                    kind="branch",
+                    start=start,
+                    last=stmt.pc + 1,
+                    rhs=(value,),
+                    body=[],
+                    other=[],
+                )
+                if self._fold(previous, branch):
+                    at -= 1
+                    start = previous.start
+                    value = branch.rhs[0]
+        stmt.rhs = (stmt.rhs[0].substitute(test, value),)
+        stmt.start = start
+        del output[at:]
 
     def guarded_calls(self, items: list[Statement], *, else_start: int | None = None) -> None:
         """Recover short-circuit expressions in structured statement lists."""
@@ -4299,8 +4364,11 @@ class Folder:
                         call.kind == "bin" and call.text in ("and", "or")
                     ):
                         call = call.args[0]
-                    if self.jit and stmt.kind == "if":
-                        call = self._guarded_compare_operand(stmt, call)
+                    if stmt.kind == "if":
+                        if self.jit:
+                            call = self._guarded_compare_operand(stmt, call)
+                        elif self.paired_tests:
+                            self._guarded_puc_compare(output, stmt, call)
                 if (
                     call.kind == "call"
                     and len(call.args) > 1

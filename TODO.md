@@ -126,6 +126,8 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 - [x] Allow up to 64 explicit callbacks within the same total instruction budget. Verify the last callback's result, side effects and timeout handling.
 - [x] Keep an assignment that updates an existing local just before return. Check skipped conditions and callbacks that change a captured local.
 - [x] Rejoin private nested records on historical LuaJIT writers and restore short-circuit values in numeric fields and returned arrays.
+- [x] Recover a call with conditional arguments inside a comparison while preserving which operand runs first.
+- [x] Preserve LuaJIT calls that consume an expanding method result, along with the order of concatenation and guard evaluation in method arguments.
 
 ## Completion criteria
 

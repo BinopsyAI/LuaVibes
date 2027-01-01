@@ -793,8 +793,11 @@ def _operands(
     stmt.start, stmt.rhs = end, root.args
     del out[-len(args) :]
     puc51 = folder.paired_tests and not folder.jit
+    jit_open_call = folder.jit is not None and op.name in ("CALL", "TAILCALL") and not op.b
     if minimum is None and out and (root.args[0].kind == "call" or puc51):
-        if _method_call(folder, out, stmt) and puc51:
+        if _method_call(folder, out, stmt) and (puc51 or jit_open_call):
+            # CALLM evaluates its callee before the open argument. Rejoin
+            # that native slot after recovering the argument's method lookup.
             _enclosing_call_window(folder, out, stmt)
 
 
@@ -1379,6 +1382,55 @@ def _tested_length(folder: Folder, out: list[Statement], stmt: Statement) -> Non
     stmt.start = out.pop().start
 
 
+def _tested_concat_call(folder: Folder, out: list[Statement], stmt: Statement) -> None:
+    """Rejoin a private CAT argument before a LuaJIT truth test."""
+    jit = folder.jit
+    if jit is None or stmt.kind != "if" or not out or len(stmt.rhs) != 1:
+        return
+    test = call = stmt.rhs[0]
+    while (call.kind == "un" and call.text == "not ") or (
+        call.kind == "bin" and call.text in ("and", "or")
+    ):
+        call = call.args[0]
+    if call.kind != "call" or not 0 <= stmt.start <= call.pc < stmt.pc or call.expand:
+        return
+
+    ssa = folder.ssa
+    code = ssa.cfg.code
+    invoke, guard = code[call.pc], code[call.pc + 1]
+    if (
+        invoke.name != "CALL"
+        or invoke.c != 2
+        or invoke.b != len(call.args)
+        or (guard.name, guard.a) != ("TEST", invoke.a)
+        or (result := ssa.writes[call.pc].get(invoke.a)) is None
+        or ssa.uses.get(result) != [guard.pc]
+    ):
+        return
+    for index, concat in enumerate(call.args[1:], 1):
+        if concat.kind != "concat" or not stmt.start <= concat.pc < call.pc:
+            continue
+        op = code[concat.pc]
+        slot = invoke.a + index + jit.call_gap
+        if (
+            (op.name, op.a, op.b) == ("CONCAT", slot, slot)
+            and (operand := ssa.writes[op.pc].get(slot)) is not None
+            and ssa.reads[call.pc].get(slot) == operand
+        ):
+            break
+    else:
+        return
+
+    # Treat the always evaluated prefix as a fixed call. The ordinary
+    # operand pass can then retry the method lookup after folding the join.
+    use = Statement("call", call.pc, rhs=(call,), start=stmt.start)
+    _operands(folder, out, use)
+    if use.start == stmt.start:
+        return
+    stmt.rhs = (test.substitute(call, use.rhs[0]),)
+    stmt.start = use.start
+
+
 def _tested_receiver(folder: Folder, out: list[Statement], stmt: Statement) -> None:
     """Rejoin a LuaJIT short circuit used as the receiver of a predicate."""
     if (
@@ -1493,6 +1545,7 @@ def _method_call(folder: Folder, out: list[Statement], stmt: Statement) -> bool:
 def _enclosing_call_window(folder: Folder, out: list[Statement], stmt: Statement) -> None:
     """Rejoin earlier call operands exposed by a recovered method."""
     code = folder.ssa.cfg.code
+    gap = folder.jit.call_gap if folder.jit is not None else 0
     while out and out[-1].last + 1 == stmt.start and stmt.start not in folder.targets:
         part = out[-1]
         if not _binding(part):
@@ -1510,7 +1563,8 @@ def _enclosing_call_window(folder: Folder, out: list[Statement], stmt: Statement
                 if call.kind == "call"
                 and call.pc >= 0
                 and code[call.pc].name in ("CALL", "TAILCALL")
-                and 0 <= (offset := reg - code[call.pc].a) < len(call.args)
+                and (base := code[call.pc].a) <= reg
+                and 0 <= (offset := reg - base - (gap if reg > base else 0)) < len(call.args)
                 and (arg := call.args[offset]).kind == "reg"
                 and (arg.reg, arg.pc) == (reg, call.pc)
             ),
@@ -3396,6 +3450,7 @@ def recover_values(folder: Folder, items: list[Statement], helper: str | None) -
                 _tested_comparison(folder, out, stmt)
                 _tested_length(folder, out, stmt)
                 _tested_receiver(folder, out, stmt)
+                _tested_concat_call(folder, out, stmt)
                 prior = stmt.start
                 _operands(folder, out, stmt)
                 if (
