@@ -175,6 +175,7 @@ def read_vectors(data: bytes) -> list[dict[str, Any]]:
             "globals",
             "modules",
             "recorders",
+            "extensions",
             "mock_results",
             "random_seed",
             "allow_global_writes",
@@ -192,15 +193,21 @@ def read_vectors(data: bytes) -> list[dict[str, Any]]:
             if type(item["allow_global_writes"]) is not bool:
                 raise ValueError("allow_global_writes must be a Boolean")
             row["allow_global_writes"] = item["allow_global_writes"]
-        if "globals" in item or "modules" in item or "recorders" in item:
+        if any(k in item for k in ("globals", "modules", "recorders", "extensions")):
             values, modules = item.get("globals", {}), item.get("modules", {})
             recorders = item.get("recorders", {})
             if not isinstance(recorders, dict):
                 raise ValueError("recorders must be an object")
+            extensions = item.get("extensions", {})
+            if not isinstance(extensions, dict):
+                raise ValueError("extensions must be an object")
             if not isinstance(values, dict) or not isinstance(modules, dict):
                 raise ValueError("globals and modules must be objects")
             row["fixtures"] = Fixtures(
-                tuple(values.items()), tuple(modules.items()), tuple(recorders.items())
+                tuple(values.items()),
+                tuple(modules.items()),
+                tuple(recorders.items()),
+                tuple(extensions.items()),
             )
         if "mock_results" in item:
             values = item["mock_results"]
@@ -390,6 +397,8 @@ def evaluate(
                 )
                 if fixtures.recorders:
                     record["fixtures"]["recorders"] = [name for name, _ in fixtures.recorders]
+                if fixtures.extensions:
+                    record["fixtures"]["extensions"] = [name for name, _ in fixtures.extensions]
             if sequence := vectors[index].get("mock_results"):
                 record["mock_results"] = len(sequence)
             if "random_seed" in vectors[index]:

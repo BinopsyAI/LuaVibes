@@ -146,6 +146,7 @@ RECORDER_KEYS = (
     "os.execute",
     "io.popen",
 )
+_RESERVED_MEMBERS = frozenset((*RECORDER_KEYS, "os.exit", "io.stdin", "io.stdout", "io.stderr"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,9 +156,11 @@ class Fixtures:
     globals: tuple[tuple[str, Any], ...] = ()
     modules: tuple[tuple[str, Any], ...] = ()
     recorders: tuple[tuple[str, Returns | CallbackSequence], ...] = ()
+    extensions: tuple[tuple[str, Returns | CallbackSequence], ...] = ()
 
     def __post_init__(self) -> None:
-        if not 1 <= len(self.globals) + len(self.modules) + len(self.recorders) <= 64:
+        count = len(self.globals) + len(self.modules) + len(self.recorders) + len(self.extensions)
+        if not 1 <= count <= 64:
             raise ValueError("expected 1 to 64 named fixtures")
         for group in (self.globals, self.modules):
             names = set()
@@ -176,6 +179,17 @@ class Fixtures:
                 raise ValueError("unknown or duplicate recorder")
             if not isinstance(result, (Returns, CallbackSequence)):
                 raise ValueError("use $returns or $sequence to describe a recorder")
+            recorded.add(name)
+        for name, result in self.extensions:
+            if (
+                not isinstance(name, str)
+                or not re.fullmatch(r"(?:os|io)\.[A-Za-z][A-Za-z0-9_]{0,47}", name)
+                or name in _RESERVED_MEMBERS
+                or name in recorded
+            ):
+                raise ValueError("invalid, reserved or duplicate extension name")
+            if not isinstance(result, (Returns, CallbackSequence)):
+                raise ValueError("extensions require a fixed result or sequence")
             recorded.add(name)
 
 
@@ -376,6 +390,15 @@ def packet(
                 buf.extend(value(result, seen=seen))
                 if len(buf) > MAX_PACKET:
                     raise ValueError("oversize recorder data")
+        if fixtures.extensions:
+            # Keep the numbered recorder slots stable. Explicit extra
+            # members are names on synthetic tables, never dispatch keys.
+            buf.extend(f"X{len(fixtures.extensions)}\n".encode("ascii"))
+            for name, result in fixtures.extensions:
+                buf.extend(value(name, seen=seen))
+                buf.extend(value(result, seen=seen))
+                if len(buf) > MAX_PACKET:
+                    raise ValueError("oversize extension data")
     if mock_results:
         if substitutes is None or mode == "C" or len(mock_results) > 64:
             raise ValueError("use up to 64 mock results with an explicit substitute policy")

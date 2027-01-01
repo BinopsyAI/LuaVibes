@@ -174,9 +174,9 @@ return quantity, unit, optional
 ]
 ```
 
-This vector returns `4, "boxes", nil`. Repeated imports of a named module receive the same value. A fixture can be false or nil. Use ordinary input values, including tables, recording callbacks and sequences. Table references follow the wire order of arguments, captures, globals, modules, recorders, mock results and invocation arguments. Entries within each object keep their JSON order. The report includes the counts of supplied global and module fixtures. These comparisons use simulated dependencies.
+This vector returns `4, "boxes", nil`. Repeated imports of a named module receive the same value. A fixture can be false or nil. Use ordinary input values, including tables, recording callbacks and sequences. Table references follow the wire order of arguments, captures, globals, modules, recorders, extensions, mock results and invocation arguments. Entries within each object keep their JSON order. The report includes the counts of supplied global and module fixtures. These comparisons use simulated dependencies.
 
-Use up to 64 names per vector in total across globals, modules and recorders. Names start with an ASCII letter or underscore and contain at most 128 letters, digits, underscores, dots or hyphens. Guest built-ins and restricted names such as `io`, `os`, `debug`, `package` and `require` cannot be supplied as globals or modules. Fixtures use no host modules, services or files.
+Use up to 64 names per vector in total across globals, modules, recorders and extensions. Global and module names start with an ASCII letter or underscore and contain at most 128 letters, digits, underscores, dots or hyphens. Guest built-ins and restricted names such as `io`, `os`, `debug`, `package` and `require` cannot be supplied as globals or modules. Fixtures use no host modules, services or files.
 
 When a comparison needs a specific clock value or a simulated failed read, supply `recorders` with an explicit `--substitutes` policy. For example, this vector makes two calls to `os.time()` return 12 and 13, and makes `io.open(...)` return nil.
 
@@ -193,6 +193,14 @@ Each selected member accepts only a `$returns` or `$sequence` specification. The
 | `package` | `seeall` |
 
 These callbacks never read the environment or clock, start processes, access files, or load modules. For example, a fixture for `io.popen` can return a plain table with `read` and `close` callbacks. The table represents a simulated stream. A match verifies the calls and their observable results on this input. It gives no evidence that an external operation would succeed. Unlisted operations such as `os.exit` remain blocked.
+
+Some embedded Lua programs expect extra functions on `os` or `io`. Model each one explicitly with `extensions` and `--substitutes`. For example, the following vector supplies a made-up counter and a two-step reader.
+
+```json
+[{"args":[],"extensions":{"os.tick2":{"$returns":[7]},"io.label":{"$sequence":[["blue"],["red"]]}}}]
+```
+
+Each member name after the dot starts with an ASCII letter and contains up to 48 letters, digits or underscores. The guest adds only the specified callbacks to fresh tables. Use `recorders` for the standard names in the table above. The names `os.exit`, `io.stdin`, `io.stdout` and `io.stderr` stay reserved. Unknown members, wildcard entries and importing these tables with `require` stay blocked. Each comparison using extensions counts as assisted.
 
 With both `--libraries` and `--substitutes`, a vector can also model `string.split`, `string.trim`, `table.find`, `table.clone` and a custom string remainder operator. For example, the following fixture makes `("a,b"):split(",")` and `string.split("a,b", ",")` return the same table. The operator fixture records the two operands when Lua dispatches a string `%` operation to its metamethod.
 

@@ -391,12 +391,33 @@ if options then
   if extra and extra:sub(1,1)=="L" then
     local length=tonumber(assert(extra:match("^L(%d+)$")))
     assert(dependency and mode~="C" and length>=1 and length<=#recorder_names and fixture_count+length<=64)
+    fixture_count=fixture_count+length
     for i=1,length do
       local k=tonumber(assert(read("*l")):match("^(%d+)$"))
       assert(k and recorder_names[k] and not recorder_inputs[k])
       local recorded=take(0)
       assert(type(recorded)=="function" and mocks[recorded])
       recorder_inputs[k]=recorded
+    end
+    extra=read("*l")
+  end
+  if extra and extra:sub(1,1)=="X" then
+    local length=tonumber(assert(extra:match("^X(%d+)$")))
+    assert(dependency and mode~="C" and length>=1 and fixture_count+length<=64)
+    local reserved={["os.exit"]=true,["io.stdin"]=true,["io.stdout"]=true,["io.stderr"]=true}
+    for _,name in ipairs(recorder_names) do reserved[name]=true end
+    for i=1,length do
+      local name=take(0)
+      assert(type(name)=="string" and not reserved[name])
+      local ns,key=name:match("^(%a+)%.([A-Za-z][A-Za-z0-9_]*)$")
+      assert((ns=="os" or ns=="io") and #key<=48)
+      reserved[name]=true
+      local recorded=take(0)
+      assert(type(recorded)=="function" and mocks[recorded])
+      -- Append only to this vector's private list. The member is the
+      -- supplied recorder, with no lookup on any interpreter library.
+      recorder_names[#recorder_names+1]=name
+      recorder_inputs[#recorder_names]=recorded
     end
     extra=read("*l")
   end
@@ -535,7 +556,7 @@ if next(recorder_inputs) then
   local methods
   for i,label in ipairs(recorder_names) do
     if recorder_inputs[i] then
-      local namespace,key=label:match("^(%a+)%.([%a_]+)$")
+      local namespace,key=label:match("^(%a+)%.([%w_]+)$")
       local member=recorder_inputs[i]
       if namespace=="string" or namespace=="table" then
         assert(libraries and not allowed[namespace][key])

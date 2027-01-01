@@ -116,6 +116,7 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 - [x] Record additional environment and stream calls with explicit data-only fixtures. Check that unconfigured operations stay blocked and earlier input IDs keep their meaning.
 - [x] Generate reviewable JSON inputs from register uses. Follow aliased fields, branch joins and captured values that change between closure creation and return.
 - [x] Retry position recording when line hooks exhaust a follow-up call. Keep the same callback budget and compare the full result before accepting any positions.
+- [x] Accept explicit data-only fixtures for extra library members. Keep the numbered recorder slots stable and test missing, reserved and duplicate names.
 
 ## Completion criteria
 
