@@ -53,6 +53,9 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 - [x] Restore a captured short-circuit initializer only when its call dominates the capture and the closing instruction.
 - [x] Recover private LuaJIT argument records and keep a captured first argument ahead of fields that can change it.
 - [x] Rejoin a literal choice nested in a logical assignment without losing lazy evaluation or changing falsy results.
+- [x] Retain a saved Lua 5.1 call result across lower-register comparisons and recognize adjacent short-circuit elements of returned arrays.
+- [x] Write a completed LuaJIT table or comparison directly into its global when the following lookup reclaims the same slot.
+- [x] Replay assisted inputs without implicit substitutes and test explicit tables and callbacks, including registration arguments.
 
 ## Completion criteria
 

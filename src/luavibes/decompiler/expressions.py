@@ -688,19 +688,32 @@ def _method_call(folder: Folder, out: list[Statement], stmt: Statement) -> None:
 
 def _delayed_list(folder: Folder, out: list[Statement], stmt: Statement) -> None:
     """Restore a delayed allocation once every intervening value has joined."""
-    if not _binding(stmt) or stmt.rhs[0].kind != "table":
+    returned = stmt.kind == "return" and len(stmt.rhs) == 1
+    if not (returned or _binding(stmt)) or stmt.rhs[0].kind != "table":
         return
     table = stmt.rhs[0]
     start = table.pc
     cfg = folder.ssa.cfg
-    reg = stmt.lhs[0].reg
     if start < 0 or cfg.code[start].name != "NEWTABLE":
         return
+    # The simplifier may already have put the delayed table in its return.
+    # The first instruction of that statement still identifies the list fill.
+    fill = cfg.code[stmt.start if returned else stmt.pc]
+    reg = cfg.code[start].a if returned else stmt.lhs[0].reg
+    if returned:
+        ret = cfg.code[stmt.pc]
+        if (
+            ret.version != "5.1"
+            or (ret.name, ret.a, ret.b) != ("RETURN", reg, 2)
+            or stmt.pc != fill.pc + 1
+            or (fill.a, fill.b, fill.c) != (reg, len(table.args), 1)
+        ):
+            return
     # Every modern NEWTABLE owns a following EXTRAARG, even when zero.
     first_value = start + (2 if cfg.code[start].modern else 1)
     if (
         folder.delayed_tables.get(start) != tuple(range(start, first_value))
-        or cfg.code[stmt.pc].name != "SETLIST"
+        or fill.name != "SETLIST"
         or stmt.start <= first_value
         or not table.args
         or any(e.kind == "pair" for e in table.args)
@@ -709,9 +722,10 @@ def _delayed_list(folder: Folder, out: list[Statement], stmt: Statement) -> None
     owner = folder.ssa.writes[start].get(reg)
     if (
         owner is None
-        or folder.ssa.reads[stmt.pc].get(reg) != owner
-        or any(pc < stmt.pc for pc in folder.ssa.uses[owner])
-        or not folder._private_fill(start, stmt.pc, reg)
+        or folder.ssa.reads[fill.pc].get(reg) != owner
+        or any(pc < fill.pc for pc in folder.ssa.uses[owner])
+        or (returned and folder.ssa.uses[owner] != [fill.pc, stmt.pc])
+        or not folder._private_fill(start, fill.pc, reg)
     ):
         return
     first = len(out)
@@ -720,25 +734,36 @@ def _delayed_list(folder: Folder, out: list[Statement], stmt: Statement) -> None
     pending = out[first:]
     if not pending or len(pending) > len(table.args):
         return
+    if returned and len(pending) != len(table.args):
+        return
+    joins = 0
     cursor = first_value
     values = []
     for i, part in enumerate(pending):
+        ref = table.args[i]
+        after = part.last + 1
         if (
             not _binding(part)
             or part.start != cursor
-            or not _private_value(folder, part, table.args[i], part.last + 1)
+            or (returned and (ref.reg, ref.pc) != (reg + i + 1, fill.pc))
+            or not _private_value(folder, part, ref, after)
         ):
             return
         values.append(_single_value(part))
-        cursor = part.last + 1
-    if cursor != stmt.start:
+        cursor = after
+        if returned and ref.reg in folder.ssa.phis.get(after, {}):
+            joins += 1
+    # Retry returned lists only when adjacent choices split the original fill.
+    if cursor != stmt.start or (returned and joins < 2):
         return
     values.extend(table.args[len(pending) :])
     if any(node.reg == reg for item in values for node in item.walk()):
         return
-    folder.consumed.add((stmt.pc, reg))
+    folder.consumed.add((fill.pc, reg))
     del folder.delayed_tables[start]
-    stmt.start = stmt.pc = start
+    stmt.start = start
+    if not returned:
+        stmt.pc = start
     stmt.rhs = (replace(table, args=tuple(values)),)
     del out[first:]
 
@@ -1583,33 +1608,52 @@ def _jit_argument(folder: Folder, out: list[Statement], store: Statement) -> Non
     del out[index:]
 
 
-def _jit_global_table(folder: Folder, init: Statement, store: Statement) -> bool:
-    """Confirm that a completed global constructor occupied a scratch slot."""
-    jit = folder.jit
-    code = folder.ssa.cfg.code
+def _jit_global_value(folder: Folder, init: Statement, store: Statement) -> Expr | None:
+    """Join a completed RHS when the next expression reclaims its slot."""
+    jit, ssa = folder.jit, folder.ssa
+    code = ssa.cfg.code
     ref = store.rhs[0]
     pc = store.pc
     if (
         jit is None
-        or code[init.pc].name != "NEWTABLE"
         or code[pc].name != "SETGLOBAL"
         or code[pc].a != ref.reg
+        or store.start != pc
+        or ref.pc != pc
         or pc + 1 >= len(code)
-        or not _private_value(folder, init, ref, store.start)
     ):
-        return False
-    closure = code[pc + 1]
-    if closure.name != "CLOSURE" or closure.a != ref.reg:
-        return False
-    following = pc + 2 + len(jit.children[closure.bx].upvalues)
-    # The next global function uses the same scratch slot after publication.
-    # Capture bookkeeping words belong to the closure itself.
-    return (
-        following < len(code)
-        and folder.ssa.cfg.owner[pc] == folder.ssa.cfg.owner[following]
-        and code[following].name == "SETGLOBAL"
-        and code[following].a == ref.reg
+        return None
+    value = init.rhs[0]
+    table = value.kind == "table" and code[init.pc].name == "NEWTABLE"
+    comparison = (
+        value.kind == "bin"
+        and value.text in ("==", "~=", "<", "<=", ">", ">=")
+        and ref.reg in ssa.phis.get(pc, {})
     )
+    if not (table or comparison) or not _private_value(folder, init, ref, store.start):
+        return None
+
+    following = code[pc + 1]
+    if following.a != ref.reg:
+        return None
+    if following.name == "GETGLOBAL" and following.pc not in folder.targets:
+        # GGET allocates at the first free slot. Leave the lookup in
+        # place, including a reload of the global just written.
+        return _single_value(init)
+    if not table or following.name != "CLOSURE":
+        return None
+
+    # The next global function may use the same scratch slot after
+    # publication. Capture bookkeeping words belong to the closure.
+    after = pc + 2 + len(jit.children[following.bx].upvalues)
+    if (
+        after < len(code)
+        and ssa.cfg.owner[pc] == ssa.cfg.owner[after]
+        and code[after].name == "SETGLOBAL"
+        and code[after].a == ref.reg
+    ):
+        return _single_value(init)
+    return None
 
 
 def recover_values(folder: Folder, items: list[Statement], helper: str | None) -> bool:
@@ -1651,20 +1695,17 @@ def recover_values(folder: Folder, items: list[Statement], helper: str | None) -
                     and stmt.lhs[0].kind == "name"
                     and stmt.rhs[0].kind == "reg"
                     and _binding(out[-1])
+                ):
                     # Resolving a conditional operand may have just
                     # completed an expression feeding a name write.
-                    and (
-                        (
-                            out[-1].rhs[0].kind in ("bin", "call", "method", "concat")
-                            and folder._direct_name_write(out[-1], stmt, stmt.rhs[0])
-                        )
-                        or (
-                            out[-1].rhs[0].kind == "table"
-                            and _jit_global_table(folder, out[-1], stmt)
-                        )
-                    )
-                ):
-                    joined_value = folder.inline_temporary(out[-1], stmt, stmt.rhs[0])
+                    prev, ref = out[-1], stmt.rhs[0]
+                    joined_value = _jit_global_value(folder, prev, stmt)
+                    if (
+                        joined_value is None
+                        and prev.rhs[0].kind in ("bin", "call", "method", "concat")
+                        and folder._direct_name_write(prev, stmt, ref)
+                    ):
+                        joined_value = folder.inline_temporary(prev, stmt, ref)
                     if joined_value is not None:
                         stmt.start = out.pop().start
                         stmt.rhs = (joined_value,)

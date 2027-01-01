@@ -652,6 +652,34 @@ class Folder:
             and cfg.owner[prev.pc] == cfg.owner[move.pc] == cfg.owner[call.pc]
         )
 
+    def _reserved_across_tests(self, reg: int, pc: int) -> bool:
+        """Find the first allocation after lower-register Lua 5.1 predicates."""
+        cfg = self.ssa.cfg
+        start = pc
+        while pc + 1 < len(cfg.code) and pc not in self.targets:
+            op, jump = cfg.code[pc : pc + 2]
+            if op.name != "TEST" and op.semantic not in COMPARE:
+                break
+            if (
+                jump.name != "JMP"
+                or (jump.target or 0) <= pc + 2
+                or pc + 1 in self.targets
+                or cfg.effects[pc].writes
+                or any(r >= reg for r in cfg.effects[pc].reads)
+            ):
+                return False
+            pc += 2
+        if pc == start or pc >= len(cfg.code) or pc in self.targets:
+            return False
+        op = cfg.code[pc]
+        # A predicate can run without changing the expression window.
+        # A fresh expression above the tested result exposes its local slot.
+        return (
+            op.name in ("GETGLOBAL", "GETUPVAL", "NEWTABLE", "SELF")
+            and op.a == reg + 1
+            and all(r < reg for r in cfg.effects[pc].reads)
+        )
+
     def _reserved_slot(self, prev: Statement, target: Expr, consumer: Statement) -> bool:
         """Check whether a single-use operand occupied a local below the expression."""
         cfg = self.ssa.cfg
@@ -756,6 +784,19 @@ class Folder:
         if after >= len(cfg.code) or after in self.targets:
             return False
         first = cfg.code[after]
+        if (
+            self.paired_tests
+            and not self.jit
+            and producer.name == "CALL"
+            and producer.a == reg
+            and producer.c == 2
+            and prev.pc + 1 == op.pc
+            and op.semantic in COMPARE
+            and cfg.code[op.pc + 1].name == "JMP"
+            and (cfg.code[op.pc + 1].target or 0) > after
+            and self._reserved_across_tests(reg, after)
+        ):
+            return True
         if (
             op.semantic in COMPARE
             and producer.name in ("CALL", "GETTABLE", "GETI", "GETFIELD")
