@@ -86,6 +86,7 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 - [x] Confirm the private fields of a LuaJIT table before moving it to a local or upvalue, including a table at the end of a short circuit.
 - [x] Keep a LuaJIT method's open final argument intact when a later closure captures the same register.
 - [x] Preserve the native length operation for literal strings used inside Lua 5.4 and 5.5 method arguments.
+- [x] Keep the previous Lua 5.1 receiver available on the skipped path of a method call and preserve captured assignments that read their own destination.
 
 ## Completion criteria
 

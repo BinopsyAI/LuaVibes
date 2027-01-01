@@ -330,6 +330,25 @@ class Folder:
             return None
         first = self.first_upvalue_uses()
         if first.get(op.b) != op.pc:
+            code = self.ssa.cfg.code
+            if (
+                self.paired_tests
+                and not self.jit
+                and 0 <= prev.start < first.get(op.b, -1) <= prev.last
+                and prev.rhs[0].kind == "bin"
+                and prev.rhs[0].text in ("and", "or")
+                and (load := code[prev.start]).name == "GETUPVAL"
+                and load.a == op.a
+                and op.b < load.b
+                and first.get(load.b) == load.pc
+                and code[prev.start + 1].name == "TEST"
+                and code[prev.start + 1].a == op.a
+                and code[first[op.b]].name == "GETUPVAL"
+                and op.a in self.ssa.phis.get(op.pc, {})
+            ):
+                # A later operand of this same short circuit reads the
+                # destination. Its earlier capture number came from the LHS.
+                return True
             return None
         keys = [uv for uv, at in first.items() if prev.start <= at <= prev.last and uv != op.b]
         return op.b < min(keys) if keys else None
@@ -4549,6 +4568,15 @@ class Folder:
                 and (
                     (not self.jit and self._upvalue_write_order(tmp, op) is True)
                     or (self.jit is not None and self.reclaimed(op.a, op.pc + 1))
+                    or (
+                        self.jit is None
+                        and op.pc + 2 < len(self.ssa.cfg.code)
+                        and (reload := self.ssa.cfg.code[op.pc + 1]).name == "GETUPVAL"
+                        and (reload.a, reload.b) == (op.a, op.b)
+                        and (test := self.ssa.cfg.code[op.pc + 2]).name == "TEST"
+                        and test.a == op.a
+                        and self.ssa.cfg.owner[op.pc] == self.ssa.cfg.owner[test.pc]
+                    )
                 )
             )
             if (

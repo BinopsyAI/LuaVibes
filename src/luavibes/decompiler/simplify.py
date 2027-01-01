@@ -1616,6 +1616,39 @@ def _private_test_initializer(
     )
 
 
+def _prior_receiver(
+    initial: Statement, gate: Statement, fallback: Statement, reg: int, folder: Folder
+) -> bool:
+    """A bypassed method receiver still supplies the result at the join."""
+    if not folder.paired_tests or folder.jit or initial.start < 0:
+        return False
+    ssa = folder.ssa
+    code = ssa.cfg.code
+    join = fallback.last + 1
+    if (
+        initial.pc != initial.last
+        or code[initial.pc].name != "GETTABLE"
+        or gate.last != gate.pc + 1
+        or code[gate.last].target != join
+        or (phi := ssa.phis.get(join, {}).get(reg)) is None
+    ):
+        return False
+    for incoming in phi.incoming.values():
+        if (
+            incoming[1]
+            and ssa.lifetimes[incoming][0] < initial.start
+            and any(
+                pc < initial.start
+                and code[pc].name == "SELF"
+                and code[pc].b == reg < code[pc].a
+                and ssa.reads[pc].get(reg) == incoming
+                for pc in ssa.uses.get(incoming, ())
+            )
+        ):
+            return True
+    return False
+
+
 def _tested_local_update(gate: Statement, write: Statement, reg: int, folder: Folder) -> bool:
     """Recognize a lazy update that evaluates its copied operand above the local."""
     ssa = folder.ssa
@@ -1684,6 +1717,7 @@ def _group(
                 and result[-1].last + 1 == s.start
                 and (
                     initial.get(test.text, s.start) <= result[-1].start
+                    or _prior_receiver(result[-1], s, write, test.reg, folder)
                     or _tested_local_update(s, write, test.reg, folder)
                     or (
                         result[-1].rhs[0].kind == "bin"

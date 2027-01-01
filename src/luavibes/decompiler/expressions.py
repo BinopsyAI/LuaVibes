@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import replace
 
-from ..opcodes.tables import BINARY, MM, UNARY
+from ..opcodes.tables import BINARY, COMPARE, MM, UNARY
 from .assignments import assignments
 from .ast import Expr, Statement, invert
 from .fold import Folder, _before, _key, _record_minimum, _single_value, _table_sizes
@@ -1030,7 +1030,7 @@ def _tested_comparison(folder: Folder, out: list[Statement], stmt: Statement) ->
     """Rejoin a private comparison or short circuit before an equality test."""
     if (
         stmt.kind != "if"
-        or stmt.pc != stmt.start
+        or not 0 <= stmt.start <= stmt.pc
         or stmt.last != stmt.pc + 1
         or not out
         or not _binding(out[-1])
@@ -1044,7 +1044,28 @@ def _tested_comparison(folder: Folder, out: list[Statement], stmt: Statement) ->
     ref, other = stmt.rhs[0].args
     part = out[-1]
     value = part.rhs[0]
-    if other.kind == "reg":
+    if stmt.pc != stmt.start:
+        code = folder.ssa.cfg.code
+        # The right operand was a single upvalue read above the
+        # short-circuit result. The guard then reclaims both slots.
+        if (
+            not folder.paired_tests
+            or folder.jit
+            or stmt.pc != stmt.start + 1
+            or ref.kind != "reg"
+            or other.kind != "name"
+            or code[stmt.start].name != "GETUPVAL"
+            or code[stmt.start].a != ref.reg + 1
+            or code[stmt.pc].name != "EQ"
+            or code[stmt.pc].b != ref.reg
+            or code[stmt.pc].c != ref.reg + 1
+            or code[stmt.last].name != "JMP"
+            or folder.ssa.cfg.owner[stmt.start] != folder.ssa.cfg.owner[stmt.pc]
+            or (version := folder.ssa.writes[stmt.start].get(ref.reg + 1)) is None
+            or folder.ssa.uses.get(version) != [stmt.pc]
+        ):
+            return
+    elif other.kind == "reg":
         # The second compare may use a lower, stable local instead
         # of a Boolean literal. Keep the native operand order.
         if ref.reg != part.lhs[0].reg:
@@ -1428,6 +1449,20 @@ def _index_store_slot_reused(folder: Folder, reg: int, pc: int) -> bool:
         load, update, put = code[pc : pc + 3]
         if (
             (load.name, load.a) == ("GETUPVAL", reg)
+            and (update.name, update.a, update.b) == ("LEN", reg, reg)
+            and put.semantic in COMPARE
+            and code[pc + 3].name == "JMP"
+            and cfg.owner[pc] == cfg.owner[put.pc]
+            and (tab := ssa.writes[pc].get(reg)) is not None
+            and (length := ssa.writes[update.pc].get(reg)) is not None
+            and ssa.uses.get(tab) == [update.pc]
+            and ssa.uses.get(length) == [put.pc]
+        ):
+            # The guard both loads a table and computes its length in
+            # the old receiver slot, with no surviving local or key.
+            return True
+        if (
+            (load.name, load.a) == ("GETUPVAL", reg)
             and update.semantic in BINARY
             and update.a == update.b == reg
             and update.c >= update.rk_base
@@ -1443,6 +1478,18 @@ def _index_store_slot_reused(folder: Folder, reg: int, pc: int) -> bool:
                 return code[pc].b != 0 and all(r < reg for r in ssa.reads[pc])
             if pc in folder.targets:
                 return False
+            if (
+                pc + 2 < len(code)
+                and code[pc].name in ("LOADBOOL", "LOADK")
+                and code[pc].a == reg
+                and (code[pc + 1].name, code[pc + 1].a) == ("SETUPVAL", reg)
+                and code[pc + 2].name == "RETURN"
+                and code[pc + 2].b == 1
+                and cfg.owner[put.pc] == cfg.owner[pc + 1]
+                and (slot := ssa.writes[pc].get(reg)) is not None
+                and ssa.uses.get(slot) == [pc + 1]
+            ):
+                return True
 
     load = code[pc]
     if load.name not in ("GETUPVAL", "GETGLOBAL") or load.a != reg or reg not in ssa.writes[pc]:
