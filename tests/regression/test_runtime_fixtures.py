@@ -46,10 +46,43 @@ def test_named_values_follow_captures_before_invocations() -> None:
         packet("S", b"x", row["args"], fixtures=f)
 
 
+def test_mock_order_preserves_skips_references_and_empty_tuples() -> None:
+    (row,) = read_vectors(
+        b'[{"args":[{}],"mock_results":[null,[],[{"$ref":1},null]],"random_seed":0}]'
+    )
+    assert row["mock_results"] == (None, Returns(()), Returns((TableRef(1), None)))
+    assert packet(
+        "T",
+        b"x",
+        row["args"],
+        libraries=True,
+        substitutes="one",
+        mock_results=row["mock_results"],
+        random_seed=0,
+    ).endswith(b"D3\nP3\n-\n0\n2\nr1\nn\nJ0\n")
+    with pytest.raises(ValueError, match="substitute"):
+        packet("T", b"x", [], mock_results=(None,))
+    with pytest.raises(ValueError, match="libraries"):
+        packet("T", b"x", [], random_seed=1)
+    with pytest.raises(ValueError, match="64"):
+        packet("T", b"x", [], substitutes="one", mock_results=(None,) * 65)
+    with pytest.raises(ValueError, match="64"):
+        packet("T", b"x", [], substitutes="one", mock_results=(Returns((0,) * 65),))
+
+
 @pytest.mark.parametrize(
     "field",
     [
         b'"globals":[]',
+        b'"random_seed":null',
+        b'"random_seed":true',
+        b'"random_seed":-1',
+        b'"random_seed":65536',
+        b'"mock_results":null',
+        b'"mock_results":[]',
+        b'"mock_results":[1]',
+        b'"mock_results":{}',
+        b'"mock_results":[' + b",".join([b"null"] * 65) + b"]",
         b'"modules":null',
         b'"globals":{}',
         b'"globals":{"io":{}}',
@@ -84,6 +117,86 @@ def test_limit_fixture_count_and_wire_size() -> None:
 
 
 if os.environ.get("LUAVIBES_TEST_KVM") == "1":
+
+    @pytest.mark.parametrize(
+        "profile",
+        [
+            "lua51",
+            "lua52",
+            "lua53",
+            "lua54",
+            "lua55",
+            "lnum32",
+            "lnum32-float",
+            "luajit-fr1",
+            "luajit-v2.0",
+        ],
+    )
+    def test_guest_records_transitions_and_deterministic_draws(profile: str) -> None:
+        source = b"""
+local obj=require("example")
+local a,b,c=obj:get()
+assert(a==1 and b==false and c==nil)
+assert(obj.next()==4)
+assert(select("#",obj.next())==0)
+assert(obj:finish()==nil)
+assert(obj.next()==1)
+return 42
+"""
+        recipe = (Returns((1, False, None)), Returns((4,)), Returns(()), Returns((None,)))
+
+        def random(draws: int, seed: int) -> bytes:
+            return packet(
+                "T",
+                b"assert(math.randomseed==nil);" + b"math.random(1,100); " * draws + b"return 42",
+                [],
+                libraries=True,
+                random_seed=seed,
+            )
+
+        good, first, again, extra, none, unknown, other = run_guest(
+            profile,
+            [
+                packet("T", source, [], libraries=True, substitutes="one", mock_results=recipe),
+                random(1, 7),
+                random(1, 7),
+                random(2, 7),
+                packet("T", b"return math.random", [], libraries=True),
+                packet("T", b"return io", [], substitutes="one", mock_results=recipe),
+                packet(
+                    "T",
+                    b"local t=...;return t(), t()",
+                    [{"wrong": False}],
+                    substitutes="one",
+                    mock_results=recipe,
+                ),
+            ],
+        )
+        assert list(map(outcome, [good, first, again, extra, none, unknown, other])) == [
+            "ok",
+            "ok",
+            "ok",
+            "ok",
+            "ok",
+            "blocked",
+            "error",
+        ]
+        assert compare(first, again) == "behavior-match"
+        assert compare(first, extra) == "behavior-mismatch"
+        assert b"1:n" in none.output
+
+    def test_shared_mock_data_persists_in_every_call_and_trace() -> None:
+        lua = ARTIFACTS / "x86_64" / "5.4" / "luac"
+        text = b"local t=...;local v=service.next();v.n=math.random(4,7);return v==t and v.n"
+        raw, _ = execute([str(lua), "-s", "-o", "-", "-"], text)
+        pair = prepare(raw, "main", module=True)
+        plan = read_vectors(b'[{"args":[{}],"mock_results":[[{"$ref":1}]],"random_seed":11}]')
+        result = evaluate(pair, plan, samples=2, substitutes="object", libraries=True)
+        assert result["grade"] == "behavior-match"
+        assert (
+            result["vectors"][0]["mock_results"] == 1 and result["vectors"][0]["random_seed"] == 11
+        )
+        assert line_report(load(raw), "main", pair, plan, result)["trials"][0]["accepted"]
 
     @pytest.mark.parametrize(
         "profile",

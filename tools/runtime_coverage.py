@@ -82,6 +82,8 @@ def line_report(
                 substitutes=result.get("substitutes"),
                 invoke=item.get("invoke", ()),
                 fixtures=item.get("fixtures"),
+                mock_results=item.get("mock_results", ()),
+                random_seed=item.get("random_seed"),
                 wide=pair.capture_table,
             )
             if body is marked:

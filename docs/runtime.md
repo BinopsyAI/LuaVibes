@@ -135,6 +135,16 @@ This vector returns `4, "boxes", nil`. Repeated imports of a named module receiv
 
 Use up to 64 names per vector in total. Names start with an ASCII letter or underscore and contain at most 128 letters, digits, underscores, dots or hyphens. Guest built-ins and restricted names such as `io`, `os`, `debug`, `package` and `require` cannot be replaced. Fixtures use no host modules, services or files.
 
+When several calls to recorders need different return types, set `mock_results` on the vector. It takes up to 64 result arrays, each with at most 64 values. It requires an explicit `--substitutes` policy. The sequence advances on calls to synthetic proxy objects across the entire vector. Imports, field reads and explicit callbacks do not advance it.
+
+```json
+[{"args":[],"mock_results":[["item",null],[],null,[4]]}]
+```
+
+Here the first proxy call returns a string followed by nil. The second returns no values. The third uses the default policy, the fourth returns 4, and further calls use the default policy. Use `[null]` to return a single nil. Tables in these rows enter the reference order after named fixtures and before invocation arguments.
+
+To exercise a program that calls `math.random`, set `random_seed` to an integer from 0 to 65,535 and pass `--libraries`. The guest seeds its own generator once per vector and records each draw with its arguments. The program cannot reseed the guest. Streams can differ across interpreter versions. Omitting the seed leaves `math.random` unavailable.
+
 For a LuaJIT [sparse list or mixed record with an open tail](recovery.md#sparse-luajit-lists), pass `--jit-live-tables --libraries` to `check_runtime.py run`. The ordinary rendering must first pass strict reconstruction. The guest supplies `select` and `unpack` for list padding or `select` and `next` for record growth. Closed record replay needs no extra libraries. The `jit_live_tables` field identifies selection of the live rendering. Use `--dump-replay` to check a separately serialized version too.
 
 ## Calling returned and registered closures

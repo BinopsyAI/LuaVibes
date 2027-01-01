@@ -171,6 +171,7 @@ local function note(event, ...)
   if event_targets[events.n] then retain_event(row) end
 end
 local next_proxy=0
+local simulated, call_number, random_seed = nil, 0, nil
 local callback
 local function proxy()
   if next_proxy>=256 then error(unsupported,0) end
@@ -199,6 +200,11 @@ local function proxy()
     end,
     __call=function(_,...)
       note(id..".call",...)
+      if simulated then
+        call_number=call_number+1
+        local result=simulated[call_number]
+        if result then return unpack(result,1,result.n) end
+      end
       if not dependency or dependency==0 or dependency==9 then return nil end
       if dependency==1 then return false end
       if dependency==2 then return true end
@@ -341,6 +347,27 @@ if options then
     end
     extra=read("*l")
   end
+  if extra and extra:sub(1,1)=="P" then
+    local length=tonumber(assert(extra:match("^P(%d+)$")))
+    assert(dependency and mode~="C" and length>=1 and length<=64)
+    simulated={}
+    for i=1,length do
+      local spec=assert(read("*l"))
+      if spec~="-" then
+        local width=tonumber(assert(spec:match("^(%d+)$")))
+        assert(width<=64)
+        local values={n=width}
+        for j=1,width do values[j]=take(0) end
+        simulated[i]=values
+      end
+    end
+    extra=read("*l")
+  end
+  if extra and extra:sub(1,1)=="J" then
+    random_seed=tonumber(assert(extra:match("^J(%d+)$")))
+    assert(libraries and mode~="C" and random_seed<=65535)
+    extra=read("*l")
+  end
   if extra then
     local total=tonumber(assert(extra:match("^V(%d+)$")))
     assert(total>=1 and total<=15 and repeats==1 and mode~="C")
@@ -407,6 +434,14 @@ if libraries then
   allowed.string=subset(string, "byte char find format gmatch gsub len lower match rep reverse sub upper")
   allowed.table=subset(table,"concat insert maxn move pack remove sort unpack")
   allowed.bit=bit and subset(bit,"band bnot bor bxor lshift rshift arshift tobit rol ror bswap")
+  if random_seed then
+    math.randomseed(random_seed)
+    allowed.math.random=function(...)
+      local value=math.random(...)
+      note("random",value,...)
+      return value
+    end
+  end
   for _,name in ipairs({"math","string","table","bit"}) do
     if allowed[name] then watch(name,allowed[name]) end
   end

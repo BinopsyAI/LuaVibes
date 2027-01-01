@@ -265,6 +265,8 @@ def packet(
     substitutes: str | None = None,
     invoke: tuple[Invocation, ...] = (),
     fixtures: Fixtures | None = None,
+    mock_results: tuple[Returns | None, ...] = (),
+    random_seed: int | None = None,
 ) -> bytes:
     if (
         mode not in ("B", "S", "M", "T", "C", "R")
@@ -311,6 +313,30 @@ def packet(
             buf.extend(value(data, seen=seen))
             if len(buf) > MAX_PACKET:
                 raise ValueError("oversize fixture data")
+    if mock_results:
+        if substitutes is None or mode == "C" or len(mock_results) > 64:
+            raise ValueError("use up to 64 mock results with an explicit substitute policy")
+        buf.extend(f"P{len(mock_results)}\n".encode("ascii"))
+        for row in mock_results:
+            if row is None:
+                buf.extend(b"-\n")
+                continue
+            if not isinstance(row, Returns) or len(row.values) > 64:
+                raise ValueError("each mock result must have at most 64 values")
+            buf.extend(f"{len(row.values)}\n".encode("ascii"))
+            for v in row.values:
+                buf.extend(value(v, seen=seen))
+                if len(buf) > MAX_PACKET:
+                    raise ValueError("oversize mock result data")
+    if random_seed is not None:
+        if (
+            not libraries
+            or mode == "C"
+            or type(random_seed) is not int
+            or not 0 <= random_seed <= 65535
+        ):
+            raise ValueError("random_seed requires libraries and an integer from 0 to 65535")
+        buf.extend(f"J{random_seed}\n".encode("ascii"))
     if invoke:
         supplied = len(seen)
         buf.extend(f"V{len(invoke)}\n".encode("ascii"))
@@ -360,6 +386,8 @@ class Pair:
         substitutes: str | None = None,
         invoke: tuple[Invocation, ...] = (),
         fixtures: Fixtures | None = None,
+        mock_results: tuple[Returns | None, ...] = (),
+        random_seed: int | None = None,
     ) -> tuple[bytes, bytes]:
         if len(captures or []) != self.capture_count:
             raise ValueError("supply one synthetic value per upvalue")
@@ -378,6 +406,8 @@ class Pair:
                 substitutes=substitutes,
                 invoke=invoke,
                 fixtures=fixtures,
+                mock_results=mock_results,
+                random_seed=random_seed,
             )
 
         if self.module:

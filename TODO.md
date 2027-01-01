@@ -24,6 +24,7 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 - [x] Preserve evidence from completed calls when a later result cannot be serialized.
 - [x] Retain detached tables along a registered callback path and distinguish missed side effects, one-sided errors and incompatible return counts.
 - [x] Observe callbacks installed on caller-owned tables and support up to 15 invocations within the same total instruction budget.
+- [x] Exercise mixed proxy return types and seeded calls to the guest's random number generator.
 - [x] Recover closed recursive locals with sibling readers when the scope boundary can be verified.
 - [x] Rejoin private arithmetic operands in global assignments and nested Lua 5.1 records, including mixed list constructors with 16 fixed entries.
 - [x] Preserve a method result used as the receiver of a closure assignment when later LuaJIT closures still allocate above it.

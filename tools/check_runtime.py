@@ -172,6 +172,8 @@ def read_vectors(data: bytes) -> list[dict[str, Any]]:
             "invoke",
             "globals",
             "modules",
+            "mock_results",
+            "random_seed",
         }:
             raise ValueError("expected a list or a vector with args and optional test settings")
         args = item.get("args")
@@ -187,6 +189,20 @@ def read_vectors(data: bytes) -> list[dict[str, Any]]:
             if not isinstance(values, dict) or not isinstance(modules, dict):
                 raise ValueError("globals and modules must be objects")
             row["fixtures"] = Fixtures(tuple(values.items()), tuple(modules.items()))
+        if "mock_results" in item:
+            values = item["mock_results"]
+            if not isinstance(values, list) or not 1 <= len(values) <= 64:
+                raise ValueError("mock_results must be an array of 1 to 64 result tuples")
+            if any(v is not None and (not isinstance(v, list) or len(v) > 64) for v in values):
+                raise ValueError("each mock result must be null or an array of at most 64 values")
+            row["mock_results"] = tuple(
+                Returns(tuple(v)) if v is not None else None for v in values
+            )
+        if "random_seed" in item:
+            seed = item["random_seed"]
+            if type(seed) is not int or not 0 <= seed <= 65535:
+                raise ValueError("random_seed must be an integer from 0 to 65535")
+            row["random_seed"] = seed
         if "invoke" in item:
             steps = item["invoke"]
             if not isinstance(steps, list) or not 1 <= len(steps) <= MAX_INVOCATIONS or calls != 1:
@@ -309,6 +325,8 @@ def evaluate(
             substitutes=substitutes,
             invoke=row.get("invoke", ()),
             fixtures=row.get("fixtures"),
+            mock_results=row.get("mock_results", ()),
+            random_seed=row.get("random_seed"),
         )
         size += sum(map(len, item))
         if size > MAX_CASE_BYTES:
@@ -337,6 +355,10 @@ def evaluate(
                 record["fixtures"] = dict(
                     globals=len(fixtures.globals), modules=len(fixtures.modules)
                 )
+            if sequence := vectors[index].get("mock_results"):
+                record["mock_results"] = len(sequence)
+            if "random_seed" in vectors[index]:
+                record["random_seed"] = vectors[index]["random_seed"]
             results.append(record)
     totals = Counter(r["grade"] for r in results)
     grade = (
