@@ -219,7 +219,21 @@ class Lifter:
         # when another arm immediately reuses the captured slot.
         if (
             self.reset_slots
-            and (closed_mask or jumps_back or variant == "normalized")
+            and (
+                closed_mask
+                or jumps_back
+                or variant == "normalized"
+                or (
+                    version == "5.1"
+                    and infer_closed_captures
+                    and any(
+                        pc > 0
+                        and self.code[pc - 1].name == "RETURN"
+                        and ssa.cfg.owner[pc] not in ssa.cfg.idom
+                        for pc in self.reset_slots
+                    )
+                )
+            )
             and not p.locals
             and not self.compact
             and p.stack <= threshold

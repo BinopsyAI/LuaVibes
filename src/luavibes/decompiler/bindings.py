@@ -1130,10 +1130,23 @@ def closed_intervals(
                         break
                     checked_loops.add(end)
             elif cfg.owner[start] != cfg.owner[pc] and not through_test:
+                # A return closes its own bindings. The compiler can
+                # still emit an unreachable CLOSE at the lexical end
+                # of the arm. Require dominance of the live return.
+                boundary = end
+                if (
+                    physical_close
+                    and infer_closed_captures
+                    and end > pc
+                    and cfg.owner[end] not in cfg.idom
+                    and cfg.code[end - 1].name == "RETURN"
+                    and cfg.owner[end - 1] in cfg.idom
+                ):
+                    boundary = end - 1
                 if not (
                     physical_close
                     and cfg.dominates(cfg.owner[start], cfg.owner[pc])
-                    and cfg.dominates(cfg.owner[start], cfg.owner[end])
+                    and cfg.dominates(cfg.owner[start], cfg.owner[boundary])
                 ):
                     break
                 expanded = True

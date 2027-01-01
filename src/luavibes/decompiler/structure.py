@@ -185,6 +185,8 @@ class Structurer:
         self.rotated_while = rotated_while
         self.allocate = allocate
         self.unreachable = unreachable
+        self.empty_arm_runs: dict[int, tuple[int, int]] = {}
+        self.next_empty_arm: dict[int, int] = {}
         self.flat = flat
         self.code = code
         self.starts = [s.start for s in flat]
@@ -503,7 +505,7 @@ class Structurer:
         )
 
     def _joined_tests(
-        self, start: int, hi: int, exit_loop: int | None
+        self, start: int, hi: int, follow: set[int], exit_loop: int | None
     ) -> tuple[int, Expr, int] | None:
         """Join a short-circuit graph with jumps to inner tests or over an empty arm."""
         if not self.preserve_branches:
@@ -530,7 +532,7 @@ class Structurer:
             self.edges[j] == stop for j in range(start, stop - 1)
         )
         if taken <= stop or (taken > hi and not loop_exit):
-            return None
+            return self._joined_test_arms(start, stop, hi, follow, exit_loop)
         # A short-circuit edge may skip the empty arm's jump altogether.
         # Route it through that jump only for the expression reduction.
         skip = None
@@ -549,7 +551,41 @@ class Structurer:
             # release to a different jump. Keep its original test group.
             return None
         expr = self._test_chain(start, stop, taken, skip)
-        return (stop - 1, expr, taken) if expr else None
+        if expr is None:
+            return self._joined_test_arms(start, stop, hi, follow, exit_loop)
+        if skip is None and (split := self._split_empty_arm_prefix(start, stop, taken)):
+            return split
+        return stop - 1, expr, taken
+
+    def _joined_test_arms(
+        self, start: int, stop: int, hi: int, follow: set[int], exit_loop: int | None
+    ) -> tuple[int, Expr, int] | None:
+        """End a Lua 5.1 condition before an arm that begins with another test."""
+        if self.native_pcs or self.code[self.flat[start].pc].version != "5.1":
+            return None
+        for near in range(stop - 1, start + 2, -1):
+            far = self.edges[near - 1]
+            if (
+                not near + 1 < far < hi
+                or far == exit_loop
+                or not any(start <= src < near for src in self.incoming.get(near, ()))
+                or not self._plain_jump(far - 1)
+            ):
+                continue
+            join = self.edges[far - 1]
+            if not far < join <= hi or (join == hi and join not in follow):
+                continue
+            # A shared branch may enter the first instruction of either
+            # arm. An entry into the middle cannot become a lexical arm.
+            expr = self._test_chain(start, near, far)
+            if (
+                expr is not None
+                and self._closed(start + 1, near, start)
+                and self._closed(near, far, start, near - 1)
+                and self._closed(far, join, start, near - 1)
+            ):
+                return near - 1, expr, far
+        return None
 
     def _repeat_tests(self, head: int, tail: int) -> tuple[int, Expr] | None:
         """A post-test may exit early or return directly to the loop header."""
@@ -672,6 +708,22 @@ class Structurer:
         )
         return loop, post
 
+    def _split_empty_arm_prefix(
+        self, start: int, stop: int, taken: int
+    ) -> tuple[int, Expr, int] | None:
+        """Keep a conjunction boundary without breaking a disjunction's edges."""
+        target = self.flat[stop - 1].dest
+        if target is None or target - self._empty_arm_run(target)[0] <= 1:
+            return None
+        for split in range(stop - 1, start, -1):
+            if any(
+                self.edges[at] > split and self.edges[at] != taken for at in range(start, split)
+            ):
+                continue
+            if (prefix := self._test_chain(start, split, taken)) is not None:
+                return split - 1, prefix, taken
+        return None
+
     def _mixed_tests(
         self, first: int, cond: Expr, dest: int, hi: int
     ) -> tuple[int, Expr, int] | None:
@@ -691,6 +743,10 @@ class Structurer:
                 or self.edges[pos] not in (stop, taken)
             ):
                 return None
+        if cond is self.flat[first].rhs[0] and (
+            split := self._split_empty_arm_prefix(first, stop, taken)
+        ):
+            return split if split[0] > first else None
         value = self.flat[stop - 1].rhs[0]
         for pos in range(stop - 2, first - 1, -1):
             left, edge = (cond, dest) if pos == first else (self.flat[pos].rhs[0], self.edges[pos])
@@ -1059,6 +1115,75 @@ class Structurer:
             for op in (self.code[a.pc], self.code[b.pc])
         )
 
+    def _empty_arm_run(self, join: int) -> tuple[int, int]:
+        """Find the plain jumps immediately before a Lua 5.1 continuation."""
+        if (
+            not self.preserve_branches
+            or self.jump_bases is not None
+            or not 0 < join < len(self.code)
+            or self.code[join].version != "5.1"
+        ):
+            return join, join
+        if join in self.empty_arm_runs:
+            return self.empty_arm_runs[join]
+        first = join
+        while first > 0:
+            pc = first - 1
+            if self.code[pc].name != "JMP" or self.code[pc].target != join:
+                break
+            if pc not in self.unreachable:
+                # A live first skip is valid when no branch enters it.
+                at = bisect_left(self.starts, pc)
+                if (
+                    first == join
+                    or at == len(self.flat)
+                    or self.flat[at].pc != pc
+                    or not self._plain_jump(at)
+                ):
+                    break
+                first -= 1
+                break
+            first -= 1
+        anchor = first - 1
+        while anchor >= 0 and anchor in self.unreachable and self.code[anchor].name == "CLOSE":
+            # The then arm can still emit its lexical CLOSE after a return.
+            anchor -= 1
+        if anchor < 0 or (
+            self.code[anchor].name != "RETURN"
+            and not (join - first > 1 and first not in self.unreachable)
+        ):
+            anchor = first = join
+        self.empty_arm_runs[join] = first, anchor
+        return first, anchor
+
+    def _empty_loop_arms(self, latch: int, head: int) -> range:
+        """Count dead arm skips before a threaded Lua 5.1 while back edge."""
+        if (
+            not self.preserve_branches
+            or self.jump_bases is not None
+            or not 0 <= latch < len(self.flat)
+        ):
+            return range(0)
+        tail = self.flat[latch]
+        first = tail.pc
+        if (
+            tail.kind != "jump"
+            or tail.body
+            or not 0 <= head < first < len(self.code)
+            or tail.dest != head
+            or self.code[first].version != "5.1"
+            or self.code[first - 1].name != "RETURN"
+        ):
+            return range(0)
+        stop = first
+        while stop in self.unreachable and (self.code[stop].name, self.code[stop].target) == (
+            "JMP",
+            head,
+        ):
+            stop += 1
+        # The last jump is emitted by the while loop itself.
+        return range(first, stop - 1)
+
     def _omitted_skip(self, last: Statement, condition_end: int) -> bool:
         """Find a skipped empty arm before a return or a threaded continuation."""
         pc = last.last + 1
@@ -1270,7 +1395,7 @@ class Structurer:
                     continue
                 cond = s.rhs[0]
                 at = i
-                tests = self._joined_tests(i, hi, exit_loop)
+                tests = self._joined_tests(i, hi, follow, exit_loop)
                 if tests:
                     i, cond, dest = tests
                 # Collapse adjacent short-circuit tests only if the second test
@@ -1288,6 +1413,18 @@ class Structurer:
                     next_dest = self.edges[i + 1]
                     other = self.flat[i + 1].rhs[0]
                     if next_dest == dest:
+                        # Distinct empty arms require distinct source ifs,
+                        # even when the adjacent tests share a continuation.
+                        target = self.flat[i + 1].dest
+                        if target is not None and (
+                            target - self._empty_arm_run(target)[0] > 1
+                            or (
+                                dest == hi
+                                and exit_loop == hi + 1
+                                and len(self._empty_loop_arms(hi, target)) > 1
+                            )
+                        ):
+                            break
                         cond = Expr("bin", "or", (cond, other))
                     elif (
                         exit_loop is not None
@@ -1391,6 +1528,17 @@ class Structurer:
                         out = join = hi - 1
                     elif end < hi and hi in follow and self._threaded_break(end - 1, hi, exit_loop):
                         out = join = hi
+                    native_join = self.code[condition_end].target
+                    boundary = -1 if native_join is None else native_join
+                    run, anchor = self._empty_arm_run(boundary)
+                    loop_arms = (
+                        self._empty_loop_arms(hi, boundary)
+                        if end == dest == hi and exit_loop == hi + 1
+                        else range(0)
+                    )
+                    if loop_arms:
+                        run, boundary = loop_arms.start, loop_arms.stop
+                        anchor = run - 1
                     explicit = False
                     if (
                         end > i + 1
@@ -1420,6 +1568,20 @@ class Structurer:
                             yes = [Statement("empty", last.pc)]
                         explicit = self._explicit_boolean(yes, no, end - 1, s.pc, condition_end)
                         end = join
+                    elif (
+                        not s.body
+                        and run < boundary
+                        and (loop_arms or end == bisect_left(self.starts, boundary))
+                        and anchor <= last.last < boundary
+                    ):
+                        yes = self._body(i + 1, end, {dest}, exit_loop)
+                        owned = self.next_empty_arm.get(run, run)
+                        if owned < boundary:
+                            no = [Statement("empty", owned)]
+                            self.next_empty_arm[run] = owned + 1
+                            explicit = True
+                        else:
+                            no = []
                     elif (
                         not s.body
                         and out == end

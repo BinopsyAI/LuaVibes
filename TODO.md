@@ -104,6 +104,11 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 - [x] Use the first access after an iterator exits to distinguish a recursive closure from a read of the old generator.
 - [x] Distinguish an explicit fallback call copied into a local from a short-circuit initializer. Recheck the argument order when a later closure reuses a slot.
 - [x] Try bounded literal orders when a historical LuaJIT writer omitted field reservations, keeping dynamic writes in their recorded order.
+- [x] Treat loop registers as private arguments only after earlier captures have closed. Check both open and fixed argument lists.
+- [x] Follow Lua 5.1 jumps to separate a compound condition from a nested test that starts the next arm.
+- [x] Keep the body of a literal false guard available for inspection while distinguishing a scratch slot from a saved flag.
+- [x] Count the empty arms recorded by jumps after a return, including returns followed by an unreachable close.
+- [x] Keep the native closure at the end of a returning branch inside its own lexical scope, even when the next expression reuses the register.
 
 ## Completion criteria
 

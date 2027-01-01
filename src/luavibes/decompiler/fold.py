@@ -654,6 +654,37 @@ class Folder:
             and reg not in self.ssa.reads[pc + 2]
         )
 
+    def _literal_testset_arm(self, reg: int, branch: Statement) -> bool:
+        """Prove a false literal relinquishes its slot to a TESTSET arm."""
+        code = self.ssa.cfg.code
+        start = branch.last + 1
+        if (
+            not self.paired_tests
+            or code[branch.pc].name != "TEST"
+            or code[branch.pc].a != reg
+            or code[branch.pc].c != 0
+            or branch.last != branch.pc + 1
+            or branch.dest is None
+            or code[branch.last].target != branch.dest
+            or not self._testset_reclaims(reg, start)
+            or (join := code[start + 1].target) is None
+            or not start + 2 < join <= branch.dest
+        ):
+            return False
+        if self.reclaimed(reg, branch.dest):
+            return True
+        # The intermediate lookup of a chained field occupies the first
+        # free slot. An assignment to a live flag would compute it above
+        # that flag, even if the final lookup could write the flag itself.
+        if join != start + 4:
+            return False
+        first, nested = code[start + 2 : join]
+        return (
+            first.name == nested.name == "GETTABLE"
+            and first.a == nested.a == nested.b == reg
+            and first.b < reg
+        )
+
     def reclaimed(
         self,
         reg: int,
@@ -1897,6 +1928,38 @@ class Folder:
             return False
         return self._field_order(prev, store) == "value"
 
+    def _closed_argument_names(self, sequence: Expr, pc: int) -> set[str]:
+        """Identify scratch reads in slots whose previous cells have been closed."""
+        if not self.visible or self.stack_version or self.delayed_method or pc < 0:
+            return set()
+        ssa = self.ssa
+        cfg = ssa.cfg
+        candidates: set[str] = set()
+        blocked: set[str] = set()
+        for node in sequence.walk():
+            if node.kind != "reg" or node.text not in self.captured:
+                continue
+            reg = node.reg
+            if (
+                reg >= 0
+                and pc < node.pc
+                and "[" not in node.text
+                and reg in self.first_capture
+                and (value := ssa.reads[node.pc].get(reg)) is not None
+                and value[1]
+                and self.first_capture[reg] < (start := ssa.lifetimes[value][0]) <= pc
+                and ssa.writes[start].get(reg) == value
+                and cfg.owner[start] == cfg.owner[pc] == cfg.owner[node.pc]
+                and not (self.visible[start] | self.visible[pc] | self.visible[node.pc])
+                & (1 << reg)
+            ):
+                candidates.add(node.text)
+            else:
+                # The evaluation-order check works by spelling. Every
+                # occurrence must refer to a private value in this block.
+                blocked.add(node.text)
+        return candidates - blocked
+
     def _fold(self, prev: Statement, s: Statement) -> bool:
         if prev.kind == "self" and s.rhs:
             return self._method(prev, s)
@@ -1919,6 +1982,7 @@ class Folder:
                     and a.reg == b.reg
                     and (
                         a.text not in self.captured
+                        or self._private_iterator_result(prev, s, a.reg)
                         or (
                             self.register_windows
                             and s.dest is not None
@@ -2104,7 +2168,7 @@ class Folder:
                 # An earlier predicate can jump to the alternative of
                 # a larger operand-valued expression in this same slot.
                 and target.pc + 2 not in self.targets
-                and self.reclaimed(reg, target.pc + 2)
+                and (self.reclaimed(reg, target.pc + 2) or self._literal_testset_arm(reg, s))
             )
             # Folding a constant across a test or into a constant-only
             # operation lets the next compiler delete that entire operation.
@@ -2327,6 +2391,7 @@ class Folder:
                     for node in sequence.walk()
                     if node.kind == "reg" and s.last < self.first_capture.get(node.reg, 0)
                 }
+                early.update(self._closed_argument_names(sequence, prev.pc))
                 if not early or not _before(sequence, target, self.captured - early, False):
                     return False
         if len(prev.lhs) == 1 and value.expand:
@@ -5402,6 +5467,35 @@ class Folder:
         stmt.start = init.start
         del self.output[-2:]
         return True
+
+    def _private_iterator_result(self, prev: Statement, loop: Statement, reg: int) -> bool:
+        """A later capture can reuse a consumed generic-for control slot."""
+        ssa = self.ssa
+        code = ssa.cfg.code
+        latch = loop.dest
+        if (
+            latch is None
+            or not 0 <= prev.pc == prev.last == loop.pc - 1
+            or not loop.pc < latch < len(code) - 1
+            or reg < 0
+            or self.stack_version
+            or self.delayed_method
+            or not self.visible
+            or code[latch].name != "TFORCALL"
+            or code[latch + 1].name != "TFORLOOP"
+            or (call := code[prev.pc]).name != "CALL"
+            or call.a != code[latch].a
+            or call.c != len(loop.rhs) + 1
+            or (self.visible[prev.pc] | self.visible[loop.pc] | self.visible[latch + 1])
+            & (1 << reg)
+            or (value := ssa.writes[prev.pc].get(reg)) is None
+            or value in self.local_starts
+        ):
+            return False
+        # 5.5 reuses the fourth incoming slot for the first loop
+        # variable. Only the input to TFORPREP can belong to the
+        # initializer, even when the body captures this variable.
+        return ssa.uses.get(value) in ([loop.pc], [latch])
 
     def _iterator_self_capture(self, latch: int, reg: int) -> int | None:
         """A recursive closure at a loop exit captures its new value."""
