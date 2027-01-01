@@ -265,6 +265,8 @@ python tools/check_runtime.py run example.luac --module --inputs cases.json \
 
 The top-level grade covers the ordinary source. `dump_replay` covers its recompiled dump. `live_tables` reports the alternate source digest and, when the text differs, its own observations and grade. If `distinct` is false, the runner skips the duplicate test. A mismatch in any completed comparison still yields exit status 1. For a source listing or line events from the alternate rendering alone, choose `--jit-live-tables` in place of `--compare-live-tables`.
 
+The checker compares the actual source text in both modes. A historical LuaJIT dump can omit reservations for fields filled at runtime. In that case the live rendering can keep those writes separate even when the compact source has no table diagnostic. The alternate rendering can therefore have a different instruction layout or need extra locals. Use its own source map for line events.
+
 When all runs succeed and the only difference is a permutation of identical recorded events, the vector can include `event_order_only`. It lists each affected call, its cumulative event count and the number of positions that varied across the observations. Repeated events count separately. This diagnostic preserves the order-sensitive grade and never prints the event arguments. It skips invocations selected by event number, which can retain additional argument rows.
 
 ## Calling returned and registered closures

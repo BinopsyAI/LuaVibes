@@ -618,21 +618,12 @@ def prepare(
         use_patterns=use_patterns,
         capture_layout=capture_layout,
     )
-    # Default output must already pass strict recovery. The live variant
-    # can use standard guest functions to reproduce an open table tail.
-    live = jit_live_tables and any(
-        d.code
-        in (
-            "template-iteration",
-            "template-nesting",
-            "jit-open-holes",
-            "jit-record-order",
-            "jit-record-tail",
-        )
-        for d in r.diagnostics
-    )
-    if live:
-        r = reconstruct(
+    # A historical writer can omit dynamic reservations. Live mode may
+    # restore separate writes even without a diagnostic on the compact
+    # source. Compare the requested rendering itself.
+    live = False
+    if jit_live_tables and c.is_jit:
+        alternate = reconstruct(
             c,
             function=None if module else path,
             source_map=False,
@@ -641,9 +632,12 @@ def prepare(
             jit_live_tables=True,
             capture_layout=capture_layout,
         )
-        for issue in r.diagnostics:
+        for issue in alternate.diagnostics:
             if issue.severity == "warning" and issue.code != "jit-live-helper":
                 raise LuaError(str(issue))
+        if alternate.source != r.source:
+            live = True
+            r = alternate
     count = 0 if module else len(p.upvalues)
     if (not r.capture_table and len(r.captures) != count) or (r.capture_table and not count):
         raise LuaError("capture layout differs from the selected prototype")

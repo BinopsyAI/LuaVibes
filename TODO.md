@@ -161,6 +161,7 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 - [x] Follow assignments through conditional receivers, captures and Lua 5.2 or 5.3 numeric upvalue keys when suggesting arguments.
 - [x] Preserve mixed numeric and computed table fields, including a dynamic key that replaces an earlier signed or fractional key.
 - [x] Preserve LuaJIT array borders for conditional list arguments and return values when later elements can be nil. Compare the loaded dump with direct source execution.
+- [x] Compare the requested live-table source even when a historical LuaJIT writer omitted field reservations and the compact source emitted no table diagnostic.
 
 ## Completion criteria
 
