@@ -1931,10 +1931,34 @@ class Folder:
                     saved or prev, receiver.reg, receiver
                 ):
                     return False
-                if not self.delayed_method and not _before(
-                    Expr("list", args=s.rhs), call, self.captured, self.delayed_method
-                ):
-                    return False
+                sequence = Expr("list", args=s.rhs)
+                if not self.delayed_method and not _before(sequence, call, self.captured, False):
+                    cfg = self.ssa.cfg
+                    lookup = cfg.code[prev.pc]
+                    if (
+                        self.stack_version
+                        or self.jit
+                        or lookup.name != "SELF"
+                        or lookup.version != "5.1"
+                        or not call.expand
+                        or not prev.pc < call.pc == s.pc - 1
+                        or cfg.code[call.pc].name != "CALL"
+                        or cfg.code[call.pc].c != 0
+                        or cfg.code[s.pc].name not in ("CALL", "TAILCALL")
+                        or cfg.code[s.pc].b != 0
+                        or cfg.owner[prev.pc] != cfg.owner[s.last]
+                    ):
+                        return False
+                    # The enclosing call's saved slots can be reused for later
+                    # captures. Ignore those names only until their first capture
+                    # and leave the ordinary evaluation-order checks in place.
+                    live = {
+                        node.text
+                        for node in sequence.walk()
+                        if node.kind == "reg" and s.last >= self.first_capture.get(node.reg, 0)
+                    }
+                    if not _before(sequence, call, self.captured & live, False):
+                        return False
                 field = prev.rhs[0]
                 if field.kind == "index" and not field.text and field.args[1].kind == "literal":
                     key = field.args[1].text

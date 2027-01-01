@@ -1085,6 +1085,43 @@ def _explicit_fallback(stmt: Statement, folder: Folder) -> Statement:
     return replace(stmt, rhs=(replace(value, args=(literal_arm, ref)),))
 
 
+def _private_test_initializer(
+    producer: Statement, gate: Statement, fallback: Statement, ref: Expr, folder: Folder
+) -> bool:
+    """The two arms initialize a slot before any closure can observe it."""
+    if (
+        not folder.paired_tests
+        or folder.jit
+        or producer.rhs[0].kind not in ("call", "method")
+        or not 0 <= producer.pc <= producer.last == gate.start - 1
+        or gate.last != gate.pc + 1
+        or fallback.start != gate.last + 1
+        or folder.observed(ref, fallback.last)
+    ):
+        return False
+    ssa = folder.ssa
+    cfg = ssa.cfg
+    call, test, jump = (cfg.code[pc] for pc in (producer.pc, gate.pc, gate.last))
+    join = fallback.last + 1
+    reg = ref.reg
+    phi = ssa.phis.get(join, {}).get(reg)
+    previous = ssa.writes[producer.pc].get(reg)
+    alternate = ssa.writes[fallback.pc].get(reg)
+    return (
+        (call.name, call.a, call.c) == ("CALL", reg, 2)
+        and (test.name, test.a) == ("TEST", reg)
+        and jump.name == "JMP"
+        and jump.target == join
+        and not any(pc in folder.targets for pc in range(producer.start + 1, join))
+        and previous is not None
+        and alternate is not None
+        and ssa.reads[gate.pc].get(reg) == previous
+        and phi is not None
+        and phi.incoming == {cfg.owner[gate.last]: previous, cfg.owner[fallback.last]: alternate}
+        and ssa.private_join(phi, producer.start, join)
+    )
+
+
 def _group(
     items: list[Statement],
     folder: Folder,
@@ -1129,6 +1166,7 @@ def _group(
                     or (
                         test.reg in folder.immutable_slots and not folder.observed(test, write.last)
                     )
+                    or (assigned and _private_test_initializer(result[-1], s, write, test, folder))
                 )
                 and _same(write.lhs[0], test)
                 and not _reads(write.rhs[0], test)

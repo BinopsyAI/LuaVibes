@@ -31,6 +31,7 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 - [x] Restore comparison assignments into an existing local before a Lua 5.1 return.
 - [x] Rejoin temporary concatenation operands in existing table fields while retaining the receiver's evaluation order.
 - [x] Track a reclaimed logical operand past a lower-slot LuaJIT table allocation.
+- [x] Reconstruct call fallbacks before a later capture and nested method calls with an open argument tail.
 
 ## Completion criteria
 
