@@ -106,6 +106,10 @@ A recursive local and its sibling readers can also share a single closed binding
 
 A short-circuit expression can also supply an operand to an arithmetic expression, as in `result = (enabled and f(1) or f(2)) + 3`. The emitter checks the operation immediately before the store and the uses of the temporary before merging the expressions. A local that must survive a later read or capture stays separate.
 
+For a concatenated field value, the same table name can occur on both sides of a write. The receiver may have been saved before a call that changes the global binding. LuaVibes can rejoin a conditional operand inside the concatenation while keeping that earlier receiver separate.
+
+LuaJIT can reuse a temporary after assigning a new table to a lower register. Conversely, two consecutive closure stores can show that the first receiver still occupies a local slot. The emitter checks which register the next closure uses and which table receives it before deciding whether to keep a local.
+
 Lua treats `_` as an ordinary variable. If a debug table identifies several unused results of the same call or vararg assignment as `_`, LuaVibes can preserve their spelling. When one of those values is read, written or captured, separate names protect the binding. A missing result still occupies its original position.
 
 One register can hold several locals at different times. The decompiler can give a captured value its own local if all paths preserve that binding. In a `for` loop, the loop header and closing instructions can show that each iteration has its own binding. Two callbacks created in the same iteration can then share changes to that local while callbacks from earlier iterations retain their own values.

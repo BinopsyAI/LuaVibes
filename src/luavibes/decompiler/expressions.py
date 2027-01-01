@@ -205,7 +205,7 @@ def _operands(
             and value.kind in ("name", "index", "field", "call", "method")
             and (
                 (stmt.pc + 2 <= stmt.last and folder.reclaimed(reg, stmt.pc + 2))
-                or folder.reclaimed(reg, stmt.last + 1)
+                or folder.reclaimed(reg, stmt.last + 1, lower_tables=folder.jit is not None)
             )
         )
         if ref is not None and ref.pc >= 0:
@@ -681,6 +681,28 @@ def _field_expression(folder: Folder, out: list[Statement], store: Statement) ->
             return False
     at = _allocation(folder, out, base, store.pc)
     if at is None:
+        if (
+            left.kind == "field"
+            and store.rhs[0].kind == "concat"
+            and store.pc > 0
+            and base.reg == op.a < op.c
+            and (not op.k if op.modern else op.c < op.rk_base)
+        ):
+            # The compiler concatenated in place in the RHS scratch range.
+            # Keep the receiver bound before any conditional computations.
+            code = folder.ssa.cfg.code
+            producer = code[store.pc - 1]
+            if (
+                producer.name != "CONCAT"
+                or producer.a != op.c
+                or (not op.modern and producer.b != op.c)
+                or op.c not in folder.ssa.writes[producer.pc]
+                or folder.ssa.reads[store.pc].get(op.c) != folder.ssa.writes[producer.pc][op.c]
+            ):
+                return False
+            part = replace(store, lhs=(base,))
+            _operands(folder, out, part, minimum=op.c)
+            store.start, store.rhs = part.start, part.rhs
         return False
     init = out[at]
     start = init.pc

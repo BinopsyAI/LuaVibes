@@ -419,7 +419,7 @@ class Folder:
             )
         return self.reclaimed(target.reg, after)
 
-    def reclaimed(self, reg: int, pc: int) -> bool:
+    def reclaimed(self, reg: int, pc: int, *, lower_tables: bool = False) -> bool:
         """Does the next expression start at this slot, even after lower-slot work?"""
         cfg = self.ssa.cfg
         start = pc
@@ -441,6 +441,10 @@ class Folder:
                 and (cfg.code[pc + 1].target or 0) > pc + 1
             ):
                 pc += 2
+            elif lower_tables and op.name == "NEWTABLE":
+                # An allocation directly into a lower slot does not use
+                # the expression window tracked by this scan.
+                pc += 1
             elif op.name in ("SETUPVAL", "SETGLOBAL", "SETTABLE", "GETTABLE", "LOADK", "MOVE"):
                 pc += 1
             else:
@@ -519,6 +523,28 @@ class Folder:
                     for value in prev.rhs
                     for node in value.walk()
                 )
+            ):
+                return True
+            # Lua 5.1 can load the result below a temporary comparison
+            # operand when assigning to an existing local. Folding that
+            # operand into the expression hides its slot from the AST.
+            if (
+                self.paired_tests
+                and not self.jit
+                and prev.start < prev.pc == prev.last - 3
+                and code[prev.pc].name in COMPARE
+                and code[prev.pc + 1].name == "JMP"
+                and code[prev.pc + 1].target == right.pc
+                and (left.name, left.a, left.b, left.c) == ("LOADBOOL", reg, 0, 1)
+                and (right.name, right.a, right.b, right.c) == ("LOADBOOL", reg, 1, 0)
+                and self.ssa.cfg.owner[prev.start] == self.ssa.cfg.owner[prev.pc]
+                and not any(reg in self.ssa.writes[pc] for pc in range(prev.start, prev.pc))
+                and any(
+                    operand > reg and prev.start <= self.ssa.lifetimes[value][0] < prev.pc
+                    for operand, value in self.ssa.reads[prev.pc].items()
+                )
+                and (phi := self.ssa.phis.get(ret.pc, {}).get(reg)) is not None
+                and self.ssa.private_join(phi, prev.start, ret.pc)
             ):
                 return True
             # LuaJIT records the first free register on both jumps
@@ -743,6 +769,38 @@ class Folder:
                 # If all arms only update lower slots, the first
                 # allocation at the join still exposes the live local.
                 return True
+        if (
+            self.jit
+            and prev.rhs[0].kind == "method"
+            and producer.name == "CALL"
+            and producer.a == reg
+            and producer.c == 2
+            and op.name == "SETTABLE"
+            and op.a == reg
+            and op.b >= op.rk_base
+            and op.c == reg + 1
+            and first.name == "CLOSURE"
+            and first.a == op.c
+            and (closure := self.ssa.reads[op.pc].get(op.c)) is not None
+            and (closure_pc := self.ssa.lifetimes[closure][0]) >= 0
+            and cfg.code[closure_pc].name == "CLOSURE"
+            and self.jit.native_pcs[closure_pc] == self.jit.native_pcs[producer.pc] + 1
+            and self.jit.native_pcs[op.pc] == self.jit.native_pcs[closure_pc] + 1
+            and self.jit.native_pcs[first.pc] == self.jit.native_pcs[op.pc] + 1
+        ):
+            later = first.pc + 1 + len(self.jit.children[first.bx].upvalues)
+            if later < len(cfg.code) and cfg.owner[producer.pc] == cfg.owner[later]:
+                next_store = cfg.code[later]
+                if (
+                    next_store.name == "SETTABLE"
+                    and next_store.a < reg
+                    and next_store.b >= next_store.rk_base
+                    and next_store.c == first.a
+                    and self.jit.native_pcs[later] == self.jit.native_pcs[first.pc] + 1
+                ):
+                    # The closure uses the same scratch slot even when its
+                    # store targets an earlier table. The call result is a local.
+                    return True
         if self.jit:
             if op.semantic in COMPARE:
                 jump = self.jit.native_pcs[target.pc + 1]

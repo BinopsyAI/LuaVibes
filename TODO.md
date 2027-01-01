@@ -25,6 +25,10 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 - [x] Retain detached tables along a registered callback path and distinguish missed side effects, one-sided errors and incompatible return counts.
 - [x] Recover closed recursive locals with sibling readers when the scope boundary can be verified.
 - [x] Rejoin private arithmetic operands in global assignments and nested Lua 5.1 records, including mixed list constructors with 16 fixed entries.
+- [x] Preserve a method result used as the receiver of a closure assignment when later LuaJIT closures still allocate above it.
+- [x] Restore comparison assignments into an existing local before a Lua 5.1 return.
+- [x] Rejoin temporary concatenation operands in existing table fields while retaining the receiver's evaluation order.
+- [x] Track a reclaimed logical operand past a lower-slot LuaJIT table allocation.
 
 ## Completion criteria
 
