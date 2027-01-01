@@ -691,6 +691,8 @@ class Folder:
             base = self.jit.jit_jump_bases.get(self.jit.native_pcs[after + 1])
             if base is not None and base <= target.reg:
                 return True
+        if self.jit and op.name == "SETUPVAL" and self._jit_upvalue_comparison(prev, op, after):
+            return True
         if self.method_base(after) == target.reg and code[after].b < target.reg:
             return True
         if self.jit and code[after].name == "JMP" and (dest := code[after].target) is not None:
@@ -701,6 +703,32 @@ class Folder:
                 and self.jit.jit_jump_bases.get(self.jit.native_pcs[after]) == target.reg
             )
         return self.reclaimed(target.reg, after)
+
+    def _jit_upvalue_comparison(self, prev: Statement, store: Instruction, after: int) -> bool:
+        """Check whether a comparison jump releases the arithmetic result slot."""
+        assert self.jit is not None
+        cfg = self.ssa.cfg
+        code = cfg.code
+        reg = store.a
+        if (
+            prev.rhs[0].kind != "bin"
+            or code[prev.pc].semantic not in BINARY
+            or after + 1 >= len(code)
+            or code[after].semantic not in COMPARE
+            or cfg.owner[prev.start] != cfg.owner[after]
+            or code[after + 1].name != "JMP"
+            or (code[after + 1].target or 0) <= after + 1
+            or after + 1 in self.targets
+            or any(slot >= reg for slot in cfg.effects[after].reads)
+            or self.jit.jit_jump_bases.get(self.jit.native_pcs[after + 1]) != reg
+        ):
+            return False
+        # The jump base is the first free slot after a comparison of
+        # lower registers. Folding must also preserve upvalue numbering.
+        first = self.first_upvalue_uses()
+        return first.get(store.b, store.pc) < prev.start or not any(
+            uv < store.b and prev.start <= pc <= prev.last for uv, pc in first.items()
+        )
 
     def released_table_store_slot(self, store: Instruction, reg: int) -> bool:
         """Check the next frame boundary for a released constructor slot."""
@@ -1231,6 +1259,45 @@ class Folder:
             and all(r < reg for r in cfg.effects[pc].reads)
         )
 
+    def _jit_saved_guard_result(self, producer: Instruction, test: Instruction) -> bool:
+        """Check whether a LuaJIT early return keeps the tested call's local slot."""
+        jit = self.jit
+        code = self.ssa.cfg.code
+        reg = test.a
+        if (
+            jit is None
+            or (producer.name, producer.a, producer.c) != ("CALL", reg, 2)
+            or test.name != "TEST"
+            or producer.pc + 1 != test.pc
+            or test.pc + 3 >= len(code)
+        ):
+            return False
+        jump, early_return, following = code[test.pc + 1 : test.pc + 4]
+        if (
+            (jump.name, jump.target) != ("JMP", following.pc)
+            or (early_return.name, early_return.b) != ("RETURN", 1)
+            or early_return.pc in self.targets
+            or jit.jit_jump_bases.get(jit.native_pcs[jump.pc]) != reg + 1
+        ):
+            return False
+        # An inline negation releases the temporary before JMP. A positive
+        # test can record it in JMP.A, so look for a new window above it.
+        if test.c:
+            return True
+        if (base := self.method_base(following.pc)) is not None:
+            return base == reg + 1 and following.b < reg
+        # A constant upvalue write can lower to a synthetic load in a
+        # higher slot. Only a native allocation establishes the boundary.
+        return (
+            following.name in ("GETGLOBAL", "GETUPVAL", "GETTABLE", "LOADK", "NEWTABLE", "CLOSURE")
+            and following.a == reg + 1
+            and (
+                following.pc + 1 == len(code)
+                or jit.native_pcs[following.pc] != jit.native_pcs[following.pc + 1]
+            )
+            and all(slot < reg for slot in self.ssa.reads[following.pc])
+        )
+
     def _reserved_slot(self, prev: Statement, target: Expr, consumer: Statement) -> bool:
         """Check whether a single-use operand occupied a local below the expression."""
         cfg = self.ssa.cfg
@@ -1382,6 +1449,8 @@ class Folder:
                 uses = self.ssa.uses.get(allocation, []) if allocation else []
                 if uses and cfg.code[uses[-1]].name == "RETURN" and op.a not in self.first_capture:
                     return False
+            return True
+        if self._jit_saved_guard_result(producer, op):
             return True
         if op.name == "TEST" or op.semantic in COMPARE:
             after = target.pc + 2
@@ -5948,6 +6017,67 @@ class Folder:
         stmt.rhs = (replace(call, args=(*values, *call.args[width:])),)
         del output[-width:]
 
+    def _conditional_record_argument(
+        self, init: Statement, store: Statement, ref: Expr, call: Instruction
+    ) -> Statement | None:
+        """Match a private one-field TNEW with a lazy value in the next slot."""
+        assert self.jit is not None
+        if (
+            init.kind != "assign"
+            or init.local
+            or len(init.lhs) != 1
+            or len(init.rhs) != 1
+            or init.rhs[0].kind != "table"
+            or init.rhs[0].args
+            or not 0 <= init.start == init.pc == init.last == store.start - 1
+            or store.kind != "assign"
+            or len(store.lhs) != 1
+            or len(store.rhs) != 1
+            or not store.start < store.pc == store.last
+        ):
+            return None
+        left, value = store.lhs[0], store.rhs[0]
+        ssa = self.ssa
+        op = ssa.cfg.code[store.pc]
+        reg = ref.reg
+        hint = self.jit.jit_tables.get(init.pc)
+        if (
+            hint is None
+            or hint.capacity
+            or hint.hash_bits != 1
+            or init.pc in self.jit.templates
+            or op.name != "SETTABLE"
+            or op.a != reg
+            or not 0 <= op.b < call.a
+            or op.c != reg + 1
+            or left.kind != "index"
+            or left.args[0].kind != "reg"
+            or left.args[0].text != ref.text
+            or (left.args[0].reg, left.args[0].pc) != (reg, store.pc)
+            or left.args[1].kind != "reg"
+            or (left.args[1].reg, left.args[1].pc) != (op.b, store.pc)
+            or self.observed(left.args[1], store.pc)
+            or value.kind != "bin"
+            or value.text not in ("and", "or")
+            or any(node.kind == "reg" and node.reg >= call.a for node in value.walk())
+            or (phi := ssa.phis.get(store.pc, {}).get(op.c)) is None
+            or ssa.reads[store.pc].get(op.c) != phi.value
+            or ssa.uses.get(phi.value) != [store.pc]
+            or not ssa.private_join(phi, store.start, store.pc)
+            or (owner := ssa.writes[init.pc].get(reg)) is None
+            or ssa.reads[store.pc].get(reg) != owner
+            or ssa.reads[call.pc].get(reg) != owner
+            or ssa.uses.get(owner) != [store.pc, call.pc]
+            or (init.pc, store.pc) in self.guidance.retain
+            or (init.pc, store.pc) in self.retained_slots
+            or not self._private_fill(init.pc, store.pc, reg)
+        ):
+            return None
+        # Keep the original field write before later arguments that can
+        # call back into Lua or rebind an input.
+        pair = Expr("pair", args=(left.args[1], value), pc=store.pc, span=(store.start, store.pc))
+        return replace(init, rhs=(replace(init.rhs[0], args=(pair,)),), last=store.last)
+
     def _guarded_jit_method(
         self,
         output: list[Statement],
@@ -5964,11 +6094,12 @@ class Folder:
         if self.jit is None or not 0 <= stmt.start <= pc < len(cfg.code):
             return
         op = cfg.code[pc]
+        # The lifter also marks calls that discard every result as expandable.
         if (
             op.name != "CALL"
             or op.b != len(call.args)
             or op.c == 0
-            or call.expand
+            or (call.expand and not (op.c == 1 and stmt.kind == "call"))
             or (nested and stmt.start != pc and (not call.span or call.span[0] != stmt.start))
         ):
             return
@@ -5981,7 +6112,18 @@ class Folder:
             width += 1
         if not 3 <= width <= len(output):
             return
-        stop = len(output) - width + 2
+        stop = len(output)
+        parts: list[tuple[Statement, int | None]] = []
+        # An argument normally occupies one statement. A delayed record
+        # occupies two until the complete method window has been verified.
+        for i in range(width - 1, 1, -1):
+            part = output[stop - 1]
+            record = None
+            if i < len(call.args) - 1 and stop > i + 1:
+                record = self._conditional_record_argument(output[stop - 2], part, call.args[i], op)
+            parts.append((record, part.pc) if record else (part, None))
+            stop -= 2 if record else 1
+        parts.reverse()
         saved, lookup = output[stop - 2 : stop]
         receiver, callee = call.args[1], call.args[0]
         if (
@@ -5997,14 +6139,14 @@ class Folder:
                 for part, ref in ((saved, receiver), (lookup, callee))
             )
             or not 0 <= saved.start == saved.pc == saved.last == lookup.start - 1
-            or not lookup.pc == lookup.last == output[stop].start - 1
+            or not lookup.pc == lookup.last == parts[0][0].start - 1
         ):
             return
-        parts = output[stop:]
         values: list[Expr] = []
+        record_stores: list[tuple[int, int]] = []
         merged = False
-        for i, (part, ref) in enumerate(zip(parts, call.args[2:width], strict=True)):
-            after = parts[i + 1].start if i + 1 < len(parts) else stmt.start
+        for i, ((part, store_pc), ref) in enumerate(zip(parts, call.args[2:width], strict=True)):
+            after = parts[i + 1][0].start if i + 1 < len(parts) else stmt.start
             if (
                 part.kind != "assign"
                 or part.local
@@ -6031,7 +6173,12 @@ class Folder:
                 ):
                     return
                 merged = True
-            elif after in self.targets or not self._single_use(part, ref.reg, ref):
+            elif after in self.targets:
+                return
+            elif store_pc is not None:
+                merged = True
+                record_stores.append((store_pc, ref.reg))
+            elif not self._single_use(part, ref.reg, ref):
                 return
             values.append(_single_value(part))
         # Every intervening path must stay inside the argument window
@@ -6042,6 +6189,7 @@ class Folder:
         use = replace(stmt, rhs=(fused,), start=saved.start)
         if not self._saved_method(output, stop, use):
             return
+        self.consumed.update(record_stores)
         stmt.start, stmt.rhs = use.start, use.rhs
         del output[stop - 2 :]
         base = use.rhs[0].args[0]

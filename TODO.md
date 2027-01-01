@@ -147,6 +147,9 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 - [x] Recognize LuaJIT parallel fields cleared at the end of a block or copied to stable aliases. Preserve the order of stores and reads through mutable captures.
 - [x] Save multiple global field receivers before a shared call and retain a method result when a later closure needs the next slot.
 - [x] Distinguish fixed nil arguments inside a numeric loop from locals captured later in the same registers.
+- [x] Read LuaJIT jump frames to preserve saved call results, arithmetic upvalue updates and the order of comparisons with a conditional operand.
+- [x] Rebuild a conditional record passed between method arguments and check when each captured key or value is read.
+- [ ] Restore the lexical parent of a separately exported closure when its capture descriptors retain the original slot positions.
 
 ## Completion criteria
 

@@ -1516,10 +1516,40 @@ def _tested_comparison(folder: Folder, out: list[Statement], stmt: Statement) ->
         )
     ):
         return
-    ref, other = stmt.rhs[0].args
+    comparison = stmt.rhs[0]
+    ref, other = comparison.args
     part = out[-1]
     value = part.rhs[0]
-    if stmt.pc != stmt.start:
+    if stmt.pc != stmt.start and folder.jit:
+        # The conditional value is complete before the higher operand
+        # is read. A > or >= reverses the VM operands, but evaluating a
+        # captured name first could observe it before the guard's call.
+        ssa = folder.ssa
+        cfg = ssa.cfg
+        load, test = cfg.code[stmt.start], cfg.code[stmt.pc]
+        if ref.kind != "reg":
+            inverse = {"<": ">", "<=": ">=", ">": "<", ">=": "<="}
+            if comparison.text not in inverse:
+                return
+            ref, other = other, ref
+            comparison = replace(comparison, text=inverse[comparison.text], args=(ref, other))
+        if (
+            stmt.pc != stmt.start + 1
+            or ref.kind != "reg"
+            or ref.pc != stmt.pc
+            or (load.name, other.kind)
+            not in (("GETUPVAL", "name"), ("GETGLOBAL", "name"), ("LOADK", "literal"))
+            or load.a != ref.reg + 1
+            or test.name not in ("EQ", "LT", "LE")
+            or {test.b, test.c} != {ref.reg, load.a}
+            or cfg.code[stmt.last].name != "JMP"
+            or cfg.owner[stmt.start] != cfg.owner[stmt.pc]
+            or (slot := ssa.writes[stmt.start].get(load.a)) is None
+            or ssa.reads[stmt.pc].get(load.a) != slot
+            or ssa.uses.get(slot) != [stmt.pc]
+        ):
+            return
+    elif stmt.pc != stmt.start:
         code = folder.ssa.cfg.code
         # The right operand was a single upvalue read above the
         # short-circuit result. The guard then reclaims both slots.
@@ -1553,7 +1583,7 @@ def _tested_comparison(folder: Folder, out: list[Statement], stmt: Statement) ->
             or "[" in other.text
         ):
             return
-    elif other.kind != "literal" or other.text not in ("true", "false"):
+    elif other.kind != "literal" or (not folder.jit and other.text not in ("true", "false")):
         return
     if (
         value.kind != "bin"
@@ -1568,7 +1598,7 @@ def _tested_comparison(folder: Folder, out: list[Statement], stmt: Statement) ->
             return
     elif after >= len(folder.ssa.writes) or ref.reg not in folder.ssa.writes[after]:
         return
-    stmt.rhs = (stmt.rhs[0].substitute(ref, _single_value(part)),)
+    stmt.rhs = (comparison.substitute(ref, _single_value(part)),)
     stmt.start = out.pop().start
 
 
