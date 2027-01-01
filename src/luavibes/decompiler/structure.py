@@ -734,6 +734,30 @@ class Structurer:
             return False
         return self._native_jump(item.pc)
 
+    def _repeat_false(self, head: int, tail: int) -> bool:
+        """LuaJIT emits a fall-through JMP and a second JMP back for until false."""
+        if not self.jump_bases or tail <= head or tail in self.labels or tail - 1 in self.labels:
+            return False
+        start = self.flat[head].start
+        test, latch = self.flat[tail - 1], self.flat[tail]
+        if (
+            test.kind != "jump"
+            or test.body
+            or latch.body
+            or test.pc + 1 != latch.pc
+            or test.dest != latch.pc
+            or latch.dest != start
+            or not self._native_jump(test.pc)
+            or not self._native_jump(latch.pc)
+        ):
+            return False
+        a, b = self.native_pcs[test.pc], self.native_pcs[latch.pc]
+        return (
+            a + 1 == b
+            and self.jump_bases[a] == self.jump_bases[b]
+            and any(end == b + 1 for _, end in self.loop_hints.get(start, ()))
+        )
+
     def _break_arms(self, body: list[Statement], latch: Statement) -> None:
         """Undo exits threaded through a skipped 'else break'."""
         if not self.preserve_branches or self.rotated_while:
@@ -947,10 +971,12 @@ class Structurer:
                         body.append(Statement("nop", latch.pc, start=latch.start))
                     body.extend(latch.body)
                     self._break_arms(body, latch)
-                    guard = Expr("literal", "true")
+                    repeat_false = self._repeat_false(i, tail)
+                    guard = Expr("literal", "false" if repeat_false else "true")
                     guard_last = pc
                     if (
-                        body
+                        not repeat_false
+                        and body
                         and body[0].kind == "if"
                         and not body[0].other
                         and len(body[0].body) == 1
@@ -959,7 +985,15 @@ class Structurer:
                         test = body.pop(0)
                         guard = invert(test.rhs[0])
                         guard_last = test.last
-                    loop = Statement("while", pc, rhs=(guard,), body=body, last=guard_last)
+                    if repeat_false:
+                        latch = replace(latch, start=self.flat[tail - 1].start)
+                    loop = Statement(
+                        "repeat" if repeat_false else "while",
+                        pc,
+                        rhs=(guard,),
+                        body=body,
+                        last=guard_last,
+                    )
                 elif latch.kind == "branch":
                     # In 5.2/5.3 a conditional back edge can also close a
                     # captured slot. The fall-through edge must leave the loop.

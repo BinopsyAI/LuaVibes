@@ -360,6 +360,53 @@ def _tested_comparison(folder: Folder, out: list[Statement], stmt: Statement) ->
     stmt.start = out.pop().start
 
 
+def _tested_method_receiver(folder: Folder, out: list[Statement], stmt: Statement) -> None:
+    """Rejoin a LuaJIT short circuit used as the receiver of a predicate."""
+    if (
+        folder.jit is None
+        or stmt.kind != "if"
+        or stmt.last < stmt.pc + 1
+        or not out
+        or not _binding(out[-1])
+    ):
+        return
+    test = stmt.rhs[0]
+    method = test
+    # In a compound predicate only the first term is evaluated on every path.
+    while method.kind == "bin" and method.text in ("and", "or"):
+        method = method.args[0]
+    if method.kind == "un" and method.text == "not ":
+        method = method.args[0]
+    if method.kind != "method" or method.pc + 1 != stmt.pc:
+        return
+    part = out[-1]
+    value = part.rhs[0]
+    ref = method.args[0]
+    if (
+        value.kind != "bin"
+        or value.text not in ("and", "or")
+        or ref.pc != stmt.start + 1
+        or ref.reg not in folder.ssa.phis.get(stmt.start, {})
+    ):
+        return
+    code = folder.ssa.cfg.code
+    call, guard = code[method.pc], code[stmt.pc]
+    # An explicit receiver local sits below the method frame. The temporary
+    # here is reused by the lookup, the call and the truth test in that frame.
+    if (
+        code[ref.pc].a != ref.reg
+        or call.name != "CALL"
+        or call.a != ref.reg
+        or call.c != 2
+        or guard.name != "TEST"
+        or guard.a != ref.reg
+        or not _private_value(folder, part, ref, stmt.start, receiver=True)
+    ):
+        return
+    stmt.rhs = (test.substitute(ref, _single_value(part)),)
+    stmt.start = out.pop().start
+
+
 def _method_call(folder: Folder, out: list[Statement], stmt: Statement) -> None:
     """Retry the receiver lookup after folding a branch inside its arguments."""
     prev = out[-1]
@@ -1296,6 +1343,7 @@ def recover_values(folder: Folder, items: list[Statement], helper: str | None) -
                         stmt.rhs = (joined_value,)
                 _upvalue_key(folder, out, stmt)
                 _tested_comparison(folder, out, stmt)
+                _tested_method_receiver(folder, out, stmt)
                 _operands(folder, out, stmt)
                 if (
                     _binding(stmt)

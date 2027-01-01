@@ -35,6 +35,9 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 - [x] Recover comparison values stored after a logical test and reuse expression slots across guarded returns and loop exits.
 - [x] Preserve constructor layout for a single LuaJIT reservation and a completed table assigned just before a closure.
 - [x] Observe explicit clock and file-operation fixtures through data-only callbacks. Keep these comparisons in the assisted category.
+- [x] Recognize LuaJIT's two jumps for `repeat … until false` and map the closing test to both instructions.
+- [x] Reconstruct a short-circuit receiver in the leading method test of a LuaJIT condition.
+- [x] Preserve Lua 5.1 field key order across calls and end temporary lifetimes before later loop-table captures.
 
 ## Completion criteria
 

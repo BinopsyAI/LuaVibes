@@ -932,7 +932,8 @@ class Folder:
         """Is the captured left operand still read in place by this instruction?"""
         if self.register_windows and len(exprs) == 2 and exprs[1] is target:
             base = exprs[0]
-            op = self.ssa.cfg.code[target.pc]
+            cfg = self.ssa.cfg
+            op = cfg.code[target.pc]
             # With a constant field name the VM reads the table directly
             # from its slot after the RHS. An earlier snapshot would use
             # a separate register, which must remain a separate binding.
@@ -948,6 +949,26 @@ class Folder:
                     or (
                         self.jit is not None
                         and producer.rhs[0].kind in ("table", "call", "method")
+                        and self._constant_order(producer, op.pc) == "key"
+                    )
+                    or (
+                        self.paired_tests
+                        and not self.jit
+                        and self.infer_order
+                        and producer.rhs[0].kind in ("call", "method")
+                        and (call := cfg.code[producer.pc]).name == "CALL"
+                        and call.a == target.reg
+                        and call.c == 2
+                        and call.pc == producer.last == op.pc - 1
+                        and cfg.owner[producer.start] == cfg.owner[op.pc]
+                        and (callee := cfg.code[producer.start]).name == "GETGLOBAL"
+                        and callee.a == call.a
+                        and not any(
+                            child.name == "CLOSURE" and base.reg in cfg.effects[child.pc].reads
+                            for child in cfg.code[producer.start : call.pc]
+                        )
+                        # The parser saw the key before the call. The
+                        # result need not be reclaimed on a later path.
                         and self._constant_order(producer, op.pc) == "key"
                     )
                 )
@@ -3148,6 +3169,15 @@ class Folder:
         store.lhs, store.rhs, store.start = (address,), (value,), receiver.start
         return width
 
+    def _conditional_address_observed(self, ref: Expr, pc: int, register_key: bool) -> bool:
+        if self.jit:
+            return self.observed(ref, pc)
+        if self.paired_tests and register_key and ref.reg >= 0 and self.visible:
+            # A closure created after the store need not keep the RHS
+            # bound. A loop can carry an earlier cell back to this PC.
+            return self.observed(ref, pc) or bool(self.visible[pc] & (1 << ref.reg))
+        return ref.text in self.captured
+
     def _conditional_store(self, tmp: Statement, store: Statement) -> bool:
         """Inline a private conditional result into a stable field or indexed write."""
         if (
@@ -3170,14 +3200,16 @@ class Folder:
             )
         ):
             return False
-        base = store.lhs[0].args[0]
+        left = store.lhs[0]
+        base = left.args[0]
+        register_key = left.kind == "index" and left.args[1].kind == "reg"
         # The assignment may evaluate its address before the RHS. A
         # native TSETS using the captured slot directly still reads it
         # at the store. A saved address would require a separate MOVE.
         op = self.ssa.cfg.code[store.pc]
-        if store.lhs[0].kind == "index":
-            key = store.lhs[0].args[1]
-            if key.kind == "reg":
+        if left.kind == "index":
+            key = left.args[1]
+            if register_key:
                 # The VM reads the same two local slots at the store.
                 # Do not replace an earlier snapshot or a volatile key.
                 if (
@@ -3187,7 +3219,7 @@ class Folder:
                     or (op.a, op.b, op.c) != (base.reg, key.reg, store.rhs[0].reg)
                     or not 0 <= key.reg < op.c
                     or not 0 <= base.reg < op.c
-                    or (self.observed(key, op.pc) if self.jit else key.text in self.captured)
+                    or self._conditional_address_observed(key, op.pc, register_key)
                     or "[" in key.text
                     or (
                         (index := self.ssa.reads[store.pc].get(op.b)) is not None
@@ -3204,7 +3236,7 @@ class Folder:
             base.kind != "reg"
             or base.reg == store.rhs[0].reg
             or (
-                (self.observed(base, op.pc) if self.jit else base.text in self.captured)
+                self._conditional_address_observed(base, op.pc, register_key)
                 and not (
                     self.jit
                     and op.name == "SETTABLE"
