@@ -342,6 +342,25 @@ class Folder:
                 return direct
             code = self.ssa.cfg.code
             if (
+                self.jit
+                and not prev.local
+                and prev.rhs[0].kind == "bin"
+                and prev.rhs[0].text in ("and", "or")
+                and 0 <= prev.start < first.get(op.b, -1) <= prev.last == op.pc - 1
+                and op.a not in self.first_capture
+                and (tail := code[prev.last]).name == "GETUPVAL"
+                and (tail.a, tail.b) == (op.a, op.b)
+                and (phi := self.ssa.phis.get(op.pc, {}).get(op.a)) is not None
+                and self.ssa.uses.get(phi.value) == [op.pc]
+                and self.ssa.private_join(phi, prev.start, op.pc)
+            ):
+                # An assignment such as x = ready and convert(x) or x
+                # resolves x before the other captures. With an explicit
+                # local, the callee would be numbered before x.
+                for load in code[prev.start : first[op.b]]:
+                    if load.name == "GETUPVAL" and first.get(load.b) == load.pc:
+                        return op.b < load.b
+            if (
                 self.paired_tests
                 and not self.jit
                 and 0 <= prev.start < first.get(op.b, -1) <= prev.last
@@ -375,9 +394,9 @@ class Folder:
         dest_read = first.get(store.b, -1)
         if (
             prev.local
-            or prev.rhs[0].kind != "call"
+            or prev.rhs[0].kind not in ("call", "method")
             or not 0 <= prev.start < dest_read < prev.pc == prev.last == store.pc - 1
-            or cfg.owner[prev.start] != cfg.owner[store.pc]
+            or not cfg.dominates(cfg.owner[prev.start], cfg.owner[store.pc])
             or base in self.first_capture
             or (self.visible and self.visible[store.pc] & (1 << base))
         ):
@@ -393,26 +412,46 @@ class Folder:
         ):
             return None
 
-        # The callee may be a fixed field chain. Each instruction for an
-        # argument then fills the next call slot, including in FR2 frames.
-        # With this layout the parser sees the callee before any argument.
-        arg_start = call.pc - call.b + 1
-        if call.b < 2 or not callee.pc < arg_start <= dest_read:
-            return None
-        if any(
-            op.name != "GETTABLE" or op.a != base or op.b != base or op.c < op.rk_base
-            for op in code[callee.pc + 1 : arg_start]
-        ):
-            return None
-        for arg, slot in zip(
-            code[arg_start : call.pc],
-            range(base + 1 + self.jit.call_gap, base + self.jit.call_gap + call.b),
-            strict=True,
-        ):
-            if arg.a != slot or not (
-                arg.name in ("GETUPVAL", "LOADK") or (arg.name == "MOVE" and arg.b < base)
+        # Follow the private callee slot through fixed field lookups.
+        # Its final value must already be in place before the first read
+        # of the destination. A nested argument can span several words,
+        # branch, or supply an open list to CALLM.
+        source = callee
+        method = prev.rhs[0].kind == "method"
+        while True:
+            value = ssa.writes[source.pc].get(base)
+            if value is None:
+                return None
+            uses = ssa.uses.get(value, [])
+            if uses == [call.pc]:
+                if method or ssa.reads[call.pc].get(base) != value:
+                    return None
+                break
+            if method and len(uses) == 2 and self.method_base(uses[0]) == base:
+                # A method also copies its receiver to the first argument.
+                slot = code[uses[0]].a
+                receiver = ssa.writes[uses[0]].get(slot)
+                if (
+                    uses[1] != uses[0] + 1
+                    or receiver is None
+                    or ssa.reads[call.pc].get(slot) != receiver
+                    or ssa.uses.get(receiver) != [call.pc]
+                ):
+                    return None
+                method = False
+            elif len(uses) != 1:
+                return None
+            field = code[uses[-1]]
+            if (
+                not source.pc < field.pc < dest_read
+                or field.name != "GETTABLE"
+                or field.a != base
+                or field.b != base
+                or field.c < field.rk_base
+                or ssa.reads[field.pc].get(base) != value
             ):
                 return None
+            source = field
 
         # A temporary introduces the fresh callee first. A smaller
         # destination descriptor must have been introduced by the LHS.
@@ -918,6 +957,27 @@ class Folder:
             ):
                 return lookup.a
         return None
+
+    def starts_call(self, pc: int, reg: int) -> bool:
+        """A fresh function lookup used directly by a call starts its scratch window."""
+        ssa = self.ssa
+        cfg = ssa.cfg
+        if not 0 <= pc < len(cfg.code) or pc in self.targets:
+            return False
+        load = cfg.code[pc]
+        if (
+            load.name not in ("GETUPVAL", "GETGLOBAL", "GETTABUP")
+            or load.a != reg
+            or (callee := ssa.writes[pc].get(reg)) is None
+            or len(users := ssa.uses.get(callee, [])) != 1
+        ):
+            return False
+        call = cfg.code[users[0]]
+        return (
+            call.name in ("CALL", "TAILCALL")
+            and call.a == reg
+            and cfg.owner[pc] == cfg.owner[call.pc]
+        )
 
     def starts_above(self, reg: int, pc: int) -> bool:
         """Does the next expression leave an earlier result window allocated?"""
@@ -1486,44 +1546,25 @@ class Folder:
                 return True
         if (
             self.jit
-            and prev.rhs[0].kind == "method"
+            and prev.rhs[0].kind in ("call", "method")
             and producer.name == "CALL"
             and producer.a == reg
             and producer.c == 2
+            and consumer.kind == "store"
+            and consumer.pc == op.pc
             and op.name == "SETTABLE"
             and op.a == reg
             and op.b >= op.rk_base
-            and op.c == reg + 1
+            and op.c <= reg + 1
             and first.name == "CLOSURE"
-            and first.a == op.c
-            and (closure := self.ssa.reads[op.pc].get(op.c)) is not None
-            and (closure_pc := self.ssa.lifetimes[closure][0]) >= 0
-            and cfg.code[closure_pc].name == "CLOSURE"
-            and self.jit.native_pcs[closure_pc] == self.jit.native_pcs[producer.pc] + 1
-            and self.jit.native_pcs[op.pc] == self.jit.native_pcs[closure_pc] + 1
+            and first.a == reg + 1
+            and cfg.owner[producer.pc] == cfg.owner[first.pc]
             and self.jit.native_pcs[first.pc] == self.jit.native_pcs[op.pc] + 1
         ):
-            later = first.pc + 1 + len(self.jit.children[first.bx].upvalues)
-            if later < len(cfg.code) and cfg.owner[producer.pc] == cfg.owner[later]:
-                next_store = cfg.code[later]
-                if (
-                    next_store.name == "CLOSURE"
-                    and next_store.a == first.a + 1
-                    and self.jit.native_pcs[later] == self.jit.native_pcs[first.pc] + 1
-                ):
-                    # Consecutive local functions also expose the retained
-                    # receiver when neither one is stored immediately.
-                    return True
-                if (
-                    next_store.name == "SETTABLE"
-                    and next_store.a < reg
-                    and next_store.b >= next_store.rk_base
-                    and next_store.c == first.a
-                    and self.jit.native_pcs[later] == self.jit.native_pcs[first.pc] + 1
-                ):
-                    # The closure uses the same scratch slot even when its
-                    # store targets an earlier table. The call result is a local.
-                    return True
+            # A named-field store releases its temporary receiver before the
+            # next closure is created. If the closure starts one slot above
+            # the call result, the receiver remained active as a local.
+            return True
         if self.jit:
             if op.semantic in COMPARE:
                 jump = self.jit.native_pcs[target.pc + 1]
@@ -1591,6 +1632,102 @@ class Folder:
             4 if latch.version == "5.4" else 3
         )
 
+    def _constructor_receiver(self, prev: Statement, store: Statement, ref: Expr) -> bool:
+        """Recover an upvalue receiver kept live through a fresh constructor."""
+        cfg = self.ssa.cfg
+        code = cfg.code
+        op = code[store.pc]
+        left, right = store.lhs[0], store.rhs[0]
+        reg = ref.reg
+        start = prev.pc + 1
+        if (
+            op.name != "SETTABLE"
+            or op.a != reg
+            or not self.register_windows
+            or code[prev.pc].name != "GETUPVAL"
+            or prev.start != prev.pc
+            or prev.last != prev.pc
+            or ref.pc != op.pc
+            or self.observed(ref, op.pc)
+            or store.start != start
+            or store.last != op.pc
+            or cfg.owner[prev.pc] != cfg.owner[op.pc]
+            or right.kind != "table"
+            or right.pc != start
+            or code[start].name != "NEWTABLE"
+            or code[start].a != op.c
+            or op.c != reg + 1
+            or (table := self.ssa.writes[start].get(op.c)) is None
+            or self.ssa.reads[op.pc].get(op.c) != table
+            or not all(
+                node.kind in ("table", "pair", "literal")
+                or (node.kind == "reg" and 0 <= node.reg < reg and "[" not in node.text)
+                for node in right.walk()
+            )
+        ):
+            return False
+
+        after = op.pc + 1
+        if after >= len(code) or after in self.targets or cfg.owner[op.pc] != cfg.owner[after]:
+            return False
+
+        # These address forms load the upvalue before the constructor. A
+        # constant key on modern Lua can instead read it late via SETTABUP.
+        if self.jit:
+            return (
+                left.kind == "field"
+                and op.b >= op.rk_base
+                and (self.method_base(after) == reg or self.starts_call(after, reg))
+            )
+        if not op.modern or op.k or left.kind != "index":
+            return False
+        key = left.args[1]
+        if (
+            key.kind != "reg"
+            or key.pc != op.pc
+            or not 0 <= key.reg == op.b < reg
+            or "[" in key.text
+        ):
+            return False
+        return (
+            self.released_table_store_slot(op, reg)
+            or self.starts_call(after, reg)
+            or self._guarded_call_slot(after, reg)
+        )
+
+    def _guarded_call_slot(self, pc: int, reg: int) -> bool:
+        """Check for a fresh call window in the fall-through of a lookup test."""
+        cfg = self.ssa.cfg
+        if pc + 3 >= len(cfg.code):
+            return False
+        first, test, jump, body = cfg.code[pc : pc + 4]
+        lookups = ("GETFIELD", "GETI", "GETTABLE")
+        if (
+            first.name not in lookups
+            or first.a != reg
+            or any(r >= reg for r in cfg.effects[first.pc].reads)
+            or (test.name, test.a) != ("TEST", reg)
+            or jump.name != "JMP"
+            or jump.target is None
+            or jump.target <= body.pc
+            or cfg.owner[first.pc] != cfg.owner[test.pc]
+            or body.pc in self.targets
+        ):
+            return False
+
+        if self.starts_call(body.pc, reg) or (
+            body.name == "SELF" and body.a == reg and body.b < reg
+        ):
+            return True
+        if body.name not in lookups or body.a != reg or body.pc + 1 >= jump.target:
+            return False
+        method = cfg.code[body.pc + 1]
+        return (
+            all(r < reg for r in cfg.effects[body.pc].reads)
+            and (method.name, method.a, method.b) == ("SELF", reg, reg)
+            and cfg.owner[body.pc] == cfg.owner[method.pc]
+        )
+
     def _receiver_store(self, prev: Statement, store: Statement, ref: Expr) -> bool:
         """Identify an eager table lookup before a field assignment."""
         if (
@@ -1602,6 +1739,8 @@ class Folder:
             or self.ssa.cfg.code[prev.pc].name not in ("GETUPVAL", "GETGLOBAL")
         ):
             return False
+        if self._constructor_receiver(prev, store, ref):
+            return True
         if not self.paired_tests:
             code = self.ssa.cfg.code
             op = code[store.pc]
@@ -2798,36 +2937,83 @@ class Folder:
             return ()
         return (replace(prev.rhs[0], pc=prev.pc),) * width
 
+    def _nil_return_slots(self, prev: Statement, ret: Statement) -> tuple[Expr, ...]:
+        """Match a physical LOADNIL range to private fixed return operands."""
+        if (
+            not self.register_windows
+            or prev.kind != "assign"
+            or prev.local
+            or prev.pc < 0
+            or len(prev.lhs) < 2
+            or len(prev.rhs) != 1
+            or prev.rhs[0].kind != "literal"
+            or prev.rhs[0].text != "nil"
+            or self.ssa.cfg.code[prev.pc].name != "LOADNIL"
+            or ret.kind != "return"
+            or ret.pc < 0
+            or (prev.pc, ret.pc) in self.guidance.retain
+            or (prev.pc, ret.pc) in self.retained_slots
+        ):
+            return ()
+        op = self.ssa.cfg.code[ret.pc]
+        offset, width = prev.lhs[0].reg - op.a, len(prev.lhs)
+        if op.name != "RETURN" or not 0 <= offset <= len(ret.rhs) - width:
+            return ()
+        slots = ret.rhs[offset : offset + width]
+        if any(
+            dest.text in self.captured
+            or dest.text in self.local_names
+            or ref.reg != dest.reg
+            or ref.pc != ret.pc
+            or not self._single_use(prev, dest.reg, ref)
+            for ref, dest in zip(slots, prev.lhs, strict=True)
+        ):
+            return ()
+        return slots
+
     def _nil_arguments(self, prev: Statement, s: Statement) -> bool:
         """A single LOADNIL can supply consecutive arguments, results or list fields."""
-        if any(x.text in self.captured or x.text in self.local_names for x in prev.lhs):
+        if any(x.text in self.local_names for x in prev.lhs):
             return False
+        captured = [dest for dest in prev.lhs if dest.text in self.captured]
         first, width = prev.lhs[0].reg, len(prev.lhs)
+        cfg = self.ssa.cfg
         if s.kind == "setlist" and s.pc >= 0:
             offset = first - self.ssa.cfg.code[s.pc].a - 1
             if fields := self._nil_fields(prev, s, offset):
                 s.rhs = (*s.rhs[:offset], *fields, *s.rhs[offset + width :])
                 return True
-        if s.kind == "return" and self.register_windows and s.pc >= 0:
-            # One LOADNIL can supply adjacent fixed results, even in
-            # front of an open final call. Preserve their exact arity.
-            op = self.ssa.cfg.code[s.pc]
-            offset = first - op.a
-            if (
-                op.name == "RETURN"
-                and 0 <= offset <= len(s.rhs) - width
-                and all(
-                    ref.reg == dest.reg and ref.pc == s.pc and self._single_use(prev, dest.reg, ref)
-                    for ref, dest in zip(s.rhs[offset : offset + width], prev.lhs, strict=True)
-                )
-            ):
-                nils = (replace(prev.rhs[0], pc=prev.pc),) * width
-                s.rhs = (*s.rhs[:offset], *nils, *s.rhs[offset + width :])
-                return True
+        if slots := self._nil_return_slots(prev, s):
+            offset = first - self.ssa.cfg.code[s.pc].a
+            nils = (replace(prev.rhs[0], pc=prev.pc),) * len(slots)
+            s.rhs = (*s.rhs[:offset], *nils, *s.rhs[offset + len(slots) :])
+            return True
         for expr in s.rhs:
             for call in expr.walk():
                 if call.kind not in ("call", "method"):
                     continue
+                if captured:
+                    # A later closure can reuse the same physical registers.
+                    # Check the native call window and reaching definitions
+                    # before treating those earlier slots as literal arguments.
+                    if (
+                        not self.paired_tests
+                        or self.jit
+                        or prev.local
+                        or not self.visible
+                        or not prev.pc < call.pc
+                        or cfg.owner[prev.pc] != cfg.owner[call.pc]
+                        or (op := cfg.code[call.pc]).name not in ("CALL", "TAILCALL")
+                        or not op.a < first
+                        or first + width > op.a + op.b
+                        or (prev.pc, call.pc) in self.guidance.retain
+                        or any(
+                            call.pc >= self.first_capture.get(dest.reg, 0)
+                            or (self.visible[prev.pc] | self.visible[call.pc]) & (1 << dest.reg)
+                            for dest in captured
+                        )
+                    ):
+                        continue
                 for index, arg in enumerate(call.args[1:], 1):
                     if arg.reg != first or index + width > len(call.args):
                         continue
@@ -4333,13 +4519,14 @@ class Folder:
         return replace(stmt, start=arm.start, rhs=(value,))
 
     def _upvalue_field_value(self, tmp: Statement, store: Statement) -> Expr | None:
-        """Recover a private RHS when the upvalue-field key was interned first."""
+        """Recover a private RHS when the parser resolved the field first."""
         if store.kind != "assign" or len(store.lhs) != 1 or len(store.rhs) != 1 or store.pc < 0:
             return None
-        op = self.ssa.cfg.code[store.pc]
+        cfg = self.ssa.cfg
+        op = cfg.code[store.pc]
         left, value = store.lhs[0], store.rhs[0]
         if (
-            op.version != "5.4"
+            op.version not in ("5.4", "5.5")
             or op.name != "SETTABUP"
             or op.k
             or value.kind != "reg"
@@ -4348,9 +4535,51 @@ class Folder:
             or left.args[0].kind != "name"
             or "[" in left.args[0].text
             or (tmp.pc, store.pc) in self.retained_slots
-            or self._field_order(tmp, store) != "key"
         ):
             return None
+        order = self._field_order(tmp, store)
+        if order != "key" or op.version != "5.4":
+            if (
+                order == "value"
+                or not self.infer_order
+                or not self.register_windows
+                or tmp.local
+                or len(tmp.rhs) != 1
+                or tmp.rhs[0].kind != "call"
+                or tmp.start < 0
+                or not tmp.start + 1 == tmp.pc == tmp.last == store.pc - 1
+                or cfg.owner[tmp.start] != cfg.owner[store.pc]
+            ):
+                return None
+            callee, call = cfg.code[tmp.start], cfg.code[tmp.pc]
+            if (
+                callee.name not in ("GETUPVAL", "GETTABUP")
+                or callee.a != value.reg
+                or (call.name, call.a, call.b, call.c) != ("CALL", value.reg, 1, 2)
+            ):
+                return None
+            if store.pc + 1 < len(cfg.code):
+                following = cfg.code[store.pc + 1]
+                if following.name in (
+                    "SETUPVAL",
+                    "SETTABUP",
+                    "SETTABLE",
+                    "SETFIELD",
+                    "SETI",
+                    "MOVE",
+                ) and any(reg < value.reg for reg in cfg.effects[following.pc].reads):
+                    # A neighboring store can belong to the same parallel assignment.
+                    return None
+            if order != "key":
+                first = self.first_upvalue_uses()
+                # A new receiver has a lower descriptor only if the compiler
+                # resolved the target before reading the new callee.
+                if not (
+                    op.a < callee.b
+                    and first.get(op.a) == store.pc
+                    and first.get(callee.b) == tmp.start
+                ):
+                    return None
         # SETTABUP reads the upvalue after evaluation of the RHS.
         return self.inline_temporary(tmp, store, value)
 
@@ -5578,7 +5807,7 @@ class Folder:
                 or (part.pc, op.pc) in self.retained_slots
             ):
                 return
-            if at and (choice := self._comparison_argument(self.output[at - 1], part, op.pc)):
+            if at and (choice := self._tested_copy_argument(self.output[at - 1], part, op.pc)):
                 at -= 1
                 part = choice
             parts.append(part)
@@ -5606,7 +5835,7 @@ class Folder:
         if not parts:
             del self.output[at:]
 
-    def _comparison_argument(
+    def _tested_copy_argument(
         self, guard: Statement, fallback: Statement, consumer: int
     ) -> Statement | None:
         """Turn a private TESTSET and fall-through value into a candidate argument."""
@@ -5635,7 +5864,8 @@ class Folder:
             )
         ):
             return None
-        value = Expr("bin", "or" if test.k else "and", (copy.rhs[0], fallback.rhs[0].single()))
+        positive = test.k if test.modern else test.c
+        value = Expr("bin", "or" if positive else "and", (copy.rhs[0], fallback.rhs[0].single()))
         return replace(fallback, pc=guard.pc, start=guard.start, rhs=(value,))
 
     def _guarded_arguments(

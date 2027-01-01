@@ -9,7 +9,15 @@ from ..analysis import Value
 from ..opcodes.tables import BINARY, COMPARE, MM, UNARY
 from .assignments import assignments
 from .ast import Expr, Statement, invert, truth
-from .fold import Folder, _before, _key, _record_minimum, _single_value, _table_sizes
+from .fold import (
+    Folder,
+    _before,
+    _comparison_inputs,
+    _key,
+    _record_minimum,
+    _single_value,
+    _table_sizes,
+)
 from .jit_tables import place_constants, positional
 from .simplify import jit_boolean_return
 
@@ -118,6 +126,46 @@ def _return_test(
     return None
 
 
+def _tested_value(
+    folder: Folder, left: Statement, gate: Statement, right: Statement, use: int
+) -> Statement | None:
+    """Join a tested temporary with its fall-through value before one consumer."""
+    ssa = folder.ssa
+    code = ssa.cfg.code
+    if not _binding(left) or not _binding(right):
+        return None
+    slot = right.lhs[0]
+    reg = slot.reg
+    join = right.last + 1
+    if (
+        (left.lhs[0].reg, left.lhs[0].text) != (reg, slot.text)
+        or not 0 <= left.start <= left.last
+        or not left.last + 1 == gate.start == gate.pc
+        or code[gate.pc].name != "TEST"
+        or code[gate.pc].a != reg
+        or code[gate.pc].c not in (0, 1)
+        or _return_test(folder, gate, right.start) is None
+        or gate.dest != join
+        or any(
+            (part.pc, read) in folder.retained_slots or (part.pc, read) in folder.guidance.retain
+            for part, read in ((left, gate.pc), (right, use))
+        )
+        or (initial := ssa.writes[left.pc].get(reg)) is None
+        or ssa.reads[gate.pc].get(reg) != initial
+        or (final := ssa.writes[right.pc].get(reg)) is None
+        or not (phi := ssa.phis.get(join, {}).get(reg))
+        or set(phi.incoming.values()) != {initial, final}
+        or ssa.reads[use].get(reg) != phi.value
+        or ssa.uses.get(phi.value) != [use]
+        or not ssa.private_join(phi, left.start, join)
+    ):
+        return None
+    value = Expr(
+        "bin", "or" if code[gate.pc].c else "and", (_single_value(left), _single_value(right))
+    )
+    return replace(right, start=left.start, rhs=(value,))
+
+
 def _tested_default(
     folder: Folder, flat: list[Statement], at: int, predicate: Expr, ref: Expr
 ) -> tuple[int, Expr] | None:
@@ -126,47 +174,115 @@ def _tested_default(
         return None
     test = flat[at]
     left, gate, right = flat[at - 3 : at]
-    ssa = folder.ssa
-    code = ssa.cfg.code
-    reg = ref.reg
     if (
         not 0 <= test.start == test.pc
-        or code[test.pc].semantic not in COMPARE
-        or not _binding(left)
-        or not _binding(right)
-        or not left.last + 1 == gate.start == gate.pc
-        or code[gate.pc].name != "TEST"
-        or code[gate.pc].a != reg
-        or _return_test(folder, gate, right.start) is None
-        or gate.dest != test.pc
+        or folder.ssa.cfg.code[test.pc].semantic not in COMPARE
         or right.last + 1 != test.pc
+        or not _binding(right)
+        or (right.lhs[0].reg, right.lhs[0].text) != (ref.reg, ref.text)
         or right.rhs[0].kind != "literal"
-        or not 0 <= left.start
-        or any(
-            (part.lhs[0].reg, part.lhs[0].text) != (reg, ref.text)
-            or (part.pc, use) in folder.retained_slots
-            or (part.pc, use) in folder.guidance.retain
-            for part, use in ((left, gate.pc), (right, test.pc))
-        )
-        or (initial := ssa.writes[left.pc].get(reg)) is None
-        or ssa.reads[gate.pc].get(reg) != initial
-        or (final := ssa.writes[right.pc].get(reg)) is None
-        or not (phi := ssa.phis.get(test.pc, {}).get(reg))
-        or set(phi.incoming.values()) != {initial, final}
-        or ssa.uses.get(phi.value) != [test.pc]
-        or not ssa.private_join(phi, left.start, test.pc)
+        or (joined := _tested_value(folder, left, gate, right, test.pc)) is None
     ):
         return None
-    reads = [e for e in predicate.walk() if e.kind == "reg" and e.reg == reg]
+    reads = [e for e in predicate.walk() if e.kind == "reg" and e.reg == ref.reg]
     if len(reads) != 1 or (reads[0].pc, reads[0].text) != (test.pc, ref.text):
         return None
-    value = Expr(
-        "bin",
-        "or" if code[gate.pc].c else "and",
-        (_single_value(left), _single_value(right)),
-        span=(left.start, right.last),
-    )
+    value = replace(joined.rhs[0], span=(joined.start, joined.last))
     return at - 3, predicate.substitute(reads[0], value)
+
+
+def _guarded_return_call(
+    folder: Folder, flat: list[Statement], stop: int
+) -> tuple[int, Statement] | None:
+    """Rejoin a fallback call's arguments before structuring its outer short circuit."""
+    ret = flat[stop]
+    if stop < 6 or ret.kind != "return" or len(ret.rhs) != 1 or ret.rhs[0].kind != "reg":
+        return None
+    cfg = folder.ssa.cfg
+    code = cfg.code
+    ref = ret.rhs[0]
+    reg = ref.reg
+    call = flat[stop - 1]
+    if (
+        not _binding(call)
+        or call.rhs[0].kind != "call"
+        or not ret.start == ret.pc == call.last + 1 == call.pc + 1
+        or (code[ret.pc].name, code[ret.pc].a, code[ret.pc].b) != ("RETURN", reg, 2)
+        or (code[call.pc].name, code[call.pc].a, code[call.pc].c) != ("CALL", reg, 2)
+        or (call.lhs[0].reg, call.lhs[0].text) != (reg, ref.text)
+    ):
+        return None
+
+    # The truthy selected value jumps over the fallback's evaluation.
+    first = max(2, stop - 64)
+    at = stop - 2
+    while at >= first and flat[at].kind in ("assign", "branch"):
+        if flat[at].dest == ret.pc:
+            break
+        at -= 1
+    else:
+        return None
+    guard, selected, test = flat[at - 2 : at + 1]
+    begin = flat[at + 1].start
+    if (
+        not _binding(selected)
+        or (selected.lhs[0].reg, selected.lhs[0].text) != (reg, ref.text)
+        or (code[selected.pc].name, code[selected.pc].a, code[selected.pc].c) != ("CALL", reg, 2)
+        or (code[test.pc].name, code[test.pc].a, code[test.pc].c) != ("TEST", reg, 1)
+        or not selected.last + 1 == test.start == test.pc
+        or _return_test(folder, test, begin) is None
+        or guard.dest != begin
+        or _return_test(folder, guard, selected.start) is None
+        or (phi := folder.ssa.phis.get(ret.pc, {}).get(reg)) is None
+        or not folder.ssa.private_join(phi, guard.start, ret.pc)
+        # Keep every fallback argument on its own path and in its original frame.
+        or any(
+            code[pc].name == "CLOSE"
+            or (folder.visible and folder.visible[pc] >> reg)
+            or any(slot < reg for slot in cfg.effects[pc].writes)
+            or (
+                pc > begin
+                and (block := cfg.blocks.get(pc)) is not None
+                and any(
+                    pred < 0 or not begin <= cfg.blocks[pred].stop - 1 < call.pc
+                    for pred in block.predecessors
+                )
+            )
+            for pc in range(begin, call.pc + 1)
+        )
+    ):
+        return None
+
+    parts: list[Statement] = []
+    cursor = at + 1
+    while cursor < stop - 1:
+        part = flat[cursor]
+        if cursor + 2 < stop - 1 and (
+            joined := _tested_value(folder, part, flat[cursor + 1], flat[cursor + 2], call.pc)
+        ):
+            part = joined
+            cursor += 2
+        elif part.kind == "branch" and cursor + 1 < stop - 1 and _binding(flat[cursor + 1]):
+            if joined := folder._tested_copy_argument(part, flat[cursor + 1], call.pc):
+                part = joined
+                cursor += 1
+        if (
+            not _binding(part)
+            or any(
+                node.reg >= reg or node.kind in ("function", "wrapped", "raw")
+                for node in part.rhs[0].walk()
+            )
+            or (part.pc, call.pc) in folder.retained_slots
+        ):
+            return None
+        parts.append(part)
+        cursor += 1
+
+    if not parts:
+        return None
+    joined = replace(call)
+    folder._guarded_arguments(parts, joined)
+    return (at + 1, joined) if not parts and joined.start == begin else None
 
 
 def _return_window(
@@ -397,6 +513,10 @@ def recover_return_joins(folder: Folder, flat: list[Statement]) -> None:
             start, ret = joined
             flat[start : stop + 1] = [ret]
             stop = start
+        elif (call := _guarded_return_call(folder, flat, stop)) is not None:
+            start, fallback = call
+            flat[start:stop] = [fallback]
+            stop = start
         stop -= 1
 
 
@@ -579,7 +699,10 @@ def _operands(
     """Rejoin a contiguous prefix in the order the compiler evaluated it."""
     if (
         not out
-        or not _binding(out[-1])
+        or (
+            not _binding(out[-1])
+            and not (folder.jit and stmt.kind == "return" and len(out[-1].lhs) > 1)
+        )
         or stmt.kind not in ("assign", "call", "return", "forin")
         or (
             stmt.kind == "forin"
@@ -656,7 +779,22 @@ def _operands(
     previous = len(order)
     args: list[tuple[Expr, Statement]] = []
     needed = return_prefix
+    parts = 0
     for part in reversed(out):
+        if (
+            folder.jit
+            and stmt.kind == "return"
+            and part.start == part.pc == part.last == end - 1
+            and end not in folder.targets
+            and (slots := folder._nil_return_slots(part, stmt))
+            and order[id(slots[-1])] < previous
+        ):
+            # KNIL can reserve several fixed slots before a later conditional
+            # result. Keep scanning the same return window past that range.
+            args.extend((ref, part) for ref in slots)
+            previous, end = order[id(slots[0])], part.start
+            parts += 1
+            continue
         if not _binding(part):
             break
         reg = part.lhs[0].reg
@@ -666,10 +804,10 @@ def _operands(
             args
             and folder.jit
             and value.kind in ("field", "index")
-            and len(out) >= len(args) + 2
+            and len(out) >= parts + 2
             and folder.ssa.cfg.code[part.pc].name == "GETTABLE"
         ):
-            saved = out[-len(args) - 2]
+            saved = out[-parts - 2]
             if (
                 _binding(saved)
                 and saved.lhs[0].reg == reg + folder.jit.call_gap + 1
@@ -791,6 +929,7 @@ def _operands(
             break
         needed |= paired or reg in folder.ssa.phis.get(end, {}) or value.kind == "table"
         args.append((ref, part))
+        parts += 1
         previous, end = order[id(ref)], part.start
     if not args or not needed:
         return
@@ -799,7 +938,7 @@ def _operands(
     for ref, part in args:
         root = root.substitute(ref, _single_value(part))
     stmt.start, stmt.rhs = end, root.args
-    del out[-len(args) :]
+    del out[-parts:]
     puc51 = folder.paired_tests and not folder.jit
     jit_open_call = folder.jit is not None and op.name in ("CALL", "TAILCALL") and not op.b
     if _jit_literal_return_method(folder, out, stmt):
@@ -813,8 +952,8 @@ def _operands(
             _enclosing_call_window(folder, out, stmt)
 
 
-def _parallel_upvalues(folder: Folder, out: list[Statement], stmt: Statement) -> None:
-    """Save consecutive upvalue receivers before a shared multivalue call."""
+def _parallel_receivers(folder: Folder, out: list[Statement], stmt: Statement) -> None:
+    """Save consecutive upvalue or global receivers before a shared multivalue call."""
     if (
         not folder.jit
         or stmt.kind != "assign"
@@ -826,9 +965,9 @@ def _parallel_upvalues(folder: Folder, out: list[Statement], stmt: Statement) ->
         or stmt.last != stmt.pc + len(stmt.lhs)
     ):
         return
-    # The last result can be copied directly to a lower local, before
-    # the fields are committed in reverse order.
-    count = len(stmt.lhs) - int(stmt.lhs[-1].kind == "reg")
+    # The last result can go to a local or global before the fields
+    # are committed in reverse order.
+    count = len(stmt.lhs) - int(stmt.lhs[-1].kind in ("reg", "name"))
     if len(out) < count or not all(item.kind == "field" for item in stmt.lhs[:count]):
         return
     parts = out[-count:]
@@ -841,19 +980,23 @@ def _parallel_upvalues(folder: Folder, out: list[Statement], stmt: Statement) ->
         or call.c != len(stmt.lhs) + 1
         or call.a < count
         or stmt.last + 1 >= len(code)
-        or code[stmt.last + 1].name != "GETUPVAL"
+        or code[stmt.last + 1].name not in ("GETUPVAL", "GETGLOBAL")
         or code[stmt.last + 1].a != call.a - count
         or stmt.last + 1 in folder.targets
     ):
         return
     if count < len(stmt.lhs):
         copy = code[stmt.pc + 1]
-        if not (
+        if stmt.lhs[-1].kind == "name":
+            if copy.name != "SETGLOBAL" or copy.a != call.a + count:
+                return
+        elif not (
             copy.name == "MOVE"
             and 0 <= copy.a == stmt.lhs[-1].reg < call.a - count
             and copy.b == call.a + count
         ):
             return
+    sites: list[int] = []
     for n, (part, left) in enumerate(zip(parts, fields, strict=True)):
         ref = left.args[0]
         write = code[stmt.last - n]
@@ -863,7 +1006,7 @@ def _parallel_upvalues(folder: Folder, out: list[Statement], stmt: Statement) ->
             or part.pc < 0
             or not part.start == part.pc == part.last == stmt.start - count + n
             or cfg.owner[part.pc] != cfg.owner[stmt.last]
-            or code[part.pc].name != "GETUPVAL"
+            or code[part.pc].name not in ("GETUPVAL", "GETGLOBAL")
             or ref.kind != "reg"
             or ref.pc != write.pc
             or ref.reg != call.a - count + n
@@ -873,6 +1016,26 @@ def _parallel_upvalues(folder: Folder, out: list[Statement], stmt: Statement) ->
             or write.c != call.a + n
             or not _private_value(folder, part, ref, part.pc + 1)
         ):
+            return
+        sites.extend((part.pc, write.pc))
+    if any(code[p.pc].name == "GETGLOBAL" for p in parts):
+        # A global lookup followed by its key introduces the two names
+        # together. Separate saved receivers introduce all globals first.
+        jit = folder.jit
+        slots = jit.jit_gc_slots
+        if folder._constant_first_use is None:
+            folder._constant_first_use = {slot: pc for pc, slot in reversed(slots.items())}
+        sites.extend(range(stmt.start, stmt.pc))
+        first = jit.native_pcs[parts[0].pc]
+        keys = list(
+            dict.fromkeys(
+                key
+                for pc in sites
+                if (key := slots.get(jit.native_pcs[pc])) is not None
+                and folder._constant_first_use[key] >= first
+            )
+        )
+        if keys != sorted(keys):
             return
     stmt.lhs = (
         *(replace(dst, args=(_single_value(p),)) for dst, p in zip(fields, parts, strict=True)),
@@ -1227,6 +1390,115 @@ def _upvalue_key(folder: Folder, out: list[Statement], stmt: Statement) -> None:
         return
     stmt.rhs = (replace(stmt.rhs[0], args=(table, _single_value(part))),)
     stmt.start = out.pop().start
+
+
+def _ordered_comparison(folder: Folder, out: list[Statement], stmt: Statement) -> None:
+    """Restore the evaluation order of a comparison that reuses its first operand's slot."""
+    if (
+        folder.jit
+        or not folder.infer_order
+        or len(out) < 2
+        or stmt.kind not in ("return", "assign")
+        or len(stmt.rhs) != 1
+    ):
+        return
+    predicate = stmt.rhs[0]
+    comparison = (
+        predicate.args[0] if predicate.kind == "un" and predicate.text == "not " else predicate
+    )
+    if comparison.kind != "bin" or comparison.text not in ("<", "<="):
+        return
+    high, low = comparison.args
+    pc = stmt.start
+    ssa = folder.ssa
+    cfg = ssa.cfg
+    code = cfg.code
+    if (
+        high.kind != "reg"
+        or low.kind != "reg"
+        or high.pc != low.pc
+        or low.pc != pc
+        or high.reg != low.reg + 1
+        or not 0 <= pc < len(code) - 3
+        or pc in folder.guidance.reversed
+        or pc in folder.order_conflicts
+    ):
+        return
+    op, jump, no, yes = code[pc : pc + 4]
+    reg = low.reg
+    if (
+        op.name != ("LT" if comparison.text == "<" else "LE")
+        or _comparison_inputs(op) != (high.reg, reg)
+        or high.reg >= op.rk_base
+        or jump.name != "JMP"
+        or jump.target != yes.pc
+        or no.a != yes.a
+        or no.a != reg
+        or not (
+            (no.name, yes.name) == ("LFALSESKIP", "LOADTRUE")
+            or (
+                (no.name, no.b, no.c) == ("LOADBOOL", 0, 1)
+                and (yes.name, yes.b, yes.c) == ("LOADBOOL", 1, 0)
+            )
+        )
+    ):
+        return
+    join = yes.pc + 1
+    if stmt.kind == "return":
+        # A direct return uses the free slot. An existing local can be
+        # overwritten by the same Boolean loads, so heed the frame marker.
+        ret = code[stmt.pc]
+        if (
+            not stmt.pc == stmt.last == join
+            or ret.a != reg
+            or not (ret.name == "RETURN1" or (ret.name == "RETURN" and ret.b == 2))
+            or (
+                join == len(code) - 2
+                and folder.final_slots is not None
+                and folder.final_slots != reg
+            )
+        ):
+            return
+    elif (
+        not _binding(stmt)
+        or stmt.pc != pc
+        or stmt.last != yes.pc
+        or stmt.lhs[0].reg != reg
+        or folder.names.scopes.get(stmt.lhs[0].text, (-1, -1))[0] != join
+    ):
+        # Debug data can prove this is a new binding whose initializer
+        # starts in the recycled slot.
+        return
+
+    first, second = out[-2:]
+    if (
+        not _binding(first)
+        or not _binding(second)
+        or not _private_value(folder, first, low, second.start)
+        or not _private_value(folder, second, high, pc)
+        or not any(item.lhs[0].reg in ssa.phis.get(item.last + 1, {}) for item in (first, second))
+        or any(
+            (folder.visible and folder.visible[k] >> reg)
+            or any(slot < base for slot in cfg.effects[k].writes)
+            for item, base in ((first, reg), (second, high.reg))
+            for k in range(item.start, item.last + 1)
+        )
+        or any(
+            pred < 0 or cfg.blocks[pred].stop - 1 not in range(first.start, join)
+            for k in range(first.start + 1, min(join + 1, len(code)))
+            if (block := cfg.blocks.get(k)) is not None
+            for pred in block.predecessors
+        )
+    ):
+        return
+    value = replace(
+        comparison,
+        text=">" if comparison.text == "<" else ">=",
+        args=(_single_value(first), _single_value(second)),
+    )
+    stmt.start = first.start
+    stmt.rhs = (predicate.substitute(comparison, value),)
+    del out[-2:]
 
 
 def _tested_comparison(folder: Folder, out: list[Statement], stmt: Statement) -> None:
@@ -1943,16 +2215,7 @@ def _index_store_slot_reused(folder: Folder, reg: int, pc: int) -> bool:
             ):
                 return True
 
-    load = code[pc]
-    if load.name not in ("GETUPVAL", "GETGLOBAL") or load.a != reg or reg not in ssa.writes[pc]:
-        return False
-    users = ssa.uses.get(ssa.writes[pc][reg], [])
-    if len(users) != 1:
-        return False
-    call = code[users[0]]
-    return (
-        call.name in ("CALL", "TAILCALL") and call.a == reg and cfg.owner[pc] == cfg.owner[call.pc]
-    )
+    return folder.starts_call(pc, reg)
 
 
 def _lazy_upvalue_index_store(folder: Folder, out: list[Statement], store: Statement) -> None:
@@ -2048,6 +2311,21 @@ def _upvalue_key_store(folder: Folder, out: list[Statement], store: Statement) -
     if producer.name in ("GETFIELD", "GETI", "GETTABLE"):
         if lookup.start != lookup.last or key_value.kind not in ("field", "index"):
             return
+    elif producer.name == "GETUPVAL":
+        if (
+            lookup.start != lookup.last
+            or key_value.kind != "name"
+            or "[" in key_value.text
+            or not op.k
+            or not store.start == store.pc == store.last
+            or cfg.owner[lookup.pc] != cfg.owner[store.pc]
+            or not (
+                folder.starts_call(op.pc + 1, op.a)
+                or folder.released_table_store_slot(op, op.a)
+                or (op.pc + 1 == len(code) - 1 and folder.final_slots == op.a)
+            )
+        ):
+            return
     else:
         value = store.rhs[0]
         # A binary key owns its metamethod fallback word. The RHS must
@@ -2085,8 +2363,7 @@ def _upvalue_store_guard(folder: Folder, out: list[Statement], stmt: Statement) 
         not out
         or stmt.kind != "if"
         or len(stmt.rhs) != 1
-        or stmt.pc < 0
-        or stmt.start != stmt.pc
+        or not 0 <= stmt.start <= stmt.pc
         or stmt.last != stmt.pc + 1
         or not stmt.body
         or stmt.body[0].start != stmt.last + 1
@@ -2105,7 +2382,25 @@ def _upvalue_store_guard(folder: Folder, out: list[Statement], stmt: Statement) 
             ref = left
         elif left.kind == "literal":
             ref = right
+    elif op.name == "EQ" and op.modern and ref.kind == "bin" and ref.text in ("==", "~="):
+        left, right = ref.args
+        load = code[stmt.start]
+        ssa = folder.ssa
+        if (
+            stmt.start + 1 != stmt.pc
+            or right.kind != "name"
+            or (load.name, load.a) != ("GETUPVAL", op.b)
+            or op.b != op.a + 1
+            or not ssa.cfg.owner[guard.pc] == ssa.cfg.owner[load.pc] == ssa.cfg.owner[op.pc]
+            or (operand := ssa.writes[load.pc].get(op.b)) is None
+            or ssa.reads[op.pc].get(op.b) != operand
+            or ssa.uses.get(operand) != [op.pc]
+        ):
+            return
+        ref = left
     elif op.name != "TEST":
+        return
+    if op.name != "EQ" and stmt.start != stmt.pc:
         return
     if (
         ref.kind != "reg"
@@ -2124,7 +2419,7 @@ def _upvalue_store_guard(folder: Folder, out: list[Statement], stmt: Statement) 
             guard.start != guard.last
             and not (
                 guard.last == guard.pc == guard.start + 2
-                and code[guard.start].name in ("GETFIELD", "GETI", "GETTABLE")
+                and code[guard.start].name in ("GETFIELD", "GETI", "GETTABLE", "GETUPVAL")
                 and code[guard.start].a == ref.reg + 1
                 and code[guard.start + 1].name == "GETUPVAL"
                 and code[guard.start + 1].a == ref.reg
@@ -2133,7 +2428,11 @@ def _upvalue_store_guard(folder: Folder, out: list[Statement], stmt: Statement) 
                 and code[guard.pc].c == ref.reg + 1
                 and guard.rhs[0].kind == "index"
                 and guard.rhs[0].args[0].kind == "name"
-                and guard.rhs[0].args[1].kind in ("field", "index")
+                and (
+                    guard.rhs[0].args[1].kind == "name"
+                    if code[guard.start].name == "GETUPVAL"
+                    else guard.rhs[0].args[1].kind in ("field", "index")
+                )
             )
         )
         or guard.last + 1 != stmt.start
@@ -3667,12 +3966,13 @@ def recover_values(folder: Folder, items: list[Statement], helper: str | None) -
                     if joined_value is not None:
                         stmt.start = out.pop().start
                         stmt.rhs = (joined_value,)
-                _parallel_upvalues(folder, out, stmt)
+                _parallel_receivers(folder, out, stmt)
                 _indexed_arithmetic_store(folder, out, stmt)
                 _logical_index_store(folder, out, stmt)
                 _jit_field_fallback(folder, out, stmt)
                 _jit_lazy_index_store(folder, out, stmt)
                 _upvalue_key(folder, out, stmt)
+                _ordered_comparison(folder, out, stmt)
                 _tested_comparison(folder, out, stmt)
                 _jit_compared_call(folder, out, stmt)
                 _tested_length(folder, out, stmt)

@@ -141,6 +141,12 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 - [x] Reconstruct nested calls in LuaJIT fallback values, comparisons and expanding method returns. Preserve fixed arguments, aliases and trailing nils.
 - [x] Trace conditional assignments and integer keys when suggesting runtime inputs. Include the original chunk digest when extracting functions for comparison.
 - [x] Model explicitly named nonstandard string, table and math helpers. Verify their argument order, result arity, isolation and handling of reserved names.
+- [x] Restore explicit Boolean exits, leading nil lists, and guarded argument calls, including LuaJIT calls that read their assignment target.
+- [x] Keep the order of two short-circuit comparison operands and distinguish a Lua 5.1 assignment with two explicit branches from a logical expression.
+- [x] Recover private upvalue receivers in indexed constructor assignments and guarded field removal. Exercise callbacks that replace the receiver or key.
+- [x] Recognize LuaJIT parallel fields cleared at the end of a block or copied to stable aliases. Preserve the order of stores and reads through mutable captures.
+- [x] Save multiple global field receivers before a shared call and retain a method result when a later closure needs the next slot.
+- [x] Distinguish fixed nil arguments inside a numeric loop from locals captured later in the same registers.
 
 ## Completion criteria
 

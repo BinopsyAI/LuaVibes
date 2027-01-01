@@ -119,7 +119,9 @@ def _materialized_not(expr: Expr) -> bool:
     return negative and not (expr.kind == "bin" and expr.text in ("==", "~=", "<", ">", "<=", ">="))
 
 
-def _test_pair(test: Expr, yes: list[Statement], no: list[Statement], pc: int) -> Statement:
+def _test_pair(
+    test: Expr, yes: list[Statement], no: list[Statement], pc: int, *, keep_literals: bool = False
+) -> Statement:
     """Fold boolean diamonds, including value-producing TESTSET edges."""
     if len(yes) == len(no) == 1:
         a, b = yes[0], no[0]
@@ -137,11 +139,14 @@ def _test_pair(test: Expr, yes: list[Statement], no: list[Statement], pc: int) -
                 ("false", "true"),
             ):
                 predicate = test if x.text == "true" else invert(test)
+                keep_literals = keep_literals and x.text == "true"
                 # Preserve the explicit boolean writes when the alternative
                 # would lose a literal from one of the two paths.
-                if not _materialized_not(predicate):
+                if not keep_literals and not _materialized_not(predicate):
                     value = truth(predicate)
-                elif x.text == "true" and test.kind == "un" and test.text == "not ":
+                elif keep_literals or (
+                    x.text == "true" and test.kind == "un" and test.text == "not "
+                ):
                     # Some compilers materialize both constants after a
                     # negated predicate. Retain them in their original order.
                     value = Expr("bin", "or", (Expr("bin", "and", (test, x)), y))
@@ -825,8 +830,8 @@ class Structurer:
             return False
         return self._native_jump(item.pc)
 
-    def _empty_else_jump(self, at: int, first: int) -> bool:
-        """An arm's empty else skip can be a value join inside its then arm."""
+    def _else_skip(self, at: int, first: int) -> bool:
+        """An else skip can also be a value join inside its then arm."""
         if self._plain_jump(at):
             return True
         last = self.flat[at]
@@ -1140,6 +1145,83 @@ class Structurer:
         return all(
             op.name in ("LOADFALSE", "LOADTRUE") or (op.name == "LOADBOOL" and not op.c)
             for op in (self.code[a.pc], self.code[b.pc])
+        )
+
+    def _explicit_test_assignment(
+        self, yes: list[Statement], no: list[Statement], jump: int, at: int
+    ) -> bool:
+        """Keep a Lua 5.1 statement that copies a tested value inside its arm."""
+        if (
+            self.jump_bases is not None
+            or len(yes) != 1
+            or len(no) != 1
+            or not self._else_skip(jump, at)
+        ):
+            return False
+        test = self.code[self.flat[at].last - 1]
+        if test.version != "5.1" or test.name != "TEST":
+            return False
+        a, b = yes[0], no[0]
+        if any(
+            arm.kind != "assign"
+            or len(arm.lhs) != 1
+            or arm.lhs[0].kind != "reg"
+            or len(arm.rhs) != 1
+            for arm in (a, b)
+        ):
+            return False
+        dst = a.lhs[0].reg
+        # A value expression copies on the TESTSET edge. This separate
+        # MOVE belongs to an arm of the statement and keeps both jumps.
+        return (
+            dst != test.a
+            and dst == b.lhs[0].reg
+            and any(
+                0 <= arm.start == arm.pc == arm.last
+                and (op := self.code[arm.pc]).name == "MOVE"
+                and (op.a, op.b) == (dst, test.a)
+                for arm in (a, b)
+            )
+        )
+
+    def _jit_boolean_literals(
+        self, yes: list[Statement], no: list[Statement], jump: int, test_start: int, test_end: int
+    ) -> bool:
+        """Identify explicit true and false loads in a private LuaJIT value slot."""
+        if self.jump_bases is None or len(yes) != 1 or len(no) != 1 or not self._plain_jump(jump):
+            return False
+        a, b = yes[0], no[0]
+        skip = self.flat[jump].pc
+        if (
+            not (test_end + 1 == a.start == a.pc == a.last == skip - 1)
+            or not (skip + 1 == b.start == b.pc == b.last)
+            or self.code[skip].target != b.pc + 1
+            or any(
+                arm.kind != "assign"
+                or len(arm.lhs) != 1
+                or arm.lhs[0].kind != "reg"
+                or arm.rhs != (Expr("literal", literal),)
+                or self.code[arm.pc].name != "LOADK"
+                for arm, literal in ((a, "true"), (b, "false"))
+            )
+        ):
+            return False
+        # Plain tests on earlier slots reserve no extra operand frame.
+        # In this case explicit literals keep the native jump shape
+        # without changing the source's short-circuit values.
+        reg = a.lhs[0].reg
+        return (
+            a.lhs[0].text == b.lhs[0].text
+            and reg == b.lhs[0].reg
+            and self.jump_bases.get(self.native_pcs[skip]) == reg + 1
+            and all(
+                self.code[pc].name == "TEST"
+                and self.code[pc].a < reg
+                and self.code[pc + 1].name == "JMP"
+                and self.jump_bases.get(self.native_pcs[pc + 1]) == reg
+                for pc in range(test_start, test_end, 2)
+            )
+            and (test_end - test_start) % 2 == 1
         )
 
     def _empty_arm_run(self, join: int) -> tuple[int, int]:
@@ -1664,6 +1746,7 @@ class Structurer:
                         run, boundary = loop_arms.start, loop_arms.stop
                         anchor = run - 1
                     explicit = False
+                    keep_literals = False
                     if (
                         end > i + 1
                         and end < join <= hi
@@ -1690,7 +1773,12 @@ class Structurer:
                             # Inverting this test loses the skip over the
                             # else arm and obscures an empty elseif.
                             yes = [Statement("empty", last.pc)]
-                        explicit = self._explicit_boolean(yes, no, end - 1, s.pc, condition_end)
+                        explicit = self._explicit_test_assignment(
+                            yes, no, end - 1, i
+                        ) or self._explicit_boolean(yes, no, end - 1, s.pc, condition_end)
+                        keep_literals = not explicit and self._jit_boolean_literals(
+                            yes, no, end - 1, s.start, condition_end
+                        )
                         end = join
                     elif (
                         not s.body
@@ -1709,7 +1797,7 @@ class Structurer:
                     elif (
                         not s.body
                         and out == end
-                        and self._empty_else_jump(end - 1, i)
+                        and self._else_skip(end - 1, i)
                         and last.dest == last.pc + 1
                     ):
                         # A separate zero-distance jump before the join
@@ -1725,7 +1813,7 @@ class Structurer:
                     if explicit:
                         node = Statement("if", pc, rhs=(invert(cond),), body=yes, other=no)
                     else:
-                        node = _test_pair(invert(cond), yes, no, pc)
+                        node = _test_pair(invert(cond), yes, no, pc, keep_literals=keep_literals)
                     i = end - 1
                 else:
                     transfer = self._transfer(s, dest, exit_loop)

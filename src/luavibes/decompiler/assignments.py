@@ -958,13 +958,7 @@ def _saved_field_values(
     base = stmt.lhs[0].args[0]
     floor = stmt.rhs[0].reg
     first = first_write.get(floor)
-    if (
-        first is None
-        or base.kind != "reg"
-        or not 0 <= base.reg < floor
-        or base.text in folder.captured
-        or base.reg in folder.first_capture
-    ):
+    if first is None or base.kind != "reg" or not 0 <= base.reg < floor:
         return
     # The first native store can read a local directly or already have
     # its literal folded in. The remaining n-1 stores read n-1 temporaries.
@@ -990,7 +984,7 @@ def _saved_field_values(
             key = slots.get(jit.native_pcs[follow])
             if (
                 following.name == "SETTABLE"
-                and following.a == base.reg
+                and following.a < floor - 1
                 and following.c == floor - 1
                 and key is not None
                 and slots.get(jit.native_pcs[stmt.pc]) == key + 1
@@ -998,7 +992,9 @@ def _saved_field_values(
                 # A lower temporary still has to be committed.
                 return
     elif (
-        floor + saved in first_write
+        base.text in folder.captured
+        or base.reg in folder.first_capture
+        or floor + saved in first_write
         or follow >= len(cfg.code)
         or follow in folder.targets
         or floor not in folder.ssa.writes[follow]
@@ -1025,12 +1021,18 @@ def _saved_field_values(
         table = store.lhs[0].args[0]
         op = cfg.code[store.pc]
         ref = store.rhs[0]
-        if (
-            table.kind != "reg"
-            or (table.text, table.reg) != (base.text, base.reg)
-            or (op.name, op.a) != ("SETTABLE", base.reg)
-            or op.b < op.rk_base
-        ):
+        if table.kind != "reg" or (op.name, op.a) != ("SETTABLE", table.reg) or op.b < op.rk_base:
+            return
+        if copied:
+            # Stores can invoke __newindex and rebind a mutable captured
+            # receiver before the following store reads its slot.
+            if not 0 <= table.reg < floor or "[" in table.text:
+                return
+            if table.reg not in folder.immutable_slots and (
+                table.text in folder.captured or table.reg in folder.first_capture
+            ):
+                return
+        elif (table.text, table.reg) != (base.text, base.reg):
             return
         if high and copied:
             if ref.kind != "reg" or not 0 <= ref.reg == op.c < floor or "[" in ref.text:
@@ -1085,6 +1087,32 @@ def _saved_field_values(
     del out[first:]
 
 
+def _next_call_base(folder: Folder, pc: int, following: Statement | None) -> int | None:
+    """Find the scratch window released for a call after the last store."""
+    cfg = folder.ssa.cfg
+    code = cfg.code
+    after = pc + 1
+    if (
+        not following
+        or following.start != after
+        or after >= len(code)
+        or cfg.owner[after] != cfg.owner[pc]
+        or len(following.rhs) != 1
+        or following.rhs[0].kind not in ("call", "method")
+        or (call := following.rhs[0].pc) < after
+        or cfg.owner[call] != cfg.owner[after]
+        or code[call].name not in ("CALL", "TAILCALL")
+    ):
+        return None
+    base = code[call].a
+    lead = code[after]
+    if lead.a == base and (
+        lead.name in ("GETUPVAL", "GETGLOBAL") or (lead.name == "MOVE" and lead.b < base)
+    ):
+        return base
+    return None
+
+
 def _nil_field_stores(
     folder: Folder,
     out: list[Statement],
@@ -1097,7 +1125,6 @@ def _nil_field_stores(
     if (
         not jit
         or not folder.infer_order
-        or following is None
         or len(stmt.rhs) != 1
         or stmt.rhs[0].kind != "reg"
         or (floor := stmt.rhs[0].reg) < 0
@@ -1111,7 +1138,6 @@ def _nil_field_stores(
     width = len(init.lhs) - prefix
     cfg = folder.ssa.cfg
     code = cfg.code
-    after = stmt.pc + 1
     if (
         prefix < 0
         or width < 2
@@ -1121,28 +1147,13 @@ def _nil_field_stores(
         or (code[init.pc].name, code[init.pc].a, code[init.pc].b)
         != ("LOADNIL", floor - prefix, floor + width - 1)
         or cfg.owner[init.pc] != cfg.owner[stmt.pc]
-        or following.start != after
-        or after >= len(code)
-        or cfg.owner[after] != cfg.owner[stmt.pc]
-        or len(following.rhs) != 1
-        or following.rhs[0].kind not in ("call", "method")
-        or (call := following.rhs[0].pc) < after
-        or cfg.owner[call] != cfg.owner[after]
-        or code[call].name not in ("CALL", "TAILCALL")
     ):
         return
-
-    base = code[call].a
-    lead = code[after]
-    if (
-        lead.a != base
-        or (
-            lead.name not in ("GETUPVAL", "GETGLOBAL")
-            and not (lead.name == "MOVE" and lead.b < base)
-        )
-        or base not in (floor, floor - 1)
-    ):
+    call_base = _next_call_base(folder, stmt.pc, following)
+    released = call_base in (floor, floor - 1)
+    if prefix and not released:
         return
+    base = floor - 1 if call_base == floor - 1 else floor
     # A computed destination may reserve one slot below the nil range.
     # The next call has to release both windows before combining them.
     start = init.start
@@ -1234,6 +1245,11 @@ def _nil_field_stores(
         )
     )
     if introduced and introduced != list(range(introduced[0], introduced[0] + len(introduced))):
+        return
+    # Two new field keys in the opposite order from their stores prove
+    # they were parsed on a common left side. This also covers a final
+    # assignment or an append that immediately reuses the nil slots.
+    if not released and len(introduced) < 2:
         return
     stmt.lhs = tuple(targets)
     stmt.rhs = init.rhs
