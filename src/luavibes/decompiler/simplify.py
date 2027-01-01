@@ -10,6 +10,7 @@ from itertools import pairwise
 from ..analysis import Value
 from ..opcodes import Instruction
 from ..opcodes.tables import COMPARE
+from .assignments import upvalue_field_tables
 from .ast import Expr, Statement, invert, truth
 from .bindings import close_level
 from .fold import Folder, _single_value
@@ -2268,6 +2269,8 @@ def simplify(
                     _resource_repeat(stmt, after, counts, consumed, folder)
         if consumed:
             body[:] = [s for s in body if s.kind != "label" or s.dest not in consumed]
+        if not folder.register_windows and folder.ssa.cfg.code and folder.ssa.cfg.code[0].modern:
+            upvalue_field_tables(folder, body)
 
     visit(items)
     return {

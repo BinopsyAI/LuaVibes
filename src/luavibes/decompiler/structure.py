@@ -6,7 +6,7 @@ from bisect import bisect_left
 from collections import defaultdict
 from collections.abc import Callable, Sequence
 from dataclasses import replace
-from itertools import groupby
+from itertools import groupby, pairwise
 
 from ..errors import ReconstructionError
 from ..opcodes import Instruction
@@ -1227,6 +1227,99 @@ class Structurer:
             self._native_jump(pc + 1) and skip.target == after.target and pc + 1 in self.unreachable
         )
 
+    def _guarded_comparison_return(self, at: int, hi: int) -> Statement | None:
+        """Recover short-circuit operands feeding a LuaJIT comparison return."""
+        if not self.jump_bases or at + 7 >= hi:
+            return None
+        region = self.flat[at : at + 8]
+        guard, first, second, test, no, skip, yes, ret = region
+        if (
+            ret.kind != "return"
+            or len(ret.rhs) != 1
+            or ret.rhs[0].kind != "reg"
+            or ret.start != ret.pc
+            or test.kind != "branch"
+            or guard.body
+            or test.body
+            or self.code[test.pc].name not in ("EQ", "LT", "LE")
+            or not self._plain_jump(at + 5)
+            or test.dest != yes.start
+            or skip.dest != ret.start
+            or not self._closed(at + 1, at + 8, at)
+            or any(b.start != a.last + 1 for a, b in pairwise(region))
+        ):
+            return None
+        ref = ret.rhs[0]
+        reg = ref.reg
+        base = self.jump_bases
+        # Both predicates release the return slot before the materializer.
+        # An explicit assignment to a live local keeps that slot in frame.
+        if (
+            reg < 0
+            or base.get(self.native_pcs[guard.last]) != reg
+            or base.get(self.native_pcs[test.last]) != reg
+            or base.get(self.native_pcs[skip.pc]) != reg + 1
+            or guard.last != guard.pc + 1
+            or test.last != test.pc + 1
+            or any(
+                self.native_pcs[pc] != self.native_pcs[pc - 1] + 1 or pc in self.loop_hints
+                for pc in range(guard.start + 1, ret.pc + 1)
+            )
+            or not all(
+                stmt.kind == "assign"
+                and len(stmt.lhs) == len(stmt.rhs) == 1
+                and (stmt.lhs[0].kind, stmt.lhs[0].reg, stmt.lhs[0].text) == ("reg", reg, ref.text)
+                for stmt in (first, no, yes)
+            )
+            or not all(
+                stmt.start == stmt.pc == stmt.last
+                and self.code[stmt.pc].name == "LOADK"
+                and (stmt.rhs[0].kind, stmt.rhs[0].text) == ("literal", literal)
+                for stmt, literal in ((no, "false"), (yes, "true"))
+            )
+            or any(p.kind == "reg" and p.reg >= reg for p in test.rhs[0].walk())
+        ):
+            return None
+        if (
+            guard.dest == test.start
+            and self.code[guard.pc].name == "TEST"
+            and first.start == first.pc == first.last
+            and self.code[first.pc].name == "LOADK"
+            and (first.rhs[0].kind, first.rhs[0].text) == ("literal", "true")
+            and self._plain_jump(at + 2)
+            and second.dest == ret.start
+            and base.get(self.native_pcs[second.pc]) == reg + 1
+        ):
+            # The literal has its own exit. A bare negated test would
+            # compile to a jump into the final comparison materializer.
+            prefix = Expr("bin", "and", (invert(guard.rhs[0]), first.rhs[0]))
+            value = Expr("bin", "or", (prefix, test.rhs[0]))
+        elif (
+            guard.dest in (no.start, yes.start)
+            and self.code[guard.pc].name in ("EQ", "LT", "LE")
+            and self.code[first.pc].name == "CALL"
+            and first.rhs[0].kind in ("call", "method")
+            and second.kind == "branch"
+            and not second.body
+            and second.start == second.pc
+            and second.last == second.pc + 1
+            and self.code[second.pc].name == "TEST"
+            and self.code[second.pc].c == 0
+            and self.code[second.pc].a == reg
+            and second.dest == ret.start
+            and base.get(self.native_pcs[second.last]) == reg + 1
+        ):
+            # The call's false or nil result skips both Boolean loads and
+            # survives in the return slot. Preserve it as the left operand.
+            tail = Expr("bin", "and", (first.rhs[0].single(), test.rhs[0]))
+            if guard.dest == no.start:
+                value = Expr("bin", "and", (invert(guard.rhs[0]), tail))
+            else:
+                value = Expr("bin", "or", (guard.rhs[0], tail))
+        else:
+            return None
+        return replace(ret, start=guard.start, rhs=(value,))
+
     def _two_boolean_exits(self, at: int, hi: int) -> Statement | None:
         """Recover a LuaJIT short circuit with distinct false and true exits."""
         if not self.jump_bases or at + 7 >= hi:
@@ -1416,6 +1509,10 @@ class Structurer:
                 i = endpos
                 continue
             if s.kind == "branch":
+                if (ret := self._guarded_comparison_return(i, hi)) is not None:
+                    result.append(ret)
+                    i += 8
+                    continue
                 if (condition := self._two_boolean_exits(i, hi)) is not None:
                     result.append(condition)
                     i += 7

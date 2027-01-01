@@ -61,6 +61,12 @@ def _single_value(producer: Statement) -> Expr:
     return value if value.pc >= 0 else replace(value, pc=pc)
 
 
+def _literal_table(value: Expr) -> bool:
+    return value.kind == "table" and all(
+        node.kind in ("table", "pair", "literal") for node in value.walk()
+    )
+
+
 def _key(expr: Expr) -> str | None:
     """Comparable string or integer key. Computed keys and numeric aliases may overlap."""
     if expr.text:
@@ -332,6 +338,8 @@ class Folder:
             return None
         first = self.first_upvalue_uses()
         if first.get(op.b) != op.pc:
+            if self.jit and (direct := self._jit_self_upvalue_call(prev, op, first)) is not None:
+                return direct
             code = self.ssa.cfg.code
             if (
                 self.paired_tests
@@ -354,6 +362,61 @@ class Folder:
             return None
         keys = [uv for uv, at in first.items() if prev.start <= at <= prev.last and uv != op.b]
         return op.b < min(keys) if keys else None
+
+    def _jit_self_upvalue_call(
+        self, prev: Statement, store: Instruction, first: dict[int, int]
+    ) -> bool | None:
+        """Use an upvalue callee and a later argument to distinguish the LHS."""
+        assert self.jit is not None
+        ssa = self.ssa
+        cfg = ssa.cfg
+        code = cfg.code
+        base = store.a
+        dest_read = first.get(store.b, -1)
+        if (
+            prev.local
+            or prev.rhs[0].kind != "call"
+            or not 0 <= prev.start < dest_read < prev.pc == prev.last == store.pc - 1
+            or cfg.owner[prev.start] != cfg.owner[store.pc]
+            or base in self.first_capture
+            or (self.visible and self.visible[store.pc] & (1 << base))
+        ):
+            return None
+        callee, call, read = code[prev.start], code[prev.pc], code[dest_read]
+        if (
+            (callee.name, callee.a) != ("GETUPVAL", base)
+            or first.get(callee.b) != callee.pc
+            or (call.name, call.a, call.c) != ("CALL", base, 2)
+            or read.name != "GETUPVAL"
+            or (result := ssa.writes[call.pc].get(base)) is None
+            or ssa.uses.get(result) != [store.pc]
+        ):
+            return None
+
+        # The callee may be a fixed field chain. Each instruction for an
+        # argument then fills the next call slot, including in FR2 frames.
+        # With this layout the parser sees the callee before any argument.
+        arg_start = call.pc - call.b + 1
+        if call.b < 2 or not callee.pc < arg_start <= dest_read:
+            return None
+        if any(
+            op.name != "GETTABLE" or op.a != base or op.b != base or op.c < op.rk_base
+            for op in code[callee.pc + 1 : arg_start]
+        ):
+            return None
+        for arg, slot in zip(
+            code[arg_start : call.pc],
+            range(base + 1 + self.jit.call_gap, base + self.jit.call_gap + call.b),
+            strict=True,
+        ):
+            if arg.a != slot or not (
+                arg.name in ("GETUPVAL", "LOADK") or (arg.name == "MOVE" and arg.b < base)
+            ):
+                return None
+
+        # A temporary introduces the fresh callee first. A smaller
+        # destination descriptor must have been introduced by the LHS.
+        return store.b < callee.b
 
     def _literal_return(self, reg: int, after: int) -> bool:
         """A fresh constant followed by RET1 reclaims LuaJIT's lowest scratch slot."""
@@ -599,6 +662,43 @@ class Folder:
                 and self.jit.jit_jump_bases.get(self.jit.native_pcs[after]) == target.reg
             )
         return self.reclaimed(target.reg, after)
+
+    def released_table_store_slot(self, store: Instruction, reg: int) -> bool:
+        """Check the next frame boundary for a released constructor slot."""
+        cfg = self.ssa.cfg
+        after = store.pc + 1
+        if (
+            after >= len(cfg.code)
+            or after in self.targets
+            or cfg.owner[after] != cfg.owner[store.pc]
+        ):
+            return False
+        following = cfg.code[after]
+        return (
+            following.name == "SELF" and following.a == reg and following.b < reg
+        ) or self._returned_store_slot(following, reg)
+
+    def _direct_upvalue_table_write(self, prev: Statement, store: Statement, target: Expr) -> bool:
+        """Fold a private constructor into a modern named upvalue field."""
+        cfg = self.ssa.cfg
+        op = cfg.code[store.pc]
+        return (
+            self.infer_order
+            and op.name == "SETTABUP"
+            and op.version in ("5.4", "5.5")
+            and not op.k
+            and op.c == target.reg
+            and store.rhs == (target,)
+            and store.lhs[0].args[0].kind == "name"
+            and _literal_table(prev.rhs[0])
+            and cfg.code[prev.pc].name == "NEWTABLE"
+            and prev.last + 1 == store.pc
+            and prev.start >= 0
+            and cfg.owner[prev.start] == cfg.owner[store.pc]
+            and not self.observed(target, store.pc)
+            and self._field_order(prev, store) != "value"
+            and self.released_table_store_slot(op, target.reg)
+        )
 
     def _upvalue_arithmetic_window(
         self, prev: Statement, store: Instruction, first: dict[int, int]
@@ -2408,7 +2508,13 @@ class Folder:
                         for arg in address
                     )
                 )
-                exprs = s.rhs if direct_closure else (*address, *s.rhs)
+                # SETTABUP reads its upvalue receiver at the store. A
+                # private constructor can still use the slot below the
+                # next expression when earlier locals carry <close>.
+                if direct_closure or self._direct_upvalue_table_write(prev, s, target):
+                    exprs = s.rhs
+                else:
+                    exprs = (*address, *s.rhs)
             elif (
                 s.kind == "store"
                 and s.lhs[0].kind == "name"

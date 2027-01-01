@@ -128,6 +128,9 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 - [x] Rejoin private nested records on historical LuaJIT writers and restore short-circuit values in numeric fields and returned arrays.
 - [x] Recover a call with conditional arguments inside a comparison while preserving which operand runs first.
 - [x] Preserve LuaJIT calls that consume an expanding method result, along with the order of concatenation and guard evaluation in method arguments.
+- [x] Use capture numbering to distinguish a direct LuaJIT upvalue assignment from a call saved in a temporary.
+- [x] Recover guarded Boolean returns and method chains with shared return slots. Check nil, false and truthy operands.
+- [x] Rejoin literal table assignments after a to-be-closed declaration when later register use proves the constructor was private.
 
 ## Completion criteria
 

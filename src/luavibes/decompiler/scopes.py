@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 from .ast import Expr, Statement
 from .bindings import close_level, loop_depth, short_circuit_call
+from .fold import _literal_table
 
 if TYPE_CHECKING:
     from .lift import Lifter
@@ -449,7 +450,8 @@ def jit_skips(items: list[Statement], lift: Lifter) -> None:
 
 def private_tables(items: list[Statement], lift: Lifter) -> None:
     """End a temporary table's lifetime at its only store into another table."""
-    if not lift.folder.register_windows or lift.spilled or lift.compact:
+    modern = lift.v in ("5.4", "5.5")
+    if (not lift.folder.register_windows and not modern) or lift.spilled or lift.compact:
         return
     code, ssa = lift.code, lift.ssa
     out: list[Statement] = []
@@ -470,8 +472,20 @@ def private_tables(items: list[Statement], lift: Lifter) -> None:
             or ref.text in lift.nil_slots
             or ref.text in _refs(stmt.lhs)
             or not 0 <= stmt.pc == stmt.start == stmt.last
-            or code[stmt.pc].name not in ("SETTABLE", "SETFIELD", "SETI")
             or code[stmt.pc].c != ref.reg
+        ):
+            continue
+        op = code[stmt.pc]
+        saved_for_upvalue = (
+            modern
+            and lift.folder.infer_order
+            and op.name == "SETTABUP"
+            and not op.k
+            and stmt.lhs[0].args[0].kind == "name"
+            and lift.folder.released_table_store_slot(op, ref.reg)
+        )
+        if not saved_for_upvalue and (
+            not lift.folder.register_windows or op.name not in ("SETTABLE", "SETFIELD", "SETI")
         ):
             continue
         # A saved local would force the following calculation higher.
@@ -487,7 +501,7 @@ def private_tables(items: list[Statement], lift: Lifter) -> None:
             or ((scope := lift.names.scopes.get(ref.text)) and scope[1] != resume)
         ):
             continue
-        floor = min(ssa.writes[resume], default=-1)
+        floor = ref.reg if saved_for_upvalue else min(ssa.writes[resume], default=-1)
         if (
             floor < 0
             and lift.folder.jit
@@ -526,7 +540,7 @@ def private_tables(items: list[Statement], lift: Lifter) -> None:
             ):
                 break
             at -= 1
-        if at < 0 or at >= len(out) - 2:
+        if at < 0 or (not saved_for_upvalue and at == len(out) - 2):
             continue
         init = out[at]
         if (
@@ -540,6 +554,14 @@ def private_tables(items: list[Statement], lift: Lifter) -> None:
             and init.lhs[0].text == ref.text
             and init.rhs[0].kind == "table"
             and ref.text not in _refs(init.rhs)
+            and (
+                not saved_for_upvalue
+                or (
+                    at == len(out) - 2
+                    and _literal_table(init.rhs[0])
+                    and lift.folder._field_order(init, stmt) == "value"
+                )
+            )
         ):
             labels = {ref.text}
             for reg in reversed(range(floor, ref.reg)):

@@ -6,7 +6,7 @@ from dataclasses import dataclass, replace
 from itertools import pairwise
 
 from .ast import Expr, Statement
-from .fold import Folder, _single_value
+from .fold import Folder, _literal_table, _single_value
 
 
 def _copy(folder: Folder, stmt: Statement, base: int, source: int) -> bool:
@@ -339,6 +339,101 @@ def _upvalue_source(folder: Folder, part: Statement, store: Statement, reg: int)
         and value is not None
         and folder.ssa.uses.get(value) == [store.pc]
     )
+
+
+def _puc_upvalue_field_tables(
+    folder: Folder, out: list[Statement], stmt: Statement, first_write: dict[int, int]
+) -> None:
+    """Join consecutive constructors committed to one upvalue in reverse order."""
+    cfg = folder.ssa.cfg
+    if not folder.infer_order or not 0 < stmt.pc < len(cfg.code) or len(stmt.rhs) != 1:
+        return
+    write = cfg.code[stmt.pc]
+    base = stmt.rhs[0].reg
+    if (
+        write.version not in ("5.4", "5.5")
+        or write.name != "SETTABUP"
+        or base < 0
+        or not folder.released_table_store_slot(write, base)
+    ):
+        return
+    stores = [stmt]
+    end = len(out)
+    while end:
+        prev = out[end - 1]
+        if prev.pc != stmt.pc - len(stores):
+            break
+        op = cfg.code[prev.pc]
+        if (op.name, op.a, op.c) != ("SETTABUP", write.a, base + len(stores)):
+            break
+        stores.append(prev)
+        end -= 1
+    first = end - len(stores)
+    if len(stores) < 2 or first < 0:
+        return
+    sources = out[first:end]
+    start = cursor = sources[0].start
+    if start < 0 or cfg.owner[start] != cfg.owner[stmt.pc]:
+        return
+    first_use = folder._first_puc_constant_uses()
+    previous_key = -1
+    window = replace(sources[0], last=sources[-1].last)
+    for i, (source, store) in enumerate(zip(sources, stores, strict=True)):
+        reg = base + i
+        op = cfg.code[store.pc]
+        if (
+            store.kind != "assign"
+            or store.local
+            or not (store.start == store.pc == store.last)
+            or store.pc in folder.targets
+            or len(store.lhs) != 1
+            or store.lhs[0].kind != "field"
+            or store.lhs[0].args[0].kind != "name"
+            or len(store.rhs) != 1
+            or store.rhs[0].reg != op.c
+            or store.rhs[0].pc != op.pc
+            or op.k
+            or op.b <= previous_key
+            or first_use.get(op.b) != op.pc
+            or source.kind != "assign"
+            or source.local
+            or source.start != cursor
+            or len(source.lhs) != 1
+            or len(source.rhs) != 1
+            or source.lhs[0].kind != "reg"
+            or not _literal_table(source.rhs[0])
+            or cfg.code[source.pc].name != "NEWTABLE"
+            or first_write.get(reg) != first + i
+            or (source.pc, store.pc) in folder.retained_slots
+            or not _private(folder, source, source.lhs[0], store.rhs[0])
+        ):
+            return
+        cursor = source.last + 1
+        previous_key = op.b
+    if cursor != stores[-1].pc or folder._constant_order(window, stores[-1].pc) == "value":
+        return
+    # Fresh keys appear in source order, even though the VM commits the
+    # stores in reverse. The next expression frees the whole RHS window.
+    stmt.lhs = tuple(store.lhs[0] for store in stores)
+    stmt.rhs = tuple(_single_value(source) for source in sources)
+    stmt.start = start
+    for reg in range(base, base + len(stores)):
+        del first_write[reg]
+    del out[first:]
+
+
+def upvalue_field_tables(folder: Folder, items: list[Statement]) -> None:
+    """Recover private table assignments when close handling disables other joins."""
+    first_write: dict[int, int] = {}
+    out: list[Statement] = []
+    for stmt in items:
+        if stmt.kind == "assign":
+            _puc_upvalue_field_tables(folder, out, stmt, first_write)
+            for slot in stmt.lhs:
+                if slot.kind == "reg":
+                    first_write.setdefault(slot.reg, len(out))
+        out.append(stmt)
+    items[:] = out
 
 
 def _puc_rhs_window(folder: Folder, start: int, end: int, base: int) -> bool:
@@ -1163,6 +1258,7 @@ def assignments(folder: Folder, items: list[Statement]) -> None:
         if stmt.kind == "assign":
             if puc51:
                 _puc_upvalue_pair(folder, out, stmt, first_write)
+            _puc_upvalue_field_tables(folder, out, stmt, first_write)
             if (base := receivers.get(index)) is not None:
                 width = len(stmt.lhs)
                 first = len(out) - width
