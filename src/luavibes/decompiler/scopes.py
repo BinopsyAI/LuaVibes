@@ -810,6 +810,14 @@ def restore_scopes(items: list[Statement], lift: Lifter) -> None:
             else:
                 for new in later:
                     new.local = True
+                # Clear the pending proof only when this exact declaration
+                # has been placed at the native closure's scope boundary.
+                if physical and len(declaration.lhs) == len(declaration.rhs) == 1:
+                    name = declaration.lhs[0].text
+                    if declaration.rhs[0].kind == "function" and lift.names.recursive_siblings.get(
+                        name
+                    ) == (declaration.pc, end):
+                        del lift.names.recursive_siblings[name]
                 out[start:] = [
                     Statement(
                         "do",

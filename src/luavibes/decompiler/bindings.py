@@ -157,13 +157,20 @@ def iterator_captures(ssa: SSA, masks: dict[int, int], visible: list[int]) -> se
 
 
 def isolated_captures(
-    ssa: SSA, names: Names, masks: dict[int, int], visible: list[int], slots: dict[int, set[str]]
+    ssa: SSA,
+    names: Names,
+    masks: dict[int, int],
+    visible: list[int],
+    slots: dict[int, set[str]],
+    *,
+    infer_recursive_siblings: bool,
 ) -> set[int]:
-    """Separate a single nonrepeating capture from other uses of a stripped slot.
+    """Separate a nonrepeating capture lifetime from other uses of a stripped slot.
 
-    A definition and its closure can lie in different arms of a conditional.
     A private local can replace the cell if there is one reaching definition,
     it never flows into a merge and no write can affect the open binding.
+    A recursive declaration can share that definition with later closures
+    in its block. The emitter must place it in a scope ending at the close.
     """
     cfg = ssa.cfg
     if any(dst <= block.start for block in cfg.blocks.values() for dst in block.successors):
@@ -182,20 +189,32 @@ def isolated_captures(
     }
     result = set()
     for reg, captures in sites.items():
-        if len(captures) != 1 or len(names.scopes) + len(names.regs) > 145:
+        if len(names.scopes) + len(names.regs) > 145:
             continue
         pc = captures[0]
+        recursive = cfg.code[pc].a == reg
+        siblings = len(captures) > 1
+        if siblings and (
+            not infer_recursive_siblings or not recursive or cfg.owner[pc] not in cfg.idom
+        ):
+            continue
         ends = [at for at, mask in masks.items() if mask & (1 << reg)]
         if len(ends) != 1 or ends[0] <= pc or close_level(cfg.code[ends[0]]) < 0:
             continue
         # Self-recursion binds the destination, not the value it replaced.
-        recursive = cfg.code[pc].a == reg
         if updates.get(reg, set()) != ({pc} if recursive else set()):
             continue
         value = (ssa.writes if recursive else ssa.reads)[pc].get(reg)
         if value is None or value in merged or not value[1]:
             continue
         start = ssa.lifetimes[value][0]
+        if siblings and any(
+            not pc < site < ends[0]
+            or cfg.owner[site] != cfg.owner[pc]
+            or ssa.reads[site].get(reg) != value
+            for site in captures[1:]
+        ):
+            continue
         if (
             ssa.writes[start] != {reg: value}
             or start > pc
@@ -237,6 +256,8 @@ def isolated_captures(
                 names.values[old] = name
                 start = prior[0]
         names.scopes[name] = start + 1, ends[0]
+        if siblings:
+            names.recursive_siblings[name] = start, ends[0]
         slots[reg] = {name}
         result.add(reg)
     return result

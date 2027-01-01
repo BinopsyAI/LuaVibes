@@ -815,11 +815,12 @@ def reconstruct(
     """Reconstruct source and optional native PC mappings, without running a VM."""
     rejected: set[tuple[str, int]] = set()
     boxed_loops: set[str] = set()
+    boxed_recursive: set[str] = set()
     # A nested closure may already contain a proposed parent name when
     # folding reveals that the physical slot serves multiple bindings.
     # Re-render from the original chunk with ambiguous suggestions excluded.
     while True:
-        before = len(rejected) + len(boxed_loops)
+        before = len(rejected) + len(boxed_loops) + len(boxed_recursive)
         result = _reconstruct(
             chunk,
             table=table,
@@ -831,8 +832,9 @@ def reconstruct(
             jit_live_tables=jit_live_tables,
             excluded=rejected,
             boxed_loops=boxed_loops,
+            boxed_recursive=boxed_recursive,
         )
-        if len(rejected) + len(boxed_loops) == before:
+        if len(rejected) + len(boxed_loops) + len(boxed_recursive) == before:
             if strict:
                 result.require_strict()
             return result
@@ -850,6 +852,7 @@ def _reconstruct(
     jit_live_tables: bool,
     excluded: set[tuple[str, int]],
     boxed_loops: set[str],
+    boxed_recursive: set[str],
 ) -> Reconstruction:
     if chunk.inspection_only:
         raise ReconstructionError(f"source recovery unavailable for {chunk.version}, use --disasm")
@@ -1152,6 +1155,7 @@ def _reconstruct(
             ),
             compiler_profile,
             infer_loop_captures=path not in boxed_loops,
+            infer_recursive_siblings=path not in boxed_recursive,
         )
         lift.outer_names = occupied
         if legacy_order and p.templates:
@@ -1534,6 +1538,9 @@ def _reconstruct(
             # Hoisting would share a mutable upvalue between iterations.
             # Re-render with fresh cells when lexical placement fails.
             boxed_loops.add(path)
+        if names.recursive_siblings:
+            # The intended local scope did not survive statement folding.
+            boxed_recursive.add(path)
         lines.extend(render(items, record=mapping.record if mapping else None))
         if mapping:
             frames[path] = mapping.rows

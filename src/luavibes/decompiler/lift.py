@@ -36,6 +36,7 @@ class Lifter:
         compiler_profile: str | None,
         *,
         infer_loop_captures: bool,
+        infer_recursive_siblings: bool,
     ):
         self.p = p
         self.ssa = ssa
@@ -228,7 +229,14 @@ class Lifter:
             if version >= "5.1":
                 separate.update(bindings.iterator_captures(ssa, self.reset_slots, visible))
                 separate.update(
-                    bindings.isolated_captures(ssa, names, self.reset_slots, visible, capture_names)
+                    bindings.isolated_captures(
+                        ssa,
+                        names,
+                        self.reset_slots,
+                        visible,
+                        capture_names,
+                        infer_recursive_siblings=infer_recursive_siblings and version == "5.1",
+                    )
                 )
             if variant == "normalized":
                 separate.update(

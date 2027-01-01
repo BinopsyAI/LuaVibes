@@ -108,6 +108,11 @@ def _result_window(folder: Folder, stmt: Statement) -> bool:
         return False
     if kind == "concat":
         return op.name in ("SETGLOBAL", "SETTABUP")
+    if stmt.pc > 0 and kind in ("bin", "un") and op.name == "SETGLOBAL" and op.version == "5.1":
+        producer = folder.ssa.cfg.code[stmt.pc - 1]
+        # The store consumes the arithmetic result from the expression
+        # window. A previously bound operand is below that window.
+        return producer.a == op.a and (producer.semantic in BINARY or producer.name in UNARY)
     return folder.jit is not None and kind in ("call", "method") and op.name == "SETGLOBAL"
 
 
@@ -639,14 +644,26 @@ def _field_expression(folder: Folder, out: list[Statement], store: Statement) ->
     ):
         return False
     left = store.lhs[0]
+    op = folder.ssa.cfg.code[store.pc]
     key = left.kind == "index" and left.args[1].kind == "concat"
     if key:
         if store.rhs[0].kind not in ("literal", "reg"):
             return False
-    elif left.kind != "field" or store.rhs[0].kind not in ("call", "concat", "method"):
+    elif left.kind != "field":
         return False
+    elif store.rhs[0].kind not in ("call", "concat", "method"):
+        if store.pc < 1:
+            return False
+        producer = folder.ssa.cfg.code[store.pc - 1]
+        if (
+            folder.jit
+            or op.version != "5.1"
+            or store.rhs[0].kind not in ("bin", "un")
+            or producer.a != op.c
+            or (producer.semantic not in BINARY and producer.name not in UNARY)
+        ):
+            return False
     base = left.args[0]
-    op = folder.ssa.cfg.code[store.pc]
     if base.kind != "reg" or base.reg < 0 or folder.observed(base, store.pc):
         return False
     if key:
@@ -863,7 +880,7 @@ def _list(folder: Folder, out: list[Statement], stmt: Statement) -> bool:
             return False
         args = stmt.rhs[0].args
         base, fixed = args[1], args[3:-1]
-    if base.reg != op.a or not 0 < len(fixed) < 16:
+    if base.reg != op.a or not 0 < len(fixed) <= 16:
         return False
     at = _allocation(folder, out, base, stmt.pc)
     if at is None:
@@ -871,7 +888,14 @@ def _list(folder: Folder, out: list[Statement], stmt: Statement) -> bool:
     init = out[at]
     alloc = folder.ssa.cfg.code[init.pc]
     table = init.rhs[0]
-    if _table_sizes(alloc) != (len(fixed), len(table.args)) or not all(
+    array, records = _table_sizes(alloc)
+    if len(fixed) == 16:
+        # The first floating-byte bucket above the literal range is also
+        # exact. Seventeen is encoded as 17, leaving 16 as a singleton.
+        if alloc.version != "5.1" or alloc.b != 16:
+            return False
+        array = 16
+    if (array, records) != (len(fixed), len(table.args)) or not all(
         x.kind == "pair" and (_key(x) or "").startswith('"') for x in table.args
     ):
         return False

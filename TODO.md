@@ -23,6 +23,8 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 - [x] Allow explicit invocation of callbacks registered with inert recorders and closures returned by previous invocations.
 - [x] Preserve evidence from completed calls when a later result cannot be serialized.
 - [x] Retain detached tables along a registered callback path and distinguish missed side effects, one-sided errors and incompatible return counts.
+- [x] Recover closed recursive locals with sibling readers when the scope boundary can be verified.
+- [x] Rejoin private arithmetic operands in global assignments and nested Lua 5.1 records, including mixed list constructors with 16 fixed entries.
 
 ## Completion criteria
 
