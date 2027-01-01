@@ -419,7 +419,9 @@ class Folder:
             )
         return self.reclaimed(target.reg, after)
 
-    def reclaimed(self, reg: int, pc: int, *, lower_tables: bool = False) -> bool:
+    def reclaimed(
+        self, reg: int, pc: int, *, lower_tables: bool = False, guard_transfers: bool = False
+    ) -> bool:
         """Does the next expression start at this slot, even after lower-slot work?"""
         cfg = self.ssa.cfg
         start = pc
@@ -440,7 +442,19 @@ class Folder:
                 and cfg.code[pc + 1].name == "JMP"
                 and (cfg.code[pc + 1].target or 0) > pc + 1
             ):
+                branch = cfg.code[pc + 1].target
                 pc += 2
+                if (
+                    guard_transfers
+                    and branch == pc + 1
+                    and (
+                        (cfg.code[pc].name == "RETURN" and cfg.code[pc].b == 1)
+                        or (cfg.code[pc].name == "JMP" and (cfg.code[pc].target or 0) > branch)
+                    )
+                ):
+                    # This arm transfers control without using a slot.
+                    # The other arm still shows where the next window starts.
+                    pc = branch
             elif lower_tables and op.name == "NEWTABLE":
                 # An allocation directly into a lower slot does not use
                 # the expression window tracked by this scan.
@@ -3435,6 +3449,8 @@ class Folder:
         result = replace(table, args=(*fields, pair, *placeholders))
         if self.jit:
             result = place_constants(self.jit, start, result)
+            if self.legacy_order is not None and not self.reserved_keys[start]:
+                result = self.legacy_order.arrange(start, result, only_one_literal=True)
         init.rhs = (result,)
         init.last = store.last
         self.consumed.add((store.pc, reg))

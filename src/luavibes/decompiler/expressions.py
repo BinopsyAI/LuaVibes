@@ -205,7 +205,12 @@ def _operands(
             and value.kind in ("name", "index", "field", "call", "method")
             and (
                 (stmt.pc + 2 <= stmt.last and folder.reclaimed(reg, stmt.pc + 2))
-                or folder.reclaimed(reg, stmt.last + 1, lower_tables=folder.jit is not None)
+                or folder.reclaimed(
+                    reg,
+                    stmt.last + 1,
+                    lower_tables=folder.jit is not None,
+                    guard_transfers=op.version == "5.1" and folder.jit is None,
+                )
             )
         )
         if ref is not None and ref.pc >= 0:
@@ -309,7 +314,7 @@ def _upvalue_key(folder: Folder, out: list[Statement], stmt: Statement) -> None:
 
 
 def _tested_comparison(folder: Folder, out: list[Statement], stmt: Statement) -> None:
-    """Retain both compares when a private Boolean is itself tested for equality."""
+    """Rejoin a private comparison or short circuit before an equality test."""
     if (
         stmt.kind != "if"
         or stmt.pc != stmt.start
@@ -340,7 +345,7 @@ def _tested_comparison(folder: Folder, out: list[Statement], stmt: Statement) ->
         return
     if (
         value.kind != "bin"
-        or value.text not in ("==", "~=", "<", ">", "<=", ">=")
+        or value.text not in ("==", "~=", "<", ">", "<=", ">=", "and", "or")
         or not _private_value(folder, part, ref, stmt.start)
     ):
         return
@@ -1204,6 +1209,35 @@ def _jit_argument(folder: Folder, out: list[Statement], store: Statement) -> Non
     del out[index:]
 
 
+def _jit_global_table(folder: Folder, init: Statement, store: Statement) -> bool:
+    """Confirm that a completed global constructor occupied a scratch slot."""
+    jit = folder.jit
+    code = folder.ssa.cfg.code
+    ref = store.rhs[0]
+    pc = store.pc
+    if (
+        jit is None
+        or code[init.pc].name != "NEWTABLE"
+        or code[pc].name != "SETGLOBAL"
+        or code[pc].a != ref.reg
+        or pc + 1 >= len(code)
+        or not _private_value(folder, init, ref, store.start)
+    ):
+        return False
+    closure = code[pc + 1]
+    if closure.name != "CLOSURE" or closure.a != ref.reg:
+        return False
+    following = pc + 2 + len(jit.children[closure.bx].upvalues)
+    # The next global function uses the same scratch slot after publication.
+    # Capture bookkeeping words belong to the closure itself.
+    return (
+        following < len(code)
+        and folder.ssa.cfg.owner[pc] == folder.ssa.cfg.owner[following]
+        and code[following].name == "SETGLOBAL"
+        and code[following].a == ref.reg
+    )
+
+
 def recover_values(folder: Folder, items: list[Statement], helper: str | None) -> bool:
     """Retry statement joins after recovering short-circuit values and child tables."""
     keep = False
@@ -1245,8 +1279,16 @@ def recover_values(folder: Folder, items: list[Statement], helper: str | None) -
                     and _binding(out[-1])
                     # Resolving a conditional operand may have just
                     # completed an expression feeding a name write.
-                    and out[-1].rhs[0].kind in ("bin", "call", "method", "concat")
-                    and folder._direct_name_write(out[-1], stmt, stmt.rhs[0])
+                    and (
+                        (
+                            out[-1].rhs[0].kind in ("bin", "call", "method", "concat")
+                            and folder._direct_name_write(out[-1], stmt, stmt.rhs[0])
+                        )
+                        or (
+                            out[-1].rhs[0].kind == "table"
+                            and _jit_global_table(folder, out[-1], stmt)
+                        )
+                    )
                 ):
                     joined_value = folder.inline_temporary(out[-1], stmt, stmt.rhs[0])
                     if joined_value is not None:

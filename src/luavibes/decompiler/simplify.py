@@ -1090,9 +1090,8 @@ def _private_test_initializer(
 ) -> bool:
     """The two arms initialize a slot before any closure can observe it."""
     if (
-        not folder.paired_tests
+        not folder.register_windows
         or folder.jit
-        or producer.rhs[0].kind not in ("call", "method")
         or not 0 <= producer.pc <= producer.last == gate.start - 1
         or gate.last != gate.pc + 1
         or fallback.start != gate.last + 1
@@ -1101,17 +1100,45 @@ def _private_test_initializer(
         return False
     ssa = folder.ssa
     cfg = ssa.cfg
-    call, test, jump = (cfg.code[pc] for pc in (producer.pc, gate.pc, gate.last))
+    load, test, jump = (cfg.code[pc] for pc in (producer.pc, gate.pc, gate.last))
     join = fallback.last + 1
     reg = ref.reg
     phi = ssa.phis.get(join, {}).get(reg)
     previous = ssa.writes[producer.pc].get(reg)
     alternate = ssa.writes[fallback.pc].get(reg)
+    if (load.name, load.a, load.c) != ("CALL", reg, 2):
+        # A read can occupy the scratch slot of a bare assignment.
+        # Its sole consumer writes the name before LOADNIL reclaims
+        # the same slot for a later local binding.
+        if (
+            load.name not in ("GETGLOBAL", "GETTABLE", "GETTABUP", "GETUPVAL", "GETFIELD", "GETI")
+            or load.a != reg
+            or phi is None
+            or join + 1 >= len(cfg.code)
+            or folder.observed(ref, join + 1)
+            or join + 1 in folder.targets
+        ):
+            return False
+        store, reset = cfg.code[join : join + 2]
+        name_store = (store.name in ("SETGLOBAL", "SETUPVAL") and store.a == reg) or (
+            store.name == "SETTABUP"
+            and store.c == reg
+            and (not store.k if store.modern else store.c < store.rk_base)
+        )
+        if (
+            not name_store
+            or reset.name != "LOADNIL"
+            or set(ssa.writes[reset.pc]) != {reg}
+            or ssa.uses.get(phi.value) != [join]
+        ):
+            return False
+    elif not folder.paired_tests or producer.rhs[0].kind not in ("call", "method"):
+        return False
     return (
-        (call.name, call.a, call.c) == ("CALL", reg, 2)
-        and (test.name, test.a) == ("TEST", reg)
+        (test.name, test.a) == ("TEST", reg)
         and jump.name == "JMP"
         and jump.target == join
+        and close_level(jump) < 0
         and not any(pc in folder.targets for pc in range(producer.start + 1, join))
         and previous is not None
         and alternate is not None

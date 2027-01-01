@@ -403,13 +403,15 @@ class LegacyOrder:
             ):
                 self._child(child, store)
 
-    def arrange(self, pc: int, table: Expr) -> Expr:
+    def arrange(self, pc: int, table: Expr, *, only_one_literal: bool = False) -> Expr:
         keys = self.templates.get(pc)
         if not keys or not len(keys) <= len(table.args) <= _MAX_KEYS:
             return table
+        reserved = self.reserved.get(pc, set())
+        if only_one_literal and (not reserved or len(keys) != len(reserved) + 1):
+            return table
         ids = {literal(k, "5.1"): i for i, k in enumerate(keys)}
         inputs: list[bytes] = []
-        reserved = self.reserved.get(pc, set())
         reserved_positions: dict[bytes, int] = {}
         positions = [-1] * len(keys)
         for i, field in enumerate(table.args):
@@ -476,12 +478,43 @@ class LegacyOrder:
             if reserved
             else None
         )
-        order = live_order if live_order is not None else _match(inputs, constants, saved)
+        if saved is not None and len(constants) == 1:
+            order = self._single_reserved_field(pc, table, inputs, constants[0], saved)
+        else:
+            order = live_order if live_order is not None else _match(inputs, constants, saved)
         if order is None or order == list(range(len(inputs))):
             return table
         if pc not in self.live_sites:
             self.changed.add(pc)
         return replace(table, args=tuple(table.args[i] for i in order))
+
+    def _single_reserved_field(
+        self, pc: int, table: Expr, keys: list[bytes], static: int, saved: list[int]
+    ) -> list[int] | None:
+        """Place one literal without crossing the field that created the template."""
+        if static == 0 or len(keys) != len(saved):
+            return None
+        first = table.args[0]
+        hint = self.p.jit_tables[pc]
+        native = self.p.native_pcs
+        if not (native[pc] < hint.previous_object_pc <= native[first.pc] <= hint.next_object_pc):
+            return None
+        # The first dynamic name already allocated TDUP. After it, moving
+        # this constant leaves every runtime write and GC operand in order.
+        # Compare the entire serialized hash, including occupied nil keys.
+        buckets = [_bucket(key) for key in keys]
+        capacity = 1 << (len(keys) - 1).bit_length()
+        if _nodes(saved, buckets, capacity=capacity) != saved:
+            # A constructor with this wire order would disagree with the
+            # layout obtained by loading the original chunk.
+            return None
+        dynamic = [i for i in range(len(keys)) if i != static]
+        positions = [static, *range(1, static), *range(static + 1, len(keys))]
+        for position in positions:
+            order = [*dynamic[:position], static, *dynamic[position:]]
+            if _nodes(order, buckets) == saved:
+                return order
+        return None
 
     def restore_insertions(self, items: list[Statement]) -> None:
         """Replay the loader's writes when growing a literal cannot model them."""
