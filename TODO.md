@@ -67,6 +67,9 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 - [x] Recover a captured iteration variable across a Lua 5.1 `break` and distinguish it from earlier scratch slots and later local declarations.
 - [x] Check that a loop's nested `do` blocks, Boolean initializers and LuaJIT `elseif` captures end at their original close instructions.
 - [x] Preserve the order of conditional field writes and table constructors when a callback can reassign the destination.
+- [x] Distinguish a LuaJIT loop's shared `break` from an independent break in each branch using the jump destinations and stack levels.
+- [x] Separate saved call results from temporary operands across Lua 5.1 guards and later table assignments.
+- [x] Recover lazy LuaJIT indices, arithmetic defaults and an assignment that keeps its previous value on one path.
 
 ## Completion criteria
 

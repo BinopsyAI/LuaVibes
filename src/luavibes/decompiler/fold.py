@@ -496,7 +496,13 @@ class Folder:
         )
 
     def reclaimed(
-        self, reg: int, pc: int, *, lower_tables: bool = False, guard_transfers: bool = False
+        self,
+        reg: int,
+        pc: int,
+        *,
+        lower_tables: bool = False,
+        guard_transfers: bool = False,
+        tested_choice: bool = False,
     ) -> bool:
         """Does the next expression start at this slot, even after lower-slot work?"""
         cfg = self.ssa.cfg
@@ -505,7 +511,7 @@ class Folder:
             if reg in self.ssa.reads[pc]:
                 return False
             if reg in self.ssa.writes[pc]:
-                return True
+                return not tested_choice or self._tested_choice_reclaims(reg, pc)
             op = cfg.code[pc]
             if any(n >= reg for n in (*self.ssa.reads[pc], *self.ssa.writes[pc])):
                 return False
@@ -549,6 +555,34 @@ class Folder:
             ):
                 return False
         return False
+
+    def _tested_choice_reclaims(self, reg: int, pc: int) -> bool:
+        """A literal in an operand-valued choice is tested in the free slot."""
+        cfg = self.ssa.cfg
+        if pc < 2 or pc + 4 >= len(cfg.code) or pc in self.targets:
+            return False
+        branch, alternate, load, test, done, fallback = cfg.code[pc - 2 : pc + 4]
+        if (
+            (branch.name != "TEST" and branch.semantic not in COMPARE)
+            or (alternate.name, alternate.target) != ("JMP", fallback.pc)
+            or (load.name, load.a) != ("LOADK", reg)
+            or (test.name, test.a, test.c) != ("TEST", reg, 1)
+            or test.pc in self.targets
+            or done.pc in self.targets
+            or (done.name, done.target) != ("JMP", fallback.pc + 1)
+            or set(cfg.blocks[fallback.pc].predecessors) != {alternate.pc, cfg.owner[test.pc]}
+            or reg in self.ssa.reads[fallback.pc]
+            or (first := self.ssa.writes[pc].get(reg)) is None
+            or (last := self.ssa.writes[fallback.pc].get(reg)) is None
+            or (phi := self.ssa.phis.get(fallback.pc + 1, {}).get(reg)) is None
+        ):
+            return False
+        # Assigning the choice to an already active local loads the first
+        # literal above it and copies via TESTSET. An unrelated overwrite
+        # (for example, an assignment inside an if arm) cannot prove reuse.
+        return set(phi.incoming.values()) == {first, last} and self.ssa.private_join(
+            phi, branch.pc, fallback.pc + 1
+        )
 
     def method_base(self, pc: int) -> int | None:
         """LuaJIT saves a receiver above its method before loading the callee."""
@@ -868,7 +902,7 @@ class Folder:
             and producer.a == reg
             and producer.c == 2
             and prev.pc + 1 == op.pc
-            and op.semantic in COMPARE
+            and (op.semantic in COMPARE or op.name == "TEST")
             and cfg.code[op.pc + 1].name == "JMP"
             and (cfg.code[op.pc + 1].target or 0) > after
             and self._reserved_across_tests(reg, after)
@@ -909,7 +943,19 @@ class Folder:
             return True
         if (
             op.name == "TEST"
-            and first.semantic in ("LOADK", "LOADBOOL")
+            and (
+                first.semantic in ("LOADK", "LOADBOOL")
+                or (
+                    self.paired_tests
+                    and not self.jit
+                    and first.name == "NEWTABLE"
+                    and not first.b
+                    and not first.c
+                    and producer.name == "CALL"
+                    and producer.a == reg
+                    and producer.c == 2
+                )
+            )
             and first.a == reg
             and cfg.code[target.pc + 1].target == after + 1
             and after + 1 < len(cfg.code)
@@ -967,6 +1013,14 @@ class Folder:
             later = first.pc + 1 + len(self.jit.children[first.bx].upvalues)
             if later < len(cfg.code) and cfg.owner[producer.pc] == cfg.owner[later]:
                 next_store = cfg.code[later]
+                if (
+                    next_store.name == "CLOSURE"
+                    and next_store.a == first.a + 1
+                    and self.jit.native_pcs[later] == self.jit.native_pcs[first.pc] + 1
+                ):
+                    # Consecutive local functions also expose the retained
+                    # receiver when neither one is stored immediately.
+                    return True
                 if (
                     next_store.name == "SETTABLE"
                     and next_store.a < reg
@@ -1035,8 +1089,9 @@ class Folder:
             return False
         # PUC 5.1 and LuaJIT fetch the table before either the key or
         # the RHS. Even if a call replaces the upvalue, the register
-        # still holds the original table. Require immediate slot reuse.
+        # still holds the original table. Require evidence of slot reuse.
         op = self.ssa.cfg.code[store.pc]
+        code = self.ssa.cfg.code
         after = store.pc + 1
         if (
             op.name != "SETTABLE"
@@ -1053,7 +1108,19 @@ class Folder:
                     and ref.reg in self.ssa.writes[after]
                 )
             )
-            or not (self.reclaimed(ref.reg, after) or self.method_base(after) == ref.reg)
+            or not (
+                self.reclaimed(ref.reg, after)
+                or self.method_base(after) == ref.reg
+                or (
+                    not self.jit
+                    and prev.start == prev.pc == prev.last == op.pc - 1
+                    and code[prev.pc].name == "GETUPVAL"
+                    and op.pc not in self.targets
+                    and not self.observed(ref, op.pc)
+                    and all(reg <= ref.reg for reg in self.ssa.reads[op.pc])
+                    and self.reclaimed(ref.reg, after, guard_transfers=True, tested_choice=True)
+                )
+            )
             or ref.reg in self.ssa.reads[after]
         ):
             return False
@@ -1104,6 +1171,21 @@ class Folder:
             right.kind == "literal"
             or (right.kind == "reg" and "[" not in right.text)
             or (right.kind == "table" and not right.args)
+            or (
+                self.jit is not None
+                and left.kind == "field"
+                and right.kind == "table"
+                and op.c == ref.reg + 1
+                and op.b >= op.rk_base
+                and code[prev.pc].name == "GETUPVAL"
+                and code[after].name == "GETUPVAL"
+                and code[after].a == ref.reg
+                and self.ssa.cfg.owner[prev.pc] == self.ssa.cfg.owner[after]
+                and code[prev.pc + 1].name == "NEWTABLE"
+                and code[prev.pc + 1].a == op.c
+                and self.ssa.writes[prev.pc + 1].get(op.c) == self.ssa.reads[op.pc].get(op.c)
+                and not any(x.reg == ref.reg for x in right.walk())
+            )
             or (
                 right.kind in ("name", "field", "index", "call", "method", "bin", "concat")
                 and ref.reg < op.c < op.rk_base
@@ -3307,6 +3389,75 @@ class Folder:
             inside is not None and outside is not None and 0 <= dst < inside and outside <= inside
         )
 
+    def _threaded_self_choice(self, arm: Statement, else_start: int) -> Statement | None:
+        """A self-copy tests the destination and skips only the fallback."""
+        if arm.kind != "if" or arm.other or len(arm.body) != 1 or len(arm.rhs) != 1:
+            return None
+        test = arm.rhs[0]
+        if test.kind == "bin" and test.text == "or":
+            left, right = test.args
+        elif (
+            test.kind == "un"
+            and test.text == "not "
+            and test.args[0].kind == "bin"
+            and test.args[0].text == "and"
+        ):
+            a, b = test.args[0].args
+            left, right = invert(a), invert(b)
+        else:
+            return None
+        stmt = arm.body[0]
+        if (
+            stmt.kind != "assign"
+            or stmt.local
+            or len(stmt.lhs) != 1
+            or len(stmt.rhs) != 1
+            or stmt.lhs[0].kind != "reg"
+            or stmt.rhs[0].kind not in ("literal", "call", "method", "reg")
+            or not 0 <= arm.start <= arm.last - 3
+            or else_start >= len(self.ssa.cfg.code)
+            or not arm.last + 1 == stmt.start <= stmt.pc == stmt.last == else_start - 2
+        ):
+            return None
+        dest = stmt.lhs[0]
+        negated = right.kind == "un" and right.text == "not "
+        read = right.args[0] if negated else right
+        if (
+            read.kind != "reg"
+            or read.text != dest.text
+            or read.reg != dest.reg
+            or read.pc != arm.last - 1
+            or read.reg < 0
+            or "[" in read.text
+            or self.observed(read, read.pc)
+        ):
+            return None
+        cfg = self.ssa.cfg
+        prev, check, skip = cfg.code[arm.last - 2 : arm.last + 1]
+        store, end = cfg.code[else_start - 2 : else_start]
+        if (
+            prev.name != "JMP"
+            or prev.target != stmt.start
+            or (check.name, check.a, check.c) != ("TEST", read.reg, int(negated))
+            or skip.name != "JMP"
+            or skip.target != end.pc
+            or store.name not in ("LOADK", "MOVE")
+            or store.a != read.reg
+            or cfg.owner[stmt.start] != cfg.owner[store.pc]
+            or end.name != "JMP"
+            or end.target is None
+            or end.target <= else_start
+            or cfg.owner[end.pc] != end.pc
+            or set(cfg.blocks[end.pc].predecessors) != {cfg.owner[skip.pc], cfg.owner[store.pc]}
+        ):
+            return None
+        # A statement guard would jump directly past the enclosing
+        # else. Here the result reuses an existing register on one arm.
+        op = "and" if negated else "or"
+        first = Expr("bin", op, (invert(left) if negated else left, read))
+        value = Expr("bin", "or" if negated else "and", (first, _single_value(stmt)))
+        return replace(stmt, start=arm.start, rhs=(value,))
+
     def _upvalue_field_value(self, tmp: Statement, store: Statement) -> Expr | None:
         """Recover a private RHS when the upvalue-field key was interned first."""
         if store.kind != "assign" or len(store.lhs) != 1 or len(store.rhs) != 1 or store.pc < 0:
@@ -3430,6 +3581,8 @@ class Folder:
             )
         ):
             output[-1] = choice
+        elif self.jit and output and else_start is not None:
+            output[-1] = self._threaded_self_choice(output[-1], else_start) or output[-1]
         items[:] = output
 
     def _field_order(self, tmp: Statement, store: Statement) -> Literal["key", "value"] | None:
@@ -3489,6 +3642,36 @@ class Folder:
         # provides no reason to break up an existing constructor.
         return "key" if first[key] > stop else None
 
+    def _conditional_operand(self, store: Statement) -> Expr | None:
+        """Find the private input of a direct write or a single arithmetic operation."""
+        left = store.lhs[0]
+        code = self.ssa.cfg.code
+        read = store.rhs[0]
+        if self.jit and read.kind == "bin" and left.kind == "field" and store.pc > 0:
+            op = code[store.pc]
+            if op.name != "SETTABLE" or op.b < op.rk_base or not op.a < op.c < op.rk_base:
+                return None
+            # A numeric operation can update the joined RHS slot in
+            # place, before the field is assigned to its receiver.
+            arithmetic = code[store.pc - 1]
+            read, constant = read.args
+            if (
+                store.start != arithmetic.pc
+                or store.pc in self.targets
+                or read.pc != arithmetic.pc
+                or constant.kind != "literal"
+                or arithmetic.semantic not in BINARY
+                or arithmetic.c < arithmetic.rk_base
+                or not arithmetic.a == arithmetic.b == op.c
+                or (result := self.ssa.writes[arithmetic.pc].get(op.c)) is None
+                or self.ssa.reads[op.pc].get(op.c) != result
+                or self.ssa.uses.get(result) != [op.pc]
+            ):
+                return None
+        if read.kind != "reg":
+            return None
+        return read
+
     def _saved_conditional_store(self, pending: list[Statement], store: Statement) -> int:
         """Consume an indexed assignment's address and lazy value together."""
         if (
@@ -3498,13 +3681,14 @@ class Folder:
             or len(store.rhs) != 1
             or store.pc < 0
             or store.lhs[0].kind not in ("field", "index")
-            or store.rhs[0].kind != "reg"
-            or "[" in store.rhs[0].text
         ):
             return 0
         code = self.ssa.cfg.code
         op = code[store.pc]
         left = store.lhs[0]
+        read = self._conditional_operand(store)
+        if read is None or "[" in read.text:
+            return 0
         base = left.args[0]
         key = left.args[1] if left.kind == "index" else None
         receiver, tmp = pending[-2:]
@@ -3529,7 +3713,7 @@ class Folder:
             or base.pc != store.pc
             or op.a != base.reg
             or op.c != base.reg + width - 1
-            or store.rhs[0].reg != op.c
+            or read.reg != op.c
             or op.c not in self.ssa.phis.get(store.start, {})
             or any(node.reg == op.c for expr in tmp.rhs for node in expr.walk())
             or not self.reclaimed(op.a, store.pc + 1)
@@ -3572,6 +3756,31 @@ class Folder:
             return self.observed(ref, pc) or bool(self.visible[pc] & (1 << ref.reg))
         return ref.text in self.captured
 
+    def _boolean_field(self, tmp: Statement, store: Statement) -> bool:
+        """LuaJIT materialized a truth value in a reclaimed field slot."""
+        if (
+            not self.jit
+            or store.pc < 3
+            or len(store.lhs) != 1
+            or store.lhs[0].kind != "field"
+            or (value := tmp.rhs[0]).kind != "un"
+            or value.text != "not "
+            or value.args[0].kind != "un"
+            or value.args[0].text != "not "
+        ):
+            return False
+        a, jump, b, write = self.ssa.cfg.code[store.pc - 3 : store.pc + 1]
+        return (
+            a.name == b.name == "LOADK"
+            and jump.name == "JMP"
+            and jump.target == write.pc
+            and a.a == b.a == write.c
+            and write.name == "SETTABLE"
+            and write.b >= write.rk_base
+            and write.a < write.c < write.rk_base
+            and self.reclaimed(write.c, write.pc + 1)
+        )
+
     def _conditional_store(self, tmp: Statement, store: Statement) -> bool:
         """Inline a private conditional result into a stable field or indexed write."""
         if (
@@ -3584,12 +3793,12 @@ class Folder:
                 )
             )
             or len(store.rhs) != 1
-            or store.rhs[0].kind != "reg"
+            or (read := self._conditional_operand(store)) is None
             or len(tmp.rhs) != 1
-            or tmp.rhs[0].kind != "bin"
-            or store.rhs[0].reg not in self.ssa.phis.get(store.start, {})
+            or (tmp.rhs[0].kind != "bin" and not self._boolean_field(tmp, store))
+            or read.reg not in self.ssa.phis.get(store.start, {})
             or any(
-                n.kind == "reg" and n.reg == store.rhs[0].reg and n.text == store.rhs[0].text
+                n.kind == "reg" and n.reg == read.reg and n.text == read.text
                 for n in tmp.rhs[0].walk()
             )
         ):
@@ -3610,7 +3819,7 @@ class Folder:
                     op.name != "SETTABLE"
                     or base.pc != store.pc
                     or key.pc != store.pc
-                    or (op.a, op.b, op.c) != (base.reg, key.reg, store.rhs[0].reg)
+                    or (op.a, op.b, op.c) != (base.reg, key.reg, read.reg)
                     or not 0 <= key.reg < op.c
                     or not 0 <= base.reg < op.c
                     or self._conditional_address_observed(key, op.pc, register_key)
@@ -3628,13 +3837,23 @@ class Folder:
                 return False
         if (
             base.kind != "reg"
-            or base.reg == store.rhs[0].reg
+            or (
+                read is not store.rhs[0]
+                and (
+                    not self.reclaimed(read.reg, op.pc + 1)
+                    or base.pc != op.pc
+                    or base.reg != op.a
+                    or op.c != read.reg
+                    or self.observed(base, op.pc)
+                )
+            )
+            or base.reg == read.reg
             or (
                 self._conditional_address_observed(base, op.pc, register_key)
                 and not (
                     op.name == "SETTABLE"
                     and op.b >= op.rk_base
-                    and op.a == base.reg < op.c == store.rhs[0].reg
+                    and op.a == base.reg < op.c == read.reg
                     and base.pc == store.pc
                     and (
                         self.jit
@@ -3936,12 +4155,17 @@ class Folder:
         phi = self.ssa.phis.get(store.start, {}).get(ref.reg)
         if phi:
             if (
-                tmp.rhs[0].kind != "bin"
-                or not (
-                    tmp.rhs[0].text in ("and", "or")
+                not (
+                    self._boolean_field(tmp, store)
                     or (
-                        self.ssa.cfg.code[store.pc].name in ("SETTABLE", "SETFIELD", "SETI")
-                        and tmp.rhs[0].text in ("==", "~=", "<", "<=", ">", ">=")
+                        tmp.rhs[0].kind == "bin"
+                        and (
+                            tmp.rhs[0].text in ("and", "or")
+                            or (
+                                self.ssa.cfg.code[store.pc].name in ("SETTABLE", "SETFIELD", "SETI")
+                                and tmp.rhs[0].text in ("==", "~=", "<", "<=", ">", ">=")
+                            )
+                        )
                     )
                 )
                 or self.ssa.reads[ref.pc].get(ref.reg) != phi.value

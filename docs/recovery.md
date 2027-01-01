@@ -114,6 +114,8 @@ For a concatenated field value, the same table name can occur on both sides of a
 
 LuaJIT can reuse a temporary after assigning a new table to a lower register. Conversely, two consecutive closure stores can show that the first receiver still occupies a local slot. The emitter checks which register the next closure uses and which table receives it before deciding whether to keep a local.
 
+LuaJIT can send two jumps to the same loop exit even if the source had a single `break` after an `if` statement. When the first jump keeps more locals live than the final jump, LuaVibes can recover a shared `break`. A jump that closes a captured variable needs separate handling.
+
 Lua treats `_` as an ordinary variable. If a debug table identifies several unused results of the same call or vararg assignment as `_`, LuaVibes can preserve their spelling. When one of those values is read, written or captured, separate names protect the binding. A missing result still occupies its original position.
 
 One register can hold several locals at different times. The decompiler can give a captured value its own local if all paths preserve that binding. In a `for` loop, the loop header and closing instructions can show that each iteration has its own binding. Two callbacks created in the same iteration can then share changes to that local while callbacks from earlier iterations retain their own values.

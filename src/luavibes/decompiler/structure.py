@@ -734,6 +734,24 @@ class Structurer:
             return False
         return self._native_jump(item.pc)
 
+    def _threaded_break(self, skip: int, leave: int, exit_loop: int | None) -> bool:
+        """A LuaJIT arm skip can be threaded through the shared break."""
+        if (
+            not self.jump_bases
+            or not 0 <= skip < leave < len(self.flat)
+            or not self._plain_jump(skip)
+            or not self._plain_jump(leave)
+        ):
+            return False
+        out = self.edges[skip]
+        if self.edges[leave] != out or not self._leaves_loop(out, exit_loop):
+            return False
+        skip_pc = self.native_pcs[self.flat[skip].pc]
+        leave_pc = self.native_pcs[self.flat[leave].pc]
+        # An arm skip keeps the locals of the loop alive until the join.
+        # An actual break drops them, like the last jump at the join.
+        return self.jump_bases[skip_pc] > self.jump_bases[leave_pc]
+
     def _repeat_false(self, head: int, tail: int) -> bool:
         """LuaJIT emits a fall-through JMP and a second JMP back for until false."""
         if not self.jump_bases or tail <= head or tail in self.labels or tail - 1 in self.labels:
@@ -1222,6 +1240,12 @@ class Structurer:
                     last = self.flat[end - 1]
                     out = self.edges.get(end - 1, -1)
                     join = hi if out in follow and out >= hi else out
+                    # The then arm skips to the break after the else.
+                    # A recursive elseif walk ends just before that break.
+                    if end <= hi - 1 and self._threaded_break(end - 1, hi - 1, exit_loop):
+                        out = join = hi - 1
+                    elif end < hi and hi in follow and self._threaded_break(end - 1, hi, exit_loop):
+                        out = join = hi
                     explicit = False
                     if (
                         end > i + 1

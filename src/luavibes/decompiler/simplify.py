@@ -1197,6 +1197,32 @@ def _private_test_initializer(
             return False
     elif not folder.paired_tests or producer.rhs[0].kind not in ("call", "method"):
         return False
+    elif (
+        phi is None
+        and join + 1 < len(cfg.code)
+        and (test.name, test.a, test.c) == ("TEST", reg, 1)
+        and jump.name == "JMP"
+        and jump.target == join
+        and fallback.start == fallback.pc == fallback.last
+        and cfg.code[fallback.pc].name == "NEWTABLE"
+        and previous is not None
+        and alternate is not None
+        and ssa.reads[gate.pc].get(reg) == previous
+        and ssa.uses.get(previous) == [gate.pc]
+        and not ssa.uses.get(alternate)
+        and not any(pc in folder.targets for pc in range(producer.start + 1, join))
+        and not folder.observed(ref, join + 1)
+        and join + 1 not in folder.targets
+    ):
+        # A second constructor can immediately replace the unused
+        # initializer. Its temporary sits above the existing binding
+        # and the MOVE installs it before a later closure is created.
+        fresh, move = cfg.code[join : join + 2]
+        return (
+            (fresh.name, fresh.a) == ("NEWTABLE", reg + 1)
+            and (move.name, move.a, move.b) == ("MOVE", reg, reg + 1)
+            and folder.first_capture.get(reg, -1) > move.pc
+        )
     return (
         (test.name, test.a) == ("TEST", reg)
         and jump.name == "JMP"

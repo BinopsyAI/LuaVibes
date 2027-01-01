@@ -331,6 +331,24 @@ def _operands(
         )
         if ref is not None and ref.pc >= 0:
             read = folder.ssa.cfg.code[ref.pc]
+            if (
+                folder.jit
+                and read.semantic in BINARY
+                and read.a == read.b == reg
+                and reg < read.c < read.rk_base
+                and read.pc == op.pc
+                and value.kind == "bin"
+                and value.text in ("and", "or")
+                and reg in folder.ssa.phis.get(end, {})
+                and any(
+                    test.name == "TESTSET" and test.a == reg < test.b
+                    for test in folder.ssa.cfg.code[part.start : part.last]
+                )
+            ):
+                # The short circuit writes a lower local. Its update and the
+                # later arithmetic use that same slot, leaving the right
+                # operand a separate scratch window.
+                break
             if read.semantic in ("EQ", "LT", "LE") and ref.pc + 3 <= stmt.last:
                 load, test = folder.ssa.cfg.code[ref.pc + 2 : ref.pc + 4]
                 if (
@@ -613,6 +631,142 @@ def _logical_index_store(folder: Folder, out: list[Statement], stmt: Statement) 
     stmt.rhs = (replace(stmt.rhs[0], args=(_single_value(src), _single_value(value))),)
     stmt.start = dst.start
     del out[-3:]
+
+
+def _jit_field_fallback(folder: Folder, out: list[Statement], store: Statement) -> None:
+    """A folded arithmetic default can complete a read-or-write of the same field."""
+    if (
+        not folder.jit
+        or len(out) < 2
+        or store.kind != "assign"
+        or len(store.lhs) != 1
+        or len(store.rhs) != 1
+        or store.lhs[0].kind != "field"
+        or store.rhs[0].kind != "reg"
+        or store.pc != store.start
+    ):
+        return
+    init, guard = out[-2:]
+    if (
+        not _binding(init)
+        or init.rhs[0].kind != "field"
+        or not 0 <= init.start == init.pc == init.last
+        or init.last + 1 != guard.pc
+        or guard.start != guard.pc
+        or guard.kind != "if"
+        or guard.other
+        or len(guard.body) != 1
+        or guard.pc + 1 != guard.last
+        or len(guard.rhs) != 1
+        or guard.rhs[0].kind != "un"
+        or guard.rhs[0].text != "not "
+        or not _binding(fallback := guard.body[0])
+        or fallback.start != guard.last + 1
+        or fallback.pc != fallback.last
+        or fallback.last + 1 != store.pc
+        or fallback.rhs[0].kind != "bin"
+    ):
+        return
+    ssa = folder.ssa
+    code = ssa.cfg.code
+    read, test, branch = code[init.pc : guard.last + 1]
+    write = code[store.pc]
+    reg = read.a
+    if (
+        read.name != "GETTABLE"
+        or write.name != "SETTABLE"
+        or not 0 <= write.a == read.b < reg == write.c < write.rk_base
+        or not read.c == write.b >= write.rk_base
+        or (test.name, test.a, test.c) != ("TEST", reg, 1)
+        or branch.name != "JMP"
+        or branch.target != store.pc
+        or code[fallback.pc].semantic not in BINARY
+        or any(
+            x.kind != "reg" or x.reg != reg or x.text != init.lhs[0].text
+            for x in (guard.rhs[0].args[0], fallback.lhs[0], store.rhs[0])
+        )
+        or (start := ssa.writes[init.pc].get(reg)) is None
+        or (finish := ssa.writes[fallback.pc].get(reg)) is None
+        or ssa.reads[guard.pc].get(reg) != start
+        or (phi := ssa.phis.get(store.pc, {}).get(reg)) is None
+        or phi.incoming != {ssa.cfg.owner[branch.pc]: start, ssa.cfg.owner[fallback.pc]: finish}
+        or not folder.reclaimed(reg, store.pc + 1)
+    ):
+        return
+    value = Expr("bin", "or", (_single_value(init), _single_value(fallback)))
+    tmp = replace(fallback, rhs=(value,), start=init.start)
+    if folder._conditional_store(tmp, store):
+        del out[-2:]
+
+
+def _jit_lazy_index_store(folder: Folder, out: list[Statement], store: Statement) -> None:
+    """Rejoin a private lookup whose lazy key was evaluated after its table."""
+    jit, ssa = folder.jit, folder.ssa
+    code = ssa.cfg.code
+    if (
+        not jit
+        or len(out) < 2
+        or store.kind != "assign"
+        or store.local
+        or len(store.lhs) != 1
+        or len(store.rhs) != 1
+        or store.lhs[0].kind != "field"
+        or store.rhs[0].kind != "index"
+        or not 0 <= store.start == store.pc - 1
+        or store.last != store.pc
+        or store.pc + 1 >= len(code)
+        or store.pc in folder.targets
+        or not all(_binding(part) for part in out[-2:])
+    ):
+        return
+    table, key = store.rhs[0].args
+    receiver, choice = out[-2:]
+    lookup, put, after = code[store.start : store.pc + 2]
+    slot = lookup.a
+    base = store.lhs[0].args[0]
+    if (
+        lookup.name != "GETTABLE"
+        or (lookup.b, lookup.c) != (slot, slot + 1)
+        or put.name != "SETTABLE"
+        or not 0 <= put.a < slot == put.c
+        or put.b < put.rk_base
+        or (base.kind, base.reg, base.pc) != ("reg", put.a, put.pc)
+        or (table.reg, table.pc) != (slot, lookup.pc)
+        or (key.reg, key.pc) != (slot + 1, lookup.pc)
+        or any("[" in ref.text for ref in (base, table, key))
+        # A copied local snapshots its original value. A bare local
+        # in a LuaJIT index is read after evaluating the key.
+        or receiver.rhs[0].kind == "reg"
+        or choice.rhs[0].kind != "bin"
+        or choice.rhs[0].text not in ("and", "or")
+        or key.reg not in ssa.phis.get(lookup.pc, {})
+        or not _private_value(folder, choice, key, lookup.pc)
+        or not _private_value(folder, receiver, table, choice.start)
+        or (result := ssa.writes[lookup.pc].get(slot)) is None
+        or ssa.reads[put.pc].get(slot) != result
+        or ssa.uses.get(result) != [put.pc]
+    ):
+        return
+    # An exit can release the lookup's slots. A jump with a higher frame
+    # can carry explicit locals even when the store is their last reader.
+    if after.name == "RETURN":
+        released = after.b != 0 and all(reg < slot for reg in ssa.reads[after.pc])
+    else:
+        released = (
+            after.name == "JMP"
+            and after.target is not None
+            and after.target > after.pc
+            and jit.jit_jump_bases.get(jit.native_pcs[after.pc]) == slot
+        )
+    if (
+        not released
+        or folder._field_order(replace(store, start=receiver.start, last=lookup.pc), store)
+        == "value"
+    ):
+        return
+    store.start = receiver.start
+    store.rhs = (replace(store.rhs[0], args=(_single_value(receiver), _single_value(choice))),)
+    del out[-2:]
 
 
 def _upvalue_key(folder: Folder, out: list[Statement], stmt: Statement) -> None:
@@ -1950,6 +2104,8 @@ def recover_values(folder: Folder, items: list[Statement], helper: str | None) -
                 _parallel_upvalues(folder, out, stmt)
                 _indexed_arithmetic_store(folder, out, stmt)
                 _logical_index_store(folder, out, stmt)
+                _jit_field_fallback(folder, out, stmt)
+                _jit_lazy_index_store(folder, out, stmt)
                 _upvalue_key(folder, out, stmt)
                 _tested_comparison(folder, out, stmt)
                 _tested_method_receiver(folder, out, stmt)
