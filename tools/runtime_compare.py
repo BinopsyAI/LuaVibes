@@ -47,7 +47,7 @@ def engine(chunk: Chunk) -> str:
     raise LuaError("no matching isolated interpreter")
 
 
-MAX_INVOCATIONS = 15
+MAX_INVOCATIONS = 64
 SUBSTITUTES = (
     "nil",
     "false",

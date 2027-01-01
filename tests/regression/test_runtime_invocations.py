@@ -39,7 +39,7 @@ def test_invocation_wire_order_and_shared_tables() -> None:
         b'{"args":[],"invoke":[]}',
         b'{"args":[],"invoke":"first"}',
         b'{"args":[],"calls":2,"invoke":[{"args":[]}]}',
-        b'{"args":[],"invoke":[' + b",".join([b'{"args":[]}'] * 16) + b"]}",
+        b'{"args":[],"invoke":[' + b",".join([b'{"args":[]}'] * 65) + b"]}",
         b'{"args":[],"invoke":[{"arg":[]}]}',
         b'{"args":[],"invoke":[{"args":[],"path":{}}]}',
         b'{"args":[],"invoke":[{"args":[],"path":[1,2,3,4,5]}]}',
@@ -61,7 +61,55 @@ def test_invocation_limits() -> None:
         packet("S", b"x", [], invoke=(Invocation((b"x" * 8192,) * 64),))
 
 
+def test_final_call_can_reuse_the_last_permitted_prior_result() -> None:
+    source = b'{"args":[],"invoke":[' + b'{"args":[]},' * 63
+    (row,) = read_vectors(b"[" + source + b'{"from_call":63,"args":[]}]}]')
+    assert packet("T", b"x", [], invoke=row["invoke"]).endswith(b"R 63 1 0 0\n")
+    with pytest.raises(ValueError, match="earlier invocation"):
+        read_vectors(b"[" + source + b'{"from_call":64,"args":[]}]}]')
+
+
 if os.environ.get("LUAVIBES_TEST_KVM") == "1":
+
+    @pytest.mark.parametrize("profile", ["lua51", "lua54", "lnum32", "luajit-v2.0", "luajit-fr1"])
+    def test_many_callbacks_keep_the_budget_and_last_result(profile: str) -> None:
+        body = """local t = {}
+        for i=1,64 do
+          local key=i
+          t[i]=function(v)
+            if key==64 then LAST end
+            return key, v
+          end
+        end
+        return t"""
+        calls = tuple(Invocation((False,), path=(i,)) for i in range(1, 65))
+
+        def case(last: str, length: int = 64) -> bytes:
+            return packet("T", body.replace("LAST", last).encode(), [], invoke=calls[:length])
+
+        ordinary, control, partial, changed, limited, late = run_guest(
+            profile,
+            [
+                case("return key,v"),
+                case("return key,v"),
+                case("return key,v", 63),
+                case("return key,v,nil"),
+                case("while true do end"),
+                case("return unknown()"),
+            ],
+        )
+        assert [outcome(r) for r in (ordinary, control, partial, changed, limited, late)] == [
+            "ok",
+            "ok",
+            "opaque",
+            "ok",
+            "timeout",
+            "blocked",
+        ]
+        report = assessment([(ordinary, control)])
+        assert report["grade"] == "behavior-match"
+        assert report["original"][0]["return_counts"] == [1] + [2] * 64
+        assert assessment([(ordinary, changed)])["grade"] == "behavior-mismatch"
 
     @pytest.mark.parametrize("profile", ["lua51", "lua54", "lnum32", "luajit-v2.0", "luajit-fr1"])
     def test_guest_observes_exports_and_rejects_incomplete_runs(profile: str) -> None:

@@ -237,7 +237,7 @@ When all runs succeed and the only difference is a permutation of identical reco
 
 ## Calling returned and registered closures
 
-An input vector can include up to 15 `invoke` entries after one initial call. The initial call keeps its 50,000-instruction limit. Each invocation gets at most 50,000 instructions, and plans longer than three invocations divide the same 150,000-instruction follow-up budget evenly. The existing event, output and guest resource limits still apply.
+An input vector can include up to 64 `invoke` entries after one initial call. The initial call keeps its 50,000-instruction limit. Each invocation gets at most 50,000 instructions, and plans longer than three invocations divide the same 150,000-instruction follow-up budget evenly. A 64-call plan allows 2,343 instructions per callback. The existing event, output and guest resource limits still apply. Each snapshot keeps earlier results observable, so very large result tables can exhaust the output budget even if every individual callback finishes.
 
 For example, suppose a function returns a table containing a counter closure.
 

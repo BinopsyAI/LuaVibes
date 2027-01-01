@@ -48,8 +48,10 @@ def test_select_table_supplied_before_the_plan() -> None:
         packet("T", b"x", [{}], invoke=(Invocation(({},)), *row["invoke"]))
     actions = (Invocation((), path=(1,), input_table=1),) * 15
     assert b"V15\n" in packet("T", b"x", [{}], invoke=actions)
-    with pytest.raises(ValueError, match="15"):
-        packet("T", b"x", [{}], invoke=actions * 2)
+    full = actions * 4 + actions[:4]
+    assert b"V64\n" in packet("T", b"x", [{}], invoke=full)
+    with pytest.raises(ValueError, match="64"):
+        packet("T", b"x", [{}], invoke=full + actions[:1])
 
 
 @pytest.mark.parametrize(

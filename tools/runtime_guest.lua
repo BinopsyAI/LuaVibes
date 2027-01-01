@@ -449,7 +449,7 @@ if options then
   end
   if extra then
     local total=tonumber(assert(extra:match("^V(%d+)$")))
-    assert(total>=1 and total<=15 and repeats==1 and mode~="C")
+    assert(total>=1 and total<=64 and repeats==1 and mode~="C")
     local supplied=retained.n
     for i=1,total do
       local spec=assert(read("*l"))

@@ -123,6 +123,7 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 - [x] Recover LuaJIT method calls with several conditional arguments. Test the time at which an open final call reads captured arguments.
 - [x] Preserve Lua 5.1 parallel assignments through multiple field receivers, including writes to aliased tables.
 - [x] Compare ordinary LuaJIT source, reloaded dumps and alternate table layouts independently. Explain event permutations without changing the comparison grade.
+- [x] Allow up to 64 explicit callbacks within the same total instruction budget. Verify the last callback's result, side effects and timeout handling.
 
 ## Completion criteria
 
