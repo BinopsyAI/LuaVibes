@@ -81,6 +81,8 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 - [x] Restore parallel Lua 5.1 upvalue assignments when reverse stores and capture order identify one assignment.
 - [x] Rejoin lazy indices and record fields after verifying which table and key the VM saved.
 - [x] Distinguish a saved field receiver from a temporary overwritten by its lookup, and keep comparison results in the intended capture slots.
+- [x] Recover Lua 5.4 and 5.5 indexed updates after computing a key that can rebind the captured table.
+- [x] Check guarded local updates and nested constructor choices with debug information and with stripped bytecode.
 
 ## Completion criteria
 

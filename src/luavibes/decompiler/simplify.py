@@ -6,6 +6,7 @@ from collections import Counter
 from dataclasses import replace
 from itertools import pairwise
 
+from ..opcodes.tables import COMPARE
 from .ast import Expr, Statement, invert, truth
 from .bindings import close_level
 from .fold import Folder, _single_value
@@ -100,6 +101,143 @@ def _guard(
     return Expr("bin", "or", (invert(stmt.rhs[0]), value)), False
 
 
+def _nested_field_guard(
+    arm: Statement, default: Statement, label: Statement, store: Statement, folder: Folder
+) -> Expr | None:
+    """Recover chained tests whose private value feeds a named field."""
+    ssa = folder.ssa
+    cfg = ssa.cfg
+    code = cfg.code
+    dst = default.lhs[0]
+    start, end = arm.start, label.start
+    if (
+        not 0 <= start < default.start <= default.last == end - 1
+        or not end == store.pc < len(code)
+        or end - start > 64
+        or store.kind != "assign"
+        or len(store.lhs) != 1
+        or store.lhs[0].kind != "field"
+        or len(store.rhs) != 1
+        or not _same(store.rhs[0], dst)
+        or dst.text in folder.local_names
+        or _reads(default.rhs[0], dst)
+        or code[end].name != "SETFIELD"
+        or code[end].k
+        or code[end].a + 1 != code[end].c
+        or code[end].c != dst.reg
+        or folder.observed(dst, end)
+        or folder.jit
+        or not code[end].modern
+        or (phi := ssa.phis.get(end, {}).get(dst.reg)) is None
+        or ssa.reads[end].get(dst.reg) != phi.value
+        or ssa.uses.get(phi.value) != [end]
+        or not ssa.private_join(phi, start, end)
+        or any(reg > dst.reg for reg in cfg.blocks[end].live_in)
+    ):
+        return None
+    for pc in range(start, end):
+        if (
+            code[pc].name in ("CLOSE", "TBC")
+            or any(reg < dst.reg for reg in cfg.effects[pc].writes)
+            or (folder.visible and folder.visible[pc] >> dst.reg)
+            or (
+                pc > start
+                and (block := cfg.blocks.get(pc)) is not None
+                and any(
+                    pred < 0 or not start < cfg.blocks[pred].stop <= end
+                    for pred in block.predecessors
+                )
+            )
+        ):
+            return None
+
+    tests: list[Expr] = []
+    expected = start
+    prefix: list[Statement] = []
+    while arm.kind == "if" and not arm.other and len(arm.rhs) == 1 and arm.body:
+        if not (
+            expected == (prefix[0].start if prefix else arm.start)
+            and expected <= arm.start <= arm.pc < arm.last < default.start
+            and arm.last == arm.pc + 1
+            and code[arm.last].name == "JMP"
+            and code[arm.last].target == default.start
+            and (code[arm.pc].name == "TEST" or code[arm.pc].semantic in COMPARE)
+        ):
+            return None
+        test = arm.rhs[0]
+        predicate = arm
+        for tmp in reversed(prefix):
+            if (
+                not _assignment(tmp)
+                or tmp.lhs[0].reg < dst.reg
+                or any(
+                    (tmp.pc, node.pc) in folder.retained_slots
+                    for node in test.walk()
+                    if node.reg == tmp.lhs[0].reg
+                )
+                or (inlined := folder.inline_temporary(tmp, predicate, test)) is None
+            ):
+                return None
+            test = inlined
+            predicate = replace(predicate, start=tmp.start, rhs=(test,))
+        if (
+            predicate.start < arm.start
+            and code[arm.pc].name == "EQK"
+            and test.kind == "bin"
+            and test.text in ("==", "~=")
+            and test.args[1].kind == "literal"
+            and test.args[0].kind != "literal"
+            and folder._constant_order(replace(predicate, last=arm.pc - 1), arm.pc, code[arm.pc].b)
+            == "key"
+        ):
+            test = replace(test, args=(test.args[1], test.args[0]))
+        tests.append(replace(test, span=(predicate.start, arm.last)))
+        expected = arm.last + 1
+        body = arm.body
+        if body[-1].kind == "if" and body[-1].last == default.start - 1:
+            break
+        prefix, arm = body[:-1], body[-1]
+    else:
+        return None
+
+    if len(body) != 2:
+        return None
+    value, gate = body
+    if (
+        not _assignment(value)
+        or not _same(value.lhs[0], dst)
+        or value.lhs[0].reg != dst.reg
+        or value.start != expected
+        or not value.last + 1 == gate.start == gate.pc
+        or gate.last != gate.pc + 1
+        or gate.other
+        or len(gate.body) != 1
+        or gate.body[0].kind != "goto"
+        or gate.body[0].dest != label.dest
+        or len(gate.rhs) != 1
+        or not _same(gate.rhs[0], dst)
+        or code[gate.pc].name != "TEST"
+        or code[gate.pc].a != dst.reg
+        or not code[gate.pc].k
+        or code[gate.last].name != "JMP"
+        or code[gate.last].target != end
+        or (chosen := ssa.writes[value.pc].get(dst.reg)) is None
+        or ssa.reads[gate.pc].get(dst.reg) != chosen
+        or phi.incoming.get(cfg.owner[gate.last]) != chosen
+    ):
+        return None
+    result = _single_value(value)
+    for test in reversed(tests):
+        result = Expr("bin", "and", (test, result))
+    if any(
+        node.reg >= dst.reg or node.kind in ("function", "wrapped", "raw")
+        for expr in (result, default.rhs[0])
+        for node in expr.walk()
+    ):
+        return None
+    return result
+
+
 def _diamonds(
     items: list[Statement], counts: Counter[int], folder: Folder, follow: Statement | None
 ) -> None:
@@ -128,6 +266,20 @@ def _diamonds(
             # assignment must then stay outside the combined expression.
             if _reads(guard, dst):
                 break
+        if (
+            start == at - 1
+            and counts[label.dest] == 1
+            and start > 0
+            and at + 1 < len(items)
+            and (
+                field_guard := _nested_field_guard(
+                    items[start - 1], fallback, label, items[at + 1], folder
+                )
+            )
+            is not None
+        ):
+            start -= 1
+            value = Expr("bin", "or", (field_guard, value))
         removed = at - 1 - start
         if removed and (label is follow or removed == counts[label.dest]):
             counts[label.dest] -= removed
@@ -1264,6 +1416,37 @@ def _private_test_initializer(
     )
 
 
+def _tested_local_update(gate: Statement, write: Statement, reg: int, folder: Folder) -> bool:
+    """Recognize a lazy update that evaluates its copied operand above the local."""
+    ssa = folder.ssa
+    code = ssa.cfg.code
+    join = write.last + 1
+    if (
+        not folder.register_windows
+        or not code[gate.pc].modern
+        or code[gate.pc].a != reg
+        or gate.start != gate.pc
+        or gate.last != gate.pc + 1
+        or write.start != gate.last + 1
+        or (code[gate.last].name, code[gate.last].target) != ("JMP", join)
+    ):
+        return False
+    for op in code[write.start : write.last]:
+        if (
+            op.name == "TESTSET"
+            and op.a == reg < op.b
+            and (code[op.pc + 1].name, code[op.pc + 1].target) == ("JMP", join)
+            and (value := ssa.reads[op.pc].get(op.b)) is not None
+            and (lifetime := ssa.lifetimes.get(value)) is not None
+            and write.start <= (start := lifetime[0]) < op.pc
+            and ssa.writes[start].get(op.b) == value
+        ):
+            # An initializer would evaluate this operand in the result slot.
+            # The higher temporary and the copy down require an active local.
+            return True
+    return False
+
+
 def _group(
     items: list[Statement],
     folder: Folder,
@@ -1301,6 +1484,7 @@ def _group(
                 and result[-1].last + 1 == s.start
                 and (
                     initial.get(test.text, s.start) <= result[-1].start
+                    or _tested_local_update(s, write, test.reg, folder)
                     or (
                         result[-1].rhs[0].kind == "bin"
                         and result[-1].rhs[0].text in ("==", "~=", "<", "<=", ">", ">=")

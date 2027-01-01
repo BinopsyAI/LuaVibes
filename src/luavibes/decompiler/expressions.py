@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import replace
 
-from ..opcodes.tables import BINARY, UNARY
+from ..opcodes.tables import BINARY, MM, UNARY
 from .assignments import assignments
 from .ast import Expr, Statement, invert
 from .fold import Folder, _before, _key, _record_minimum, _single_value, _table_sizes
@@ -1524,7 +1524,8 @@ def _upvalue_key_store(folder: Folder, out: list[Statement], store: Statement) -
     lookup, receiver = out[-2:]
     left = store.lhs[0]
     table, key = left.args
-    code = folder.ssa.cfg.code
+    cfg = folder.ssa.cfg
+    code = cfg.code
     op = code[store.pc]
     if (
         not op.modern
@@ -1533,11 +1534,7 @@ def _upvalue_key_store(folder: Folder, out: list[Statement], store: Statement) -
         or op.b != op.a + 1
         or not _binding(lookup)
         or not _binding(receiver)
-        or lookup.start != lookup.last
         or receiver.start != receiver.last
-        or code[lookup.pc].name not in ("GETFIELD", "GETI", "GETTABLE")
-        or lookup.rhs[0].kind not in ("field", "index")
-        or any(operand.reg >= op.a for operand in lookup.rhs[0].walk())
         or code[receiver.pc].name != "GETUPVAL"
         or receiver.rhs[0].kind != "name"
         or "[" in receiver.rhs[0].text
@@ -1545,9 +1542,38 @@ def _upvalue_key_store(folder: Folder, out: list[Statement], store: Statement) -
         or not _private_value(folder, receiver, table, store.start)
     ):
         return
-    # The compiler emits the relocatable lookup before GETUPVAL, then
-    # assigns the lower register to the upvalue. Separate locals swap
-    # those registers, and evaluating the receiver early changes a rebind.
+    producer = code[lookup.pc]
+    key_value = lookup.rhs[0]
+    if any(operand.reg >= op.a for operand in key_value.walk()):
+        return
+    if producer.name in ("GETFIELD", "GETI", "GETTABLE"):
+        if lookup.start != lookup.last or key_value.kind not in ("field", "index"):
+            return
+    else:
+        value = store.rhs[0]
+        # A binary key owns its metamethod fallback word. The RHS must
+        # already be a lower slot or an encoded constant at SETTABLE.
+        if (
+            not (
+                (producer.name in UNARY and key_value.kind == "un" and lookup.last == lookup.pc)
+                or (
+                    producer.semantic in BINARY
+                    and key_value.kind == "bin"
+                    and lookup.last == lookup.pc + 1
+                    and code[lookup.last].name in MM
+                )
+            )
+            or producer.a != op.b
+            or cfg.owner[lookup.start] != cfg.owner[store.pc]
+            or not store.start == store.pc == store.last
+            or (
+                not op.k
+                and (value.kind != "reg" or (value.reg, value.pc) != (op.c, op.pc) or op.c >= op.a)
+            )
+        ):
+            return
+    # The compiler relocates the finished key above the late receiver.
+    # Combining both expressions preserves that register and evaluation order.
     store.lhs = (replace(left, args=(receiver.rhs[0], _single_value(lookup))),)
     store.start = lookup.start
     folder.consumed.update(((store.pc, table.reg), (store.pc, key.reg)))
@@ -1595,7 +1621,22 @@ def _upvalue_store_guard(folder: Folder, out: list[Statement], stmt: Statement) 
         or code[body.start + 1].name != "GETUPVAL"
         or code[body.start + 1].a != ref.reg
         or not _binding(guard)
-        or guard.start != guard.last
+        or (
+            guard.start != guard.last
+            and not (
+                guard.last == guard.pc == guard.start + 2
+                and code[guard.start].name in ("GETFIELD", "GETI", "GETTABLE")
+                and code[guard.start].a == ref.reg + 1
+                and code[guard.start + 1].name == "GETUPVAL"
+                and code[guard.start + 1].a == ref.reg
+                and code[guard.pc].name == "GETTABLE"
+                and code[guard.pc].a == code[guard.pc].b == ref.reg
+                and code[guard.pc].c == ref.reg + 1
+                and guard.rhs[0].kind == "index"
+                and guard.rhs[0].args[0].kind == "name"
+                and guard.rhs[0].args[1].kind in ("field", "index")
+            )
+        )
         or guard.last + 1 != stmt.start
         or guard.lhs[0].text in folder.local_names
         or guard.rhs[0].kind not in ("field", "index")
@@ -1610,6 +1651,79 @@ def _upvalue_store_guard(folder: Folder, out: list[Statement], stmt: Statement) 
         test = folder._ordered_test(guard, stmt, ref)
     stmt.rhs = (test.substitute(ref, _single_value(guard)),)
     stmt.start = out.pop().start
+
+
+def _late_field_guard(folder: Folder, out: list[Statement], store: Statement) -> None:
+    """A recovered key can expose a private short circuit feeding SETFIELD."""
+    if (
+        not out
+        or store.kind != "assign"
+        or len(store.lhs) != 1
+        or len(store.rhs) != 1
+        or store.lhs[0].kind != "field"
+    ):
+        return
+    ssa = folder.ssa
+    code = ssa.cfg.code
+    op = code[store.pc]
+    ref = store.rhs[0]
+    if (
+        op.name != "SETFIELD"
+        or op.k
+        or store.start != store.pc
+        or ref.kind != "reg"
+        or ref.pc != op.pc
+        or not op.a < op.c == ref.reg
+        or (phi := ssa.phis.get(store.pc, {}).get(ref.reg)) is None
+    ):
+        return
+    part = out[-1]
+    count = 1
+    if part.kind == "if":
+        guard = part
+        if (
+            len(out) < 2
+            or len(guard.body) != 1
+            or guard.other
+            or not _binding(first := out[-2])
+            or not _binding(last := guard.body[0])
+            or first.last + 1 != guard.start
+            or guard.pc != guard.start
+            or guard.last != guard.pc + 1
+            or last.start != guard.last + 1
+            or last.last + 1 != store.pc
+            or first.rhs[0].kind != "index"
+            or last.rhs[0].kind != "index"
+            or len(guard.rhs) != 1
+            or guard.rhs[0].kind != "un"
+            or guard.rhs[0].text != "not "
+            or any(
+                q.kind != "reg" or q.reg != ref.reg or q.text != ref.text
+                for q in (first.lhs[0], last.lhs[0], guard.rhs[0].args[0])
+            )
+            or code[guard.pc].name != "TEST"
+            or code[guard.pc].a != ref.reg
+            or not code[guard.pc].k
+            or code[guard.last].name != "JMP"
+            or code[guard.last].target != store.pc
+            or ssa.writes[first.pc].get(ref.reg) != ssa.reads[guard.pc].get(ref.reg)
+            or phi.incoming
+            != {
+                ssa.cfg.owner[guard.last]: ssa.writes[first.pc].get(ref.reg),
+                ssa.cfg.owner[last.pc]: ssa.writes[last.pc].get(ref.reg),
+            }
+        ):
+            return
+        part = replace(
+            last,
+            start=first.start,
+            rhs=(Expr("bin", "or", (_single_value(first), _single_value(last))),),
+        )
+        count = 2
+    if not _binding(part) or folder._field_order(part, store) != "key":
+        return
+    if folder._conditional_store(part, store):
+        del out[-count:]
 
 
 def _indexed_record_store(folder: Folder, out: list[Statement], store: Statement) -> None:
@@ -2785,6 +2899,7 @@ def recover_values(folder: Folder, items: list[Statement], helper: str | None) -
                 _lazy_upvalue_index_store(folder, out, stmt)
                 _upvalue_key_store(folder, out, stmt)
                 _upvalue_store_guard(folder, out, stmt)
+                _late_field_guard(folder, out, stmt)
                 _indexed_record_store(folder, out, stmt)
                 _indexed_assignment(folder, out, stmt)
                 _saved_index_receiver(folder, out, stmt)

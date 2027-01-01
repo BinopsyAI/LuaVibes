@@ -11,7 +11,7 @@ from ..chunk.prototype import Prototype
 from ..ir import list_width_55
 from ..literals import global_identifier, identifier, literal
 from ..opcodes import Instruction
-from ..opcodes.tables import BINARY, COMPARE, UNARY
+from ..opcodes.tables import BINARY, COMPARE, MM, UNARY
 from ..patterns.policy import Guidance
 from .ast import Expr, Statement, invert
 from .jit_order import LegacyOrder
@@ -887,6 +887,25 @@ class Folder:
             or op.semantic in BINARY
             or op.name in UNARY
         ):
+            if (
+                op.modern
+                and op.semantic in BINARY
+                and op.a == reg + 1
+                and op.b == reg
+                and op.pc + 3 < len(cfg.code)
+                and cfg.code[op.pc + 1].name in MM
+                and (receiver := cfg.code[op.pc + 2]).name == "GETUPVAL"
+                and receiver.a == reg
+                and (store := cfg.code[op.pc + 3]).name == "SETTABLE"
+                and (store.a, store.b) == (reg, reg + 1)
+                and (store.k or store.c < reg)
+                and cfg.owner[prev.pc] == cfg.owner[store.pc]
+                and (result := self.ssa.writes[op.pc].get(op.a)) is not None
+                and self.ssa.uses.get(result) == [store.pc]
+            ):
+                # The compiler placed the finished index above a
+                # receiver loaded later into the operand's own slot.
+                return False
             return op.a > reg
         if op.name in ("SETTABLE", "SETFIELD", "SETI") and reg < op.a:
             # A closure assigned to a literal key from below the table
@@ -1131,8 +1150,7 @@ class Folder:
     def _receiver_store(self, prev: Statement, store: Statement, ref: Expr) -> bool:
         """Identify an eager table lookup before a field assignment."""
         if (
-            not self.paired_tests
-            or store.kind != "store"
+            store.kind != "store"
             or len(store.lhs) != 1
             or len(store.rhs) != 1
             or store.lhs[0].kind not in ("field", "index")
@@ -1140,6 +1158,43 @@ class Folder:
             or self.ssa.cfg.code[prev.pc].name not in ("GETUPVAL", "GETGLOBAL")
         ):
             return False
+        if not self.paired_tests:
+            code = self.ssa.cfg.code
+            op = code[store.pc]
+            if (
+                not op.modern
+                or not self.register_windows
+                or op.name != "SETTABLE"
+                or op.a != ref.reg
+                or store.lhs[0].kind != "index"
+                or not 0 <= prev.start == prev.pc == prev.last == op.pc - 1
+                or code[prev.pc].name != "GETUPVAL"
+                or op.pc + 1 >= len(code)
+                or op.pc + 1 in self.targets
+                or (code[op.pc + 1].name, code[op.pc + 1].a) != ("GETUPVAL", op.a)
+                or self.ssa.cfg.owner[prev.pc] != self.ssa.cfg.owner[op.pc + 1]
+            ):
+                return False
+            key = store.lhs[0].args[1]
+            value = store.rhs[0]
+            # A local key and an already available RHS require no
+            # evaluation between the upvalue read and the update.
+            return (
+                key.kind == "reg"
+                and key.pc == op.pc
+                and 0 <= key.reg == op.b < op.a
+                and "[" not in key.text
+                and (
+                    (op.k and value.kind == "literal")
+                    or (
+                        not op.k
+                        and value.kind == "reg"
+                        and value.pc == op.pc
+                        and "[" not in value.text
+                        and 0 <= value.reg == op.c < op.a
+                    )
+                )
+            )
         # PUC 5.1 and LuaJIT fetch the table before either the key or
         # the RHS. Even if a call replaces the upvalue, the register
         # still holds the original table. Require evidence of slot reuse.
@@ -1263,6 +1318,17 @@ class Folder:
                 and self.ssa.cfg.code[producer.pc].name != "MOVE"
                 and (
                     self.reclaimed(target.reg, target.pc + 1)
+                    or (
+                        op.modern
+                        and op.name == "SETFIELD"
+                        and not op.k
+                        and producer.rhs[0].kind in ("call", "method")
+                        and producer.last == op.pc - 1
+                        and cfg.code[producer.pc].name == "CALL"
+                        and cfg.code[producer.pc].a == target.reg
+                        and cfg.code[producer.pc].c == 2
+                        and self._constant_order(producer, op.pc) == "key"
+                    )
                     or (
                         self.jit is not None
                         and producer.rhs[0].kind in ("table", "call", "method")
@@ -3677,7 +3743,7 @@ class Folder:
                 stmt.rhs = (value,)
             if self.jit and self.reserved_keys and self._reserved_field(output, stmt):
                 continue
-            saved = self._saved_conditional_store(output, stmt) if self.paired_tests else 0
+            saved = self._saved_conditional_store(output, stmt)
             if saved:
                 del output[-saved:]
             elif self.register_windows and output and self._conditional_store(output[-1], stmt):
@@ -3809,6 +3875,26 @@ class Folder:
         base = left.args[0]
         key = left.args[1] if left.kind == "index" else None
         receiver, tmp = pending[-2:]
+        # Lua 5.4 can save a field of an upvalue as the receiver. A
+        # fresh GETTABUP in the same slot establishes its lifetime.
+        modern = op.modern
+        if not self.paired_tests and (
+            not op.modern
+            or not self.register_windows
+            or op.k
+            or op.name != "SETTABLE"
+            or key is None
+            or key.kind != "reg"
+            or not 0 <= key.reg < op.a
+            or not 0 <= receiver.start == receiver.pc == receiver.last
+            or code[receiver.pc].name != "GETTABUP"
+            or op.pc + 1 >= len(code)
+            or op.pc + 1 in self.targets
+            or code[op.pc + 1].name != "GETTABUP"
+            or code[op.pc + 1].a != op.a
+            or self.observed(key, op.pc)
+        ):
+            return 0
         key_init = None
         if (
             not self.jit
@@ -3835,7 +3921,7 @@ class Folder:
             or any(node.reg == op.c for expr in tmp.rhs for node in expr.walk())
             or not self.reclaimed(op.a, store.pc + 1)
             or receiver.pc < 0
-            or code[receiver.pc].name not in ("GETUPVAL", "GETGLOBAL", "GETTABLE")
+            or (not modern and code[receiver.pc].name not in ("GETUPVAL", "GETGLOBAL", "GETTABLE"))
         ):
             return 0
         if key is not None and (key.kind != "literal" or self.jit):
