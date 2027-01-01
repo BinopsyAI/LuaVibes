@@ -825,6 +825,33 @@ class Structurer:
             return False
         return self._native_jump(item.pc)
 
+    def _empty_else_jump(self, at: int, first: int) -> bool:
+        """An arm's empty else skip can be a value join inside its then arm."""
+        if self._plain_jump(at):
+            return True
+        last = self.flat[at]
+        if (
+            not self.preserve_branches
+            or self.jump_bases is not None
+            or last.kind != "jump"
+            or last.body
+            or last.pc < 0
+            or self.code[last.pc].version != "5.1"
+            or self.code[last.pc].name != "JMP"
+        ):
+            return False
+        incoming = self.incoming.get(at, ())
+        return bool(incoming) and all(
+            first < source < at
+            and self.flat[source].kind == "branch"
+            and (
+                not self.flat[source].body
+                or self.code[self.flat[source].last - 1].name == "TESTSET"
+            )
+            and self.flat[source].dest == last.pc
+            for source in incoming
+        )
+
     def _threaded_break(self, skip: int, leave: int, exit_loop: int | None) -> bool:
         """A LuaJIT arm skip can be threaded through the shared break."""
         if (
@@ -1585,7 +1612,7 @@ class Structurer:
                     elif (
                         not s.body
                         and out == end
-                        and self._plain_jump(end - 1)
+                        and self._empty_else_jump(end - 1, i)
                         and last.dest == last.pc + 1
                     ):
                         # A separate zero-distance jump before the join

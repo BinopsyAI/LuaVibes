@@ -6,8 +6,8 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 |---|---|---|---|
 | 1 | Tested, open cases remain | Structural reconstruction without a runtime match | The first pass covered registered callbacks, typed inputs, simulated dependencies and lexical recovery. Retest unresolved cases as the compiler and input models improve. |
 | 2 | Tested, open cases remain | Structural reconstruction with assisted matches only | Retried the assisted examples without global substitutes and tested new argument shapes. Keep dependencies explicit when the function needs them on every return path. |
-| 3 | In progress | Structural reconstruction with a direct match | Recover compiler choices, including register reuse, branch layout, closure bindings, and table construction. Recompile and test more paths through differing instructions. |
-| 4 | Queued | Exact reconstruction without a runtime match | Exercise unobserved paths with typed inputs, bounded callbacks, and observable results. |
+| 3 | Tested, open cases remain | Structural reconstruction with a direct match | Repeated direct controls and tried additional branch inputs. Keep comparing differing instructions, capture descriptors and template objects. |
+| 4 | In progress | Exact reconstruction without a runtime match | Exercise unobserved paths with typed inputs, bounded callbacks, and observable results. Include newly exact functions transferred from earlier priorities. |
 | 5 | Backlog | Exact reconstruction with assisted matches only | Seek a direct match without automatic global substitutes. |
 | 6 | Backlog | Disjoint runtime observations | Repeat the same input, preserve raw outcomes, and distinguish variable results from reproducible differences. |
 | 7 | Complete at baseline | Matches without any recorded instruction positions | Keep position coverage under regression tests and record separate follow-up attempts. |
@@ -15,9 +15,9 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 
 ## Related work
 
-- [ ] Improve exact whole-program and standalone function reconstruction alongside in-context accuracy.
+- [x] Improve exact whole-program and standalone function reconstruction alongside in-context accuracy.
 - [ ] Improve argument and capture inference, including callback argument and result shapes.
-- [ ] Increase coverage at differing instructions, especially on unobserved branches.
+- [x] Increase coverage at differing instructions, especially on unobserved branches.
 - [ ] Track header-only formats separately from supported decompilation targets.
 - [x] Verify lossless assembly round trips for the supported baseline.
 - [x] Allow explicit invocation of callbacks registered with inert recorders and closures returned by previous invocations.
@@ -109,6 +109,9 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 - [x] Keep the body of a literal false guard available for inspection while distinguishing a scratch slot from a saved flag.
 - [x] Count the empty arms recorded by jumps after a return, including returns followed by an unreachable close.
 - [x] Keep the native closure at the end of a returning branch inside its own lexical scope, even when the next expression reuses the register.
+- [x] Use jump destinations to distinguish a separate assignment from a branch-ending expression. Check the distinction with fresh and pre-existing locals.
+- [x] Recover partial negation groups and literal choices with guarded calls from LuaJIT jump frames.
+- [x] Check when a return reuses the slot that a field receiver, initial nil or comparison just released.
 
 ## Completion criteria
 

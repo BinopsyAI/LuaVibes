@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import replace
+from functools import cache
 from itertools import pairwise
 
 from ..analysis import Value
+from ..opcodes import Instruction
 from ..opcodes.tables import COMPARE
 from .ast import Expr, Statement, invert, truth
 from .bindings import close_level
@@ -957,6 +959,38 @@ def _leaf_negation(test: Expr, reverse: bool = False) -> Expr:
     return invert(test) if reverse else test
 
 
+def _group_truth_negations(test: Expr, needed: dict[int, int], truth_tests: set[int]) -> Expr:
+    """Choose which subexpressions keep a negation around their last operand."""
+
+    @cache
+    def solve(part: Expr, first: int, reverse: bool, trailing: int) -> Expr | None:
+        if part.kind == "un" and part.text == "not ":
+            return solve(part.args[0], first, not reverse, trailing)
+        if part.kind != "bin" or part.text not in ("and", "or"):
+            count = trailing + int(reverse)
+            if first in truth_tests and (count > 1 or count != needed.get(first, count)):
+                return None
+            return invert(part) if reverse else part
+
+        a, b = part.args
+        right = first + len(_truth_leaves(a))
+        if reverse and not trailing:
+            # A NOT around the whole group releases only the value of
+            # its last test. The earlier operands retain their polarity.
+            left_operand = solve(a, first, False, 0)
+            right_operand = solve(b, right, False, 1)
+            if left_operand is not None and right_operand is not None:
+                return invert(replace(part, args=(left_operand, right_operand)))
+        left_operand = solve(a, first, reverse, 0)
+        right_operand = solve(b, right, reverse, trailing)
+        if left_operand is None or right_operand is None:
+            return None
+        op = ("or" if part.text == "and" else "and") if reverse else part.text
+        return replace(part, text=op, args=(left_operand, right_operand))
+
+    return solve(test, 0, False, 0) or test
+
+
 def _jit_truth_frames(stmt: Statement, folder: Folder) -> Expr:
     """Distribute a Boolean negation only when every test's jump frame agrees."""
     test = stmt.rhs[0]
@@ -1003,7 +1037,9 @@ def _jit_truth_frames(stmt: Statement, folder: Folder) -> Expr:
             for i, ((_, count), op) in enumerate(zip(restored, tests, strict=True))
         ):
             return result
-    return test
+    return _group_truth_negations(
+        test, needed, {i for i, op in enumerate(tests) if op.name == "TEST"}
+    )
 
 
 def _jit_negations(stmt: Statement, folder: Folder) -> Expr:
@@ -1784,6 +1820,50 @@ def _tested_local_update(
     return False
 
 
+def _tail_test(gate: Statement, write: Statement, folder: Folder) -> Instruction | None:
+    """Identify the self-test immediately before an arm-ending jump."""
+    if not folder.paired_tests or folder.jit:
+        return None
+    code = folder.ssa.cfg.code
+    dst = write.lhs[0]
+    end = write.last + 1
+    if (
+        dst.reg < 0
+        or "[" in dst.text
+        or write.local
+        or not 0 < gate.last < end < len(code)
+        or write.start != gate.last + 1
+        or not write.start <= write.pc <= write.last
+        or code[end].name != "JMP"
+        or code[end].target in (None, end)
+        or (code[gate.last - 1].name, code[gate.last - 1].a) != ("TEST", dst.reg)
+        or code[gate.last].name != "JMP"
+        or code[gate.last].target not in (end, code[end].target)
+    ):
+        return None
+    return code[gate.last]
+
+
+def _tail_update(
+    gate: Statement, write: Statement, jump: Instruction, folder: Folder
+) -> Statement | None:
+    """Recover a value join that lands on the arm's transfer before it runs."""
+    if jump.target != write.last + 1:
+        return None
+    test = folder.ssa.cfg.code[jump.pc - 1]
+    keep = bool(test.c)
+    value = _condition(invert(gate.rhs[0]) if keep else gate.rhs[0])
+    tail = value
+    while tail.kind == "bin" and tail.text == ("and" if keep else "or"):
+        tail = tail.args[1]
+    if not _same(tail, write.lhs[0]) or (tail.reg, tail.pc) != (test.a, test.pc):
+        return None
+    # The conditional edge leaves the tested value intact. Preserve
+    # its exact value if that edge runs, including nil versus false.
+    expr = Expr("bin", "or" if keep else "and", (value, _single_value(write)))
+    return replace(write, rhs=(expr,), start=gate.start)
+
+
 def _group(
     items: list[Statement],
     folder: Folder,
@@ -1837,7 +1917,26 @@ def _group(
                     )
                 )
             )
-            if (
+            # A freshly evaluated operand can share both its slot and
+            # its exit with the next expression. Only an existing
+            # binding distinguishes a separate update at a branch tail.
+            copied_down = (
+                assigned
+                and result[-1].pc >= 0
+                and (prior := folder.ssa.cfg.code[result[-1].pc]).name == "MOVE"
+                and prior.a == test.reg < prior.b
+            )
+            tail_jump = (
+                _tail_test(s, write, folder)
+                if not assigned or tested_write or copied_down
+                else None
+            )
+            if tail_jump is not None:
+                # A statement-level test can bypass the arm's transfer.
+                # Rewriting it as a value would add an edge to that jump.
+                if joined := _tail_update(s, write, tail_jump, folder):
+                    s = joined
+            elif (
                 test.kind == "reg"
                 and not tested_write
                 and (

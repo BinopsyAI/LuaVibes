@@ -2400,6 +2400,20 @@ def _field_expression(folder: Folder, out: list[Statement], store: Statement) ->
             part = replace(store, lhs=(base,))
             _operands(folder, out, part, minimum=op.c)
             store.start, store.rhs = part.start, part.rhs
+            if (
+                out
+                and _binding(address := out[-1])
+                and address.rhs[0].kind == "name"
+                and 0 <= address.start == address.pc == address.last
+                and code[address.pc].name in ("GETGLOBAL", "GETUPVAL", "GETTABUP")
+                and op.c == op.a + 1
+                and folder.return_reuses_slot(op.a, op.pc + 1)
+                and folder._field_order(replace(store, last=producer.pc), store) == "key"
+                and _private_value(folder, address, base, store.start)
+                and not any(n.reg == op.a for n in store.rhs[0].walk())
+            ):
+                store.lhs = (replace(left, args=(_single_value(address),)),)
+                store.start = out.pop().start
         return False
     init = out[at]
     start = init.pc
@@ -3168,6 +3182,15 @@ def recover_values(folder: Folder, items: list[Statement], helper: str | None) -
         for child in (stmt.body, stmt.other):
             if child:
                 keep |= recover_values(folder, child, helper)
+        if (
+            folder.jit
+            and stmt.kind == "if"
+            and stmt.body
+            and stmt.other
+            and (choice := folder._literal_argument(stmt.body[-1], else_start=stmt.other[0].start))
+        ):
+            # A nested fallback can finish after the first branch pass.
+            stmt.body[-1] = choice
         if (
             helper
             and stmt.kind == "call"

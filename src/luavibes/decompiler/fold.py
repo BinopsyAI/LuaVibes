@@ -368,6 +368,37 @@ class Folder:
             and self.jit.native_pcs[ret.pc] == self.jit.native_pcs[load.pc] + 1
         )
 
+    def return_reuses_slot(self, reg: int, after: int) -> bool:
+        """Check for a new single-result return value in a released slot."""
+        cfg = self.ssa.cfg
+        if not self.register_windows or after < 1 or after + 1 >= len(cfg.code):
+            return False
+        load, ret = cfg.code[after : after + 2]
+        return (
+            load.name
+            in (
+                "GETGLOBAL",
+                "GETTABUP",
+                "GETUPVAL",
+                "LOADK",
+                "LOADI",
+                "LOADF",
+                "LOADNIL",
+                "LOADBOOL",
+                "LOADFALSE",
+                "LOADTRUE",
+            )
+            and load.a == reg
+            and load.target is None
+            and (ret.name == "RETURN1" or (ret.name == "RETURN" and ret.b == 2))
+            and ret.a == reg
+            and cfg.owner[after - 1] == cfg.owner[after + 1]
+            and reg not in self.ssa.reads[after]
+            and (v := self.ssa.writes[after].get(reg)) is not None
+            and self.ssa.reads[ret.pc].get(reg) == v
+            and self.ssa.uses.get(v) == [ret.pc]
+        )
+
     def _direct_name_write(self, prev: Statement, store: Statement, target: Expr) -> bool:
         """Recognize the scratch slot used to evaluate a bare global or upvalue RHS."""
         if (
@@ -3838,7 +3869,9 @@ class Folder:
                 return False
         return True
 
-    def _literal_argument(self, arm: Statement) -> Statement | None:
+    def _literal_argument(
+        self, arm: Statement, *, else_start: int | None = None
+    ) -> Statement | None:
         """Recognize condition and a or b only when the first literal is truthy."""
         if arm.kind != "if" or len(arm.body) != 1 or len(arm.other) != 1:
             return None
@@ -3852,21 +3885,22 @@ class Folder:
             or yes.lhs[0].reg != no.lhs[0].reg
             or yes.rhs[0].kind != "literal"
             or yes.rhs[0].text in ("nil", "false")
-            or (
-                no.rhs[0].kind != "literal"
-                and not (
-                    self._choice_slot(arm)
-                    and (
-                        no.rhs[0].kind in ("call", "method")
-                        or (
-                            no.rhs[0].kind == "reg"
-                            and no.start == no.pc == no.last
-                            and self.ssa.cfg.code[no.pc].name == "MOVE"
-                        )
-                        or (no.rhs[0].kind == "bin" and no.rhs[0].text == "or")
-                        or self._fallback_choice(arm)
-                    )
+        ):
+            return None
+        if else_start is not None:
+            if not self._threaded_literal_choice(arm, else_start):
+                return None
+        elif no.rhs[0].kind != "literal" and not (
+            self._choice_slot(arm)
+            and (
+                no.rhs[0].kind in ("call", "method")
+                or (
+                    no.rhs[0].kind == "reg"
+                    and no.start == no.pc == no.last
+                    and self.ssa.cfg.code[no.pc].name == "MOVE"
                 )
+                or (no.rhs[0].kind == "bin" and no.rhs[0].text == "or")
+                or self._fallback_choice(arm)
             )
         ):
             return None
@@ -3951,16 +3985,29 @@ class Folder:
             not 0 <= arm.last < skip < separator < len(code)
             or not (
                 arm.last + 1 == yes.start == yes.pc == yes.last
-                and skip + 1 == no.start == no.pc == no.last == separator - 1
+                and skip + 1 == no.start <= no.pc <= no.last == separator - 1
             )
             or (code[yes.pc].name, code[yes.pc].a) != ("LOADK", dst)
-            or (code[no.pc].name, code[no.pc].a) != ("LOADK", dst)
-            or code[arm.last].target != no.pc
+            or code[arm.last].target != no.start
+            or code[skip].name != "JMP"
             or code[skip].target != separator
+            or code[separator].name != "JMP"
             or (after_else := code[separator].target) is None
             or after_else <= else_start
             or cfg.owner[separator] != separator
-            or set(cfg.blocks[separator].predecessors) != {cfg.owner[skip], cfg.owner[no.pc]}
+        ):
+            return False
+        predecessors = set(cfg.blocks[separator].predecessors)
+        direct = {cfg.owner[skip], cfg.owner[no.last]}
+        if no.rhs[0].kind == "literal":
+            if (
+                not no.start == no.pc == no.last
+                or (code[no.pc].name, code[no.pc].a) != ("LOADK", dst)
+                or predecessors != direct
+            ):
+                return False
+        elif not direct <= predecessors or not self._threaded_fallback(
+            arm, no, separator, dst, predecessors - direct
         ):
             return False
         # LuaJIT threads a statement's if/else skip through the enclosing
@@ -3973,6 +4020,46 @@ class Folder:
         return (
             inside is not None and outside is not None and 0 <= dst < inside and outside <= inside
         )
+
+    def _threaded_fallback(
+        self, arm: Statement, no: Statement, separator: int, dst: int, copied: set[int]
+    ) -> bool:
+        """The fallback can publish its result only on an edge out of its arm."""
+        ssa = self.ssa
+        cfg = ssa.cfg
+        code = cfg.code
+        if (
+            no.local
+            or no.rhs[0].kind in ("function", "wrapped", "raw")
+            or dst not in ssa.writes[no.last]
+            or cfg.owner[no.start] != no.start
+            or set(cfg.blocks[no.start].predecessors) != {cfg.owner[arm.last]}
+        ):
+            return False
+        writes = set()
+        for pred in copied:
+            edge = cfg.blocks[pred].stop - 1
+            if (
+                not no.start < edge < no.last
+                or code[edge].name != "JMP"
+                or code[edge].target != separator
+                or code[edge - 1].name != "TESTSET"
+                or code[edge - 1].a != dst
+                or dst not in ssa.writes[edge]
+            ):
+                return False
+            writes.add(edge)
+        # The ordinary path publishes the result at the final write.
+        # Internal tests can publish it only when they jump to the separator.
+        for pc in range(no.start, no.last + 1):
+            if pc < no.last and pc not in writes and dst in ssa.writes[pc]:
+                return False
+            if (block := cfg.blocks.get(pc)) is not None and (
+                (pc > no.start and any(not no.start <= pred < pc for pred in block.predecessors))
+                or any(not pc < successor <= separator for successor in block.successors)
+            ):
+                return False
+        return True
 
     def _threaded_self_choice(self, arm: Statement, else_start: int) -> Statement | None:
         """A self-copy tests the destination and skips only the fallback."""
@@ -4829,12 +4916,18 @@ class Folder:
                 ">",
                 ">=",
             )
-            # A PUC 5.1 comparison materializes a Boolean in two
-            # branches. Capture order can prove that the joined slot
-            # is the store's scratch RHS, even at the end of a block.
+            # A materialized comparison can be the store's scratch
+            # result when the return immediately reclaims that slot.
+            reused = (
+                comparison
+                and op.name == "SETUPVAL"
+                and self.jit is None
+                and self.return_reuses_slot(op.a, op.pc + 1)
+                and self._upvalue_write_order(tmp, op) is not False
+            )
             upvalue_comparison = (
                 comparison
-                and self.paired_tests
+                and (self.paired_tests or reused)
                 and op.name == "SETUPVAL"
                 and op.a == ref.reg
                 and store.start == store.pc == ref.pc
@@ -4844,7 +4937,8 @@ class Folder:
                 and (tmp.pc, ref.pc) not in self.retained_slots
                 and (not self.visible or not (self.visible[ref.pc] & (1 << ref.reg)))
                 and (
-                    (not self.jit and self._upvalue_write_order(tmp, op) is True)
+                    reused
+                    or (not self.jit and self._upvalue_write_order(tmp, op) is True)
                     or (self.jit is not None and self.reclaimed(op.a, op.pc + 1))
                     or (
                         self.jit is None

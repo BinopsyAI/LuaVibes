@@ -1242,6 +1242,18 @@ class Lifter:
         if n in ("SETLIST", "SETLISTO"):
             return self.setlist(i)
         if n == "SETUPVAL":
+            if (
+                pc == 0
+                and self.v == "5.1"
+                and not self.p.native_pcs
+                and a == self.p.params + int(bool(self.p.flags & 1))
+                and (0, a) not in self.names.starts
+                and self.ssa.reads[pc].get(a) == (a, 0)
+                and self.ssa.uses.get((a, 0)) == [pc]
+                and self.folder.return_reuses_slot(a, pc + 1)
+            ):
+                # Lua 5.1 can omit the first load of a known nil slot.
+                return Statement("store", pc, (self.up(b),), (Expr("literal", "nil"),))
             return Statement("store", pc, (self.up(b),), (self.reg(a),))
         if n in ("SETTABLE", "SETTABUP", "SETFIELD", "SETI"):
             base = self.up(a) if n == "SETTABUP" else self.reg(a)
