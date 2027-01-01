@@ -115,6 +115,8 @@ Use `--allow-global-writes` to let a program assign globals in its private guest
 
 For finer control, set `"allow_global_writes": true` on individual vectors. The command-line flag enables the option for all vectors. An enabled vector carries the same field in the results. This setting supplies no synthetic globals or imports.
 
+The observer retains plain tables visible at the time of a global assignment, including nested tables. A later update to one of those tables remains visible even if the program has cleared the global or removed the field. Snapshot size and graph limits still apply. The 8,192-byte string limit applies to each input or output string before the event is encoded.
+
 For example, a module that defines `function double(x) return x * 2 end` publishes the name and function as the first event. To check the function itself, call the second argument of that event.
 
 ```json

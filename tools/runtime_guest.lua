@@ -33,8 +33,8 @@ end
 local function pack(...)
   return {n=select("#", ...), ...}
 end
-local function hex(s)
-  if #s > 8192 then error(unsupported, 0) end
+local function hex(s, framed)
+  if #s > (framed and 122880 or 8192) then error(unsupported, 0) end
   return (s:gsub(".", function(c) return format("%02x", byte(c)) end))
 end
 local function scalar(v)
@@ -79,7 +79,8 @@ end
 -- Local references delimit each snapshot. Persistent identities let
 -- a later callback distinguish the same argument from a fresh copy.
 local identity, next_id = setmetatable({}, {__mode="k"}), 0
-local function encode(nodes)
+local published_tables, already_seen = {}, {}
+local function encode(nodes, publish, final)
   local known, count = {}, 0
   local function value(v, depth)
     count = count + 1
@@ -103,6 +104,13 @@ local function encode(nodes)
       identity[v] = next_id
     end
     known[v] = identity[v]
+    if publish and not already_seen[v] then
+      -- A recipient can retain any table visible at publication,
+      -- even when the binding or a nested field is later cleared.
+      if #published_tables>=2048 then error(unsupported,0) end
+      already_seen[v]=true
+      published_tables[#published_tables+1]=v
+    end
     local keys, order = {}, {}
     for k in next,v do
       if #keys >= 512 then error(unsupported,0) end
@@ -128,8 +136,25 @@ local function encode(nodes)
   for j,items in ipairs(nodes) do
     local a = {}
     if items.n>256 then error(unsupported,0) end
-    for i=1,items.n do a[i] = value(items[i],0) end
+    for i=1,items.n do
+      if items==events and #items[i]>8192 then
+        -- Each recorded argument has already passed the scalar limit.
+        -- Its framed event includes hex data and can be longer.
+        count=count+1
+        if count>2048 then error(unsupported,0) end
+        a[i]="s" .. hex(items[i],true)
+      else
+        a[i]=value(items[i],0)
+      end
+    end
     out[j] = items.n .. ":" .. table.concat(a,",")
+  end
+  if final then
+    for _,t in ipairs(published_tables) do
+      if not known[t] then
+        out[#out+1]="1:" .. value(t,0)
+      end
+    end
   end
   local text = table.concat(out, "|")
   if #text > 245760 then error(unsupported,0) end
@@ -168,7 +193,7 @@ local function note(event, ...)
   if events.n>=256 then error(event_limit,0) end
   events.n=events.n+1
   local row=pack(...)
-  events[events.n]=event .. ":" .. encode({row})
+  events[events.n]=event .. ":" .. encode({row},event=="publish")
   if event_targets[events.n] then retain_event(row) end
 end
 local next_proxy=0
@@ -603,7 +628,7 @@ local function snapshot(outcome)
     end
   end
   if edits.n>1 then rows[#rows+1]=edits end
-  return encode(rows)
+  return encode(rows,false,true)
 end
 setmetatable(env,{
   __index=function(_,k)

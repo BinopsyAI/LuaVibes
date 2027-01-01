@@ -48,6 +48,51 @@ def test_invalid_write_switch(bad):
 
 if os.environ.get("LUAVIBES_TEST_KVM") == "1":
 
+    @pytest.mark.parametrize("profile", ["lua51", "lua54", "lnum32", "luajit-v2.0", "luajit-fr1"])
+    def test_mutation_after_a_global_or_nested_binding_is_cleared(profile):
+        cases = [
+            b"local t={n=0}; published=t; published=nil; t.n=%d",
+            b"local t={n=0}; published={child=t}; published.child=nil; t.n=%d",
+            b"local t={n=0}; t.self=t; published={a=t,b=t}; t.n=%d; published=false",
+            b"local t={n=0}; published=t; t.n=%d; published=nil; error('done')",
+        ]
+        replies = run_guest(
+            profile,
+            [
+                packet(
+                    "T",
+                    template % n,
+                    [],
+                    allow_global_writes=not assisted,
+                    libraries=True,
+                    substitutes="missing" if assisted else None,
+                )
+                for assisted in (False, True)
+                for template in cases
+                for n in (1, 2)
+            ],
+        )
+        for i, (left, right) in enumerate(zip(replies[::2], replies[1::2], strict=True)):
+            assert outcome(left) == outcome(right) == ("error" if i % len(cases) == 3 else "ok")
+            assert compare(left, right) == "behavior-mismatch"
+
+    def test_event_framing_keeps_the_original_scalar_bound():
+        results = run_guest(
+            "lua54",
+            [
+                packet(
+                    "T",
+                    b"published=string.rep('x'," + str(n).encode() + b")",
+                    [],
+                    libraries=True,
+                    allow_global_writes=True,
+                )
+                for n in (4080, 4096, 8192, 8193)
+            ],
+        )
+        assert list(map(outcome, results)) == ["ok", "ok", "ok", "unsupported"]
+        assert compare(results[0], results[1]) == "behavior-mismatch"
+
     @pytest.mark.parametrize(
         "profile",
         [
