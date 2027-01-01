@@ -146,7 +146,30 @@ RECORDER_KEYS = (
     "os.execute",
     "io.popen",
 )
-_RESERVED_MEMBERS = frozenset((*RECORDER_KEYS, "os.exit", "io.stdin", "io.stdout", "io.stderr"))
+# Reserve the union across writers, even if a particular guest omits a
+# function. An extension cannot replace a primitive or enable a loader.
+_LIBRARY_MEMBERS = {
+    "math": (
+        "abs acos asin atan atan2 ceil cos cosh deg exp floor fmod frexp huge ldexp log log10 "
+        "max maxinteger min mininteger mod modf pi pow rad random randomseed sin sinh sqrt "
+        "tan tanh tointeger type ult"
+    ),
+    "string": (
+        "byte char dump find format gfind gmatch gsub len lower match pack packsize rep "
+        "reverse sub unpack upper"
+    ),
+    "table": (
+        "clear concat create foreach foreachi getn insert maxn move new pack remove setn "
+        "sort unpack"
+    ),
+}
+_RESERVED_MEMBERS = frozenset(
+    (*RECORDER_KEYS, "os.exit", "io.stdin", "io.stdout", "io.stderr")
+) | frozenset(
+    f"{namespace}.{member}"
+    for namespace, members in _LIBRARY_MEMBERS.items()
+    for member in members.split()
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,7 +210,9 @@ class Fixtures:
         for name, result in self.extensions:
             if (
                 not isinstance(name, str)
-                or not re.fullmatch(r"(?:os|io)\.[A-Za-z][A-Za-z0-9_]{0,47}", name)
+                or not re.fullmatch(
+                    r"(?:os|io|string|table|math)\.[A-Za-z][A-Za-z0-9_]{0,47}", name
+                )
                 or name in _RESERVED_MEMBERS
                 or name in recorded
             ):
@@ -404,6 +429,8 @@ def packet(
             # members are names on synthetic tables, never dispatch keys.
             buf.extend(f"X{len(fixtures.extensions)}\n".encode("ascii"))
             for name, result in fixtures.extensions:
+                if name.partition(".")[0] in _LIBRARY_MEMBERS and not libraries:
+                    raise ValueError("string, table and math extensions require libraries")
                 buf.extend(value(name, seen=seen))
                 buf.extend(value(result, seen=seen))
                 if len(buf) > MAX_PACKET:

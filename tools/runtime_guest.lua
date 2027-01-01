@@ -419,11 +419,20 @@ if options then
     assert(dependency and mode~="C" and length>=1 and fixture_count+length<=64)
     local reserved={["os.exit"]=true,["io.stdin"]=true,["io.stdout"]=true,["io.stderr"]=true}
     for _,name in ipairs(recorder_names) do reserved[name]=true end
+    -- Also reserve standard members unavailable on some interpreter versions.
+    local builtin={
+      math="abs acos asin atan atan2 ceil cos cosh deg exp floor fmod frexp huge ldexp log log10 max maxinteger min mininteger mod modf pi pow rad random randomseed sin sinh sqrt tan tanh tointeger type ult",
+      string="byte char dump find format gfind gmatch gsub len lower match pack packsize rep reverse sub unpack upper",
+      table="clear concat create foreach foreachi getn insert maxn move new pack remove setn sort unpack"
+    }
+    for namespace,words in pairs(builtin) do
+      for key in words:gmatch("%S+") do reserved[namespace.."."..key]=true end
+    end
     for i=1,length do
       local name=take(0)
       assert(type(name)=="string" and not reserved[name])
       local ns,key=name:match("^(%a+)%.([A-Za-z][A-Za-z0-9_]*)$")
-      assert((ns=="os" or ns=="io") and #key<=48)
+      assert((ns=="os" or ns=="io" or (libraries and builtin[ns])) and #key<=48)
       reserved[name]=true
       local recorded=take(0)
       assert(type(recorded)=="function" and mocks[recorded])
@@ -661,8 +670,8 @@ if next(recorder_inputs) then
     if recorder_inputs[i] then
       local namespace,key=label:match("^(%a+)%.([%w_]+)$")
       local member=recorder_inputs[i]
-      if namespace=="string" or namespace=="table" then
-        assert(libraries and not allowed[namespace][key])
+      if namespace=="string" or namespace=="table" or namespace=="math" then
+        assert(libraries and rawget(allowed[namespace],key)==nil)
       elseif not allowed[namespace] then
         local t=setmetatable({},{__index=deny,__newindex=deny})
         mocks[t]="recorder."..namespace

@@ -202,6 +202,14 @@ Some embedded Lua programs expect extra functions on `os` or `io`. Model each on
 
 Each member name after the dot starts with an ASCII letter and contains up to 48 letters, digits or underscores. The guest adds only the specified callbacks to fresh tables. Use `recorders` for the standard names in the table above. The names `os.exit`, `io.stdin`, `io.stdout` and `io.stderr` stay reserved. Unknown members, wildcard entries and importing these tables with `require` stay blocked. Each comparison using extensions counts as assisted.
 
+With `--libraries` and `--substitutes`, you can also provide nonstandard members of `string`, `table` and `math`. For example, a program can call `table.offset(items)` and `("abc"):initial()` with this vector.
+
+```json
+[{"args":[],"extensions":{"table.offset":{"$returns":[4]},"string.initial":{"$returns":["a"]}}}]
+```
+
+The guest records the arguments and returns the specified values. Standard names remain reserved across interpreter versions. An extension cannot replace `math.random`, enable `string.dump` or redefine a numbered recorder. String methods use a private copy of the method table.
+
 Two further per-vector settings model common table operations. Both default to false, require `--substitutes` and appear in the vector's fixture report when enabled.
 
 ```json
