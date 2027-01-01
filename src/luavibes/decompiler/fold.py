@@ -334,6 +334,20 @@ class Folder:
         keys = [uv for uv, at in first.items() if prev.start <= at <= prev.last and uv != op.b]
         return op.b < min(keys) if keys else None
 
+    def _literal_return(self, reg: int, after: int) -> bool:
+        """A fresh constant followed by RET1 reclaims LuaJIT's lowest scratch slot."""
+        cfg = self.ssa.cfg
+        if not self.jit or after <= 0 or after + 1 >= len(cfg.code):
+            return False
+        load, ret = cfg.code[after : after + 2]
+        return (
+            load.name == "LOADK"
+            and load.a == reg
+            and (ret.name, ret.a, ret.b) == ("RETURN", reg, 2)
+            and cfg.owner[after - 1] == cfg.owner[after + 1]
+            and self.jit.native_pcs[ret.pc] == self.jit.native_pcs[load.pc] + 1
+        )
+
     def _direct_name_write(self, prev: Statement, store: Statement, target: Expr) -> bool:
         """Recognize the scratch slot used to evaluate a bare global or upvalue RHS."""
         if (
@@ -409,6 +423,8 @@ class Folder:
             read, test = code[after : after + 2]
             if read.a != op.a:
                 return False
+            if self._literal_return(op.a, after):
+                return True
             if (
                 read.name == "LOADK"
                 and after + 3 < len(code)
@@ -1147,6 +1163,29 @@ class Folder:
             "SELF",
         )
 
+    def _returned_store_slot(self, ret: Instruction, reg: int) -> bool:
+        """Check the frame when an indexed store is immediately followed by a return."""
+        if ret.semantic != "RETURN":
+            return False
+        if ret.b == 1:
+            # An empty return records the first free slot itself.
+            return ret.a == reg
+        if ret.b != 2 or ret.a >= reg:
+            return False
+        code = self.ssa.cfg.code
+        after = ret.pc + 1
+        if after == len(code) - 1:
+            # The implicit return reveals whether a receiver local remains.
+            return self.final_slots == reg
+        if after >= len(code) or after not in self.targets:
+            return False
+        latch = code[after]
+        # A generic-for body ends before its latch. The first slot above
+        # the loop variables is available for an indexed address.
+        return latch.name == "TFORCALL" and reg == latch.a + latch.c + (
+            4 if latch.version == "5.4" else 3
+        )
+
     def _receiver_store(self, prev: Statement, store: Statement, ref: Expr) -> bool:
         """Identify an eager table lookup before a field assignment."""
         if (
@@ -1171,8 +1210,13 @@ class Folder:
                 or code[prev.pc].name != "GETUPVAL"
                 or op.pc + 1 >= len(code)
                 or op.pc + 1 in self.targets
-                or (code[op.pc + 1].name, code[op.pc + 1].a) != ("GETUPVAL", op.a)
                 or self.ssa.cfg.owner[prev.pc] != self.ssa.cfg.owner[op.pc + 1]
+            ):
+                return False
+            following = code[op.pc + 1]
+            if not (
+                (following.name, following.a) == ("GETUPVAL", op.a)
+                or self._returned_store_slot(following, op.a)
             ):
                 return False
             key = store.lhs[0].args[1]
@@ -1246,7 +1290,10 @@ class Folder:
                     or (
                         self.jit is not None
                         and prev.pc == op.pc - 1
-                        and self.ssa.cfg.code[prev.pc].name == "GETUPVAL"
+                        and (
+                            self.ssa.cfg.code[prev.pc].name == "GETUPVAL"
+                            or self._literal_return(ref.reg, after)
+                        )
                         and right.kind == "reg"
                         and right.pc == op.pc
                         and 0 <= right.reg == op.c < ref.reg
@@ -1907,10 +1954,22 @@ class Folder:
             for expr in exprs:
                 for part in expr.walk():
                     if part.kind == "un" and part.args[0] is target and not test_literal:
+                        unary = self.ssa.cfg.code[target.pc]
+                        load = self.ssa.cfg.code[prev.pc]
+                        if (
+                            unary.modern
+                            and unary.name == "LEN"
+                            and unary.a == unary.b == reg
+                            and prev.last + 1 == unary.pc
+                            and load.name in ("LOADK", "LOADKX")
+                            and value.text.startswith('"')
+                        ):
+                            # PUC Lua 5.4 and 5.5 compile a string length
+                            # as a constant load followed by an in-place LEN.
+                            continue
                         # These compilers deliberately materialize -0.0
                         # as a zero load and a runtime negation. Preserve
                         # the floating spelling on integer-aware Lua.
-                        unary = self.ssa.cfg.code[target.pc]
                         if (
                             self.register_windows
                             and unary.name == "UNM"
@@ -2424,8 +2483,17 @@ class Folder:
                     lookup = cfg.code[prev.pc]
                     if (
                         self.stack_version
-                        or self.jit
-                        or lookup.name != "SELF"
+                        or not (
+                            (self.jit is None and lookup.name == "SELF")
+                            or (
+                                self.jit is not None
+                                and saved is not None
+                                and lookup.name == "GETTABLE"
+                                and saved.pc + 1 == lookup.pc
+                                and cfg.code[saved.pc].name == "MOVE"
+                                and cfg.owner[saved.pc] == cfg.owner[lookup.pc]
+                            )
+                        )
                         or lookup.version != "5.1"
                         or not call.expand
                         or not prev.pc < call.pc == s.pc - 1
@@ -2846,6 +2914,63 @@ class Folder:
             for use in result_uses[:-1]
         )
 
+    def _moved_record(self, init: Statement, store: Statement) -> bool:
+        """A private TDUP can be copied to a local or upvalue after its last store."""
+        jit = self.jit
+        if (
+            not jit
+            or (self.legacy_order is not None and self.legacy_order.live)
+            or jit.templates[init.pc]
+        ):
+            return False
+        reg = init.lhs[0].reg
+        owner = self.ssa.writes[init.pc].get(reg)
+        if not owner:
+            return False
+        users = self.ssa.uses.get(owner, ())
+        if not 2 <= len(users) <= 32 or users[-1] + 1 >= len(self.ssa.cfg.code):
+            return False
+        cfg = self.ssa.cfg
+        put = cfg.code[users[-1]]
+        after = put.pc + 1
+        if (
+            not (
+                (put.name == "MOVE" and put.b == reg and put.a < reg)
+                or (put.name == "SETUPVAL" and put.a == reg and self._literal_return(reg, after))
+            )
+            or put.pc != users[-2] + 1
+            or self.local_starts.get(owner, after) < after
+            or cfg.owner[init.pc] != cfg.owner[put.pc]
+            or not (
+                self.method_base(after) == reg
+                or self.reclaimed(reg, after)
+                or (
+                    cfg.code[after].name == "JMP"
+                    and jit.jit_jump_bases.get(jit.native_pcs[after]) == reg
+                )
+            )
+        ):
+            return False
+        keys = set()
+        start = init.pc + 1
+        for pc in users[:-1]:
+            op = cfg.code[pc]
+            if (
+                op.name != "SETTABLE"
+                or op.a != reg
+                or op.b < op.rk_base
+                or op.c != reg + 1
+                or op.b in keys
+                or pc <= start
+                or self.ssa.reads[pc].get(reg) != owner
+                or cfg.code[start].a != op.c
+                or self._constant_order(replace(store, start=start, last=pc - 1), pc) == "key"
+            ):
+                return False
+            keys.add(op.b)
+            start = pc + 1
+        return True
+
     def _unreserved_field(self, init: Statement, store: Statement) -> bool:
         """Some LuaJIT writers omit nil reservations for named fields."""
         if (
@@ -2899,7 +3024,7 @@ class Folder:
         order = self._field_order(replace(store, last=store.pc - 1), store)
         if order is not None:
             return order == "value"
-        if missing or self._embedded_record(init, store):
+        if missing or self._embedded_record(init, store) or self._moved_record(init, store):
             return True
         if (
             not init.rhs[0].args
@@ -3507,6 +3632,7 @@ class Folder:
                             and self.ssa.cfg.code[no.pc].name == "MOVE"
                         )
                         or (no.rhs[0].kind == "bin" and no.rhs[0].text == "or")
+                        or self._arithmetic_choice(arm)
                     )
                 )
             )
@@ -3515,6 +3641,46 @@ class Folder:
         first = Expr("bin", "and", (arm.rhs[0], _single_value(yes)))
         value = Expr("bin", "or", (first, _single_value(no)))
         return replace(no, rhs=(value,), start=arm.start, last=max(yes.last, no.last))
+
+    def _arithmetic_choice(self, arm: Statement) -> bool:
+        """Check that both arms supply the joined result in their own frame."""
+        yes, no = arm.body[0], arm.other[0]
+        value = no.rhs[0]
+        reg = no.lhs[0].reg
+        join = no.last + 1
+        cfg = self.ssa.cfg
+        if value.kind != "bin" or not 0 <= no.start <= no.pc == no.last < join < len(cfg.code):
+            return False
+        op = cfg.code[no.pc]
+        if (
+            BINARY.get(op.semantic) != value.text
+            or op.a != reg
+            or not arm.last + 1 == yes.start == yes.pc == yes.last
+            or (cfg.code[yes.pc].name, cfg.code[yes.pc].a) != ("LOADK", reg)
+            or cfg.code[arm.last].target != no.start
+            or cfg.code[yes.last + 1].target != join
+            or cfg.owner[yes.start] != yes.start
+            or cfg.owner[no.start] != no.start
+            or cfg.blocks[no.start].stop != join
+            or any(
+                not arm.start < cfg.blocks[pred].stop <= yes.start
+                for entry in (yes.start, no.start)
+                for pred in cfg.blocks[entry].predecessors
+            )
+            or (self.visible and any(row & (1 << reg) for row in self.visible[arm.start : join]))
+        ):
+            return False
+        # Keep the entire fallback expression on its own path. The join
+        # must carry exactly the definitions produced by the two arms.
+        first = self.ssa.writes[yes.pc].get(reg)
+        fallback = self.ssa.writes[no.pc].get(reg)
+        phi = self.ssa.phis.get(join, {}).get(reg)
+        return bool(
+            first is not None
+            and fallback is not None
+            and phi
+            and phi.incoming == {cfg.owner[yes.pc]: first, no.start: fallback}
+        )
 
     def _choice_slot(self, arm: Statement) -> bool:
         """Did the two jumps allocate a new result for a literal choice?"""

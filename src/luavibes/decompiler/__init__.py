@@ -37,7 +37,7 @@ from .scopes import (
     restore_scopes,
     unreachable_scopes,
 )
-from .simplify import simplify
+from .simplify import jit_table_fallbacks, simplify
 from .structure import Structurer, forward_skips, unreachable_guards50
 
 
@@ -1277,6 +1277,8 @@ def _reconstruct(
             jit_dead=dead if original.is_jit else frozenset(),
         )
         lift.folder.guarded_calls(items)
+        if original.is_jit and struct.labels:
+            struct.labels = jit_table_fallbacks(items, lift.folder, live=jit_live_tables)
         if lift.folder.register_windows and not lift.compact:
             if not recover_values(lift.folder, items, lift.helper):
                 lift.helper = None

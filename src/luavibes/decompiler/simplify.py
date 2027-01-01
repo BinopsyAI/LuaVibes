@@ -6,6 +6,7 @@ from collections import Counter
 from dataclasses import replace
 from itertools import pairwise
 
+from ..analysis import Value
 from ..opcodes.tables import COMPARE
 from .ast import Expr, Statement, invert, truth
 from .bindings import close_level
@@ -287,6 +288,205 @@ def _diamonds(
             at = start + 1
         else:
             at += 1
+
+
+def _jit_table_tail(
+    items: list[Statement], end: int, folder: Folder, live: bool
+) -> tuple[int, Statement] | None:
+    """Find a completed constructor or a single elided named reservation."""
+    jit = folder.jit
+    assert jit is not None
+    last = items[end - 1]
+    if _assignment(last) and last.rhs[0].kind == "table":
+        return end - 1, last
+    if (
+        live
+        or end < 2
+        or last.kind != "assign"
+        or not len(last.lhs) == len(last.rhs) == 1
+        or last.pc < 0
+    ):
+        return None
+    left = last.lhs[0]
+    code = folder.ssa.cfg.code
+    op = code[last.pc]
+    if (
+        left.kind not in ("field", "index")
+        or op.name != "SETTABLE"
+        or op.b < op.rk_base
+        or not isinstance(jit.constants[op.b - op.rk_base], bytes)
+        or op.c != op.a + 1
+    ):
+        return None
+    at = end - 2
+    temp = None
+    if _assignment(items[at]) and items[at].lhs[0].reg == op.c:
+        temp = items[at]
+        at -= 1
+        if at < 0:
+            return None
+    init = items[at]
+    field_start = temp.start if temp else last.start
+    if (
+        not _assignment(init)
+        or not 0 <= init.start == init.pc == init.last == field_start - 1
+        or jit.templates.get(init.pc) != []
+        or jit.jit_tables[init.pc].capacity
+        or init.rhs[0].kind != "table"
+        or not _same(init.lhs[0], left.args[0])
+        or init.lhs[0].reg != op.a
+        or (owner := folder.ssa.writes[init.pc].get(op.a)) is None
+        or folder.ssa.reads[last.pc].get(op.a) != owner
+        or folder.local_starts.get(owner, last.pc + 1) <= last.pc
+        or set(folder.ssa.uses.get(owner, ())) != {last.pc}
+        or not folder._private_fill(init.pc, last.pc, op.a)
+        or folder._field_order(replace(last, start=field_start, last=last.pc - 1), last) == "key"
+    ):
+        return None
+    value = (
+        folder.inline_temporary(temp, last, last.rhs[0])
+        if temp is not None
+        else last.rhs[0].single()
+    )
+    if value is None or value.kind == "literal":
+        return None
+    # The dump erased the sole named reservation. Keep its write inside
+    # the allocation using the same private value and the same field order.
+    pair = Expr(
+        "pair",
+        left.text,
+        (*left.args[1:], value.single()),
+        pc=last.pc,
+        span=(field_start, last.last),
+    )
+    table = replace(init.rhs[0], args=(pair,))
+    return at, replace(init, rhs=(table,), last=last.last)
+
+
+def _jit_table_arm(
+    arm: Statement, dst: Expr, label: Statement, after: int, folder: Folder
+) -> tuple[Expr, int, Value] | None:
+    """Prove that only the successful producer reaches the result join."""
+    jit = folder.jit
+    assert jit is not None
+    ssa = folder.ssa
+    code = ssa.cfg.code
+    reg = dst.reg
+    if arm.kind != "if" or arm.other or len(arm.body) != 2 or len(arm.rhs) != 1:
+        return None
+    producer, gate = arm.body
+    operand, positive = _as_test(arm.rhs[0])
+    if (
+        not _assignment(producer)
+        or producer.lhs[0].reg != reg
+        or not 0 <= operand.reg < reg
+        or not arm.start == arm.pc == arm.last - 1 == producer.start - 2
+        or not producer.last + 1 == gate.start == gate.pc == gate.last - 1 == after - 2
+        or (code[arm.pc].name, code[arm.pc].a, code[arm.pc].c)
+        != ("TEST", operand.reg, int(not positive))
+        or (code[gate.pc].name, code[gate.pc].a, code[gate.pc].c) != ("TEST", reg, 1)
+        or code[arm.last].name != "JMP"
+        or code[arm.last].target != after
+        or jit.jit_jump_bases.get(jit.native_pcs[arm.last]) != reg
+        or code[gate.last].name != "JMP"
+        or code[gate.last].target != label.start
+        or jit.jit_jump_bases.get(jit.native_pcs[gate.last]) != reg + 1
+        or (chosen := ssa.writes[producer.pc].get(reg)) is None
+        or ssa.reads[gate.pc].get(reg) != chosen
+        or (producer.pc, gate.pc) in folder.guidance.retain
+        or (producer.pc, gate.pc) in folder.retained_slots
+        or (guard := _guard(arm, dst, label.dest, folder, False)) is None
+        or not guard[1]
+    ):
+        return None
+    return replace(guard[0], span=(arm.start, gate.last)), ssa.cfg.owner[gate.last], chosen
+
+
+def jit_table_fallbacks(items: list[Statement], folder: Folder, *, live: bool) -> set[int]:
+    """Rejoin a lazy constructor once deferred field reconstruction has run."""
+    ssa = folder.ssa
+    cfg = ssa.cfg
+    counts = Counter(
+        s.dest for item in items for s in item.walk() if s.kind == "goto" and s.dest is not None
+    )
+
+    def visit(body: list[Statement]) -> None:
+        out: list[Statement] = []
+        for label in body:
+            if label.body:
+                visit(label.body)
+            if label.other:
+                visit(label.other)
+            out.append(label)
+            join = label.start
+            if (
+                label.kind != "label"
+                or label.dest is None
+                or not counts[label.dest]
+                or len(out) < 3
+            ):
+                continue
+            found = _jit_table_tail(out, len(out) - 1, folder, live)
+            if found is None:
+                continue
+            at, fallback = found
+            dst = fallback.lhs[0]
+            reg = dst.reg
+            alloc = fallback.pc
+            if (
+                reg < 0
+                or not 0 <= alloc == fallback.start <= fallback.last == join - 1
+                or cfg.code[alloc].name != "NEWTABLE"
+                or folder.observed(dst, join)
+                or (phi := ssa.phis.get(join, {}).get(reg)) is None
+                or (owner := ssa.writes[alloc].get(reg)) is None
+                or any(r > reg for r in cfg.blocks[join].live_in)
+            ):
+                continue
+            after = alloc
+            value = _single_value(fallback)
+            incoming = {cfg.owner[fallback.last]: owner}
+            start = at
+            while start and join - out[start - 1].start <= 128:
+                arm = out[start - 1]
+                match = _jit_table_arm(arm, dst, label, after, folder)
+                if match is None:
+                    break
+                guard, pred, definition = match
+                incoming[pred] = definition
+                value = Expr("bin", "or", (guard, value))
+                start -= 1
+                after = arm.start
+            # No bypass can enter the expression or contribute a different
+            # result. All writes belong to its scratch window.
+            if (
+                at - start != counts[label.dest]
+                or incoming != phi.incoming
+                or set(incoming) != set(cfg.blocks[join].predecessors)
+                or any(
+                    e.reg >= reg or e.kind in ("function", "raw", "wrapped") for e in value.walk()
+                )
+                or any(
+                    cfg.code[pc].name == "CLOSE"
+                    or any(r < reg for r in cfg.effects[pc].writes)
+                    or (folder.visible and folder.visible[pc] >> reg)
+                    or (
+                        pc > after
+                        and (block := cfg.blocks.get(pc)) is not None
+                        and any(
+                            pred < cfg.owner[after] or pred >= pc for pred in block.predecessors
+                        )
+                    )
+                    for pc in range(after, join)
+                )
+            ):
+                continue
+            counts[label.dest] = 0
+            out[start:] = [replace(fallback, rhs=(value,), start=after)]
+        body[:] = out
+
+    visit(items)
+    return {dest for dest, count in counts.items() if count}
 
 
 def _guarded_values(items: list[Statement], counts: Counter[int], folder: Folder) -> None:

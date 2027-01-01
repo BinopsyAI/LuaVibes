@@ -83,6 +83,9 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 - [x] Distinguish a saved field receiver from a temporary overwritten by its lookup, and keep comparison results in the intended capture slots.
 - [x] Recover Lua 5.4 and 5.5 indexed updates after computing a key that can rebind the captured table.
 - [x] Check guarded local updates and nested constructor choices with debug information and with stripped bytecode.
+- [x] Confirm the private fields of a LuaJIT table before moving it to a local or upvalue, including a table at the end of a short circuit.
+- [x] Keep a LuaJIT method's open final argument intact when a later closure captures the same register.
+- [x] Preserve the native length operation for literal strings used inside Lua 5.4 and 5.5 method arguments.
 
 ## Completion criteria
 
