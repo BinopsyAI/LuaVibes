@@ -2482,21 +2482,27 @@ def _record(folder: Folder, out: list[Statement], store: Statement) -> None:
     base = store.lhs[0].args[0]
     cfg = folder.ssa.cfg
     alloc = cfg.code[init.pc]
-    if alloc.name != "NEWTABLE":
-        # Operand recovery may have finished the calls inside a lazy
-        # field whose joined value still lives in a separate scratch slot.
+    value = init.rhs[0]
+    if value.kind == "bin" and value.text in ("and", "or"):
+        # A recovered branch may be anchored at its final fallback,
+        # including NEWTABLE. The joined value is still a scratch operand.
         op = cfg.code[store.pc]
+        ref = store.rhs[0]
+        named_store = (op.modern and op.name == "SETFIELD" and not op.k) or (
+            op.version == "5.1"
+            and op.name == "SETTABLE"
+            and op.b >= op.rk_base
+            and op.c < op.rk_base
+        )
         if (
             folder.jit
-            or op.version != "5.1"
-            or op.name != "SETTABLE"
-            or op.b < op.rk_base
-            or not op.a + 1 == op.c < op.rk_base
+            or not named_store
+            or op.c != op.a + 1
+            or (ref.kind, ref.reg, ref.pc) != ("reg", op.c, op.pc)
+            or store.start != op.pc
+            or (init.pc, op.pc) in folder.retained_slots
             or len(out) < 2
-            or init.rhs[0].kind != "bin"
-            or init.rhs[0].text not in ("and", "or")
-            or (init.pc, store.pc) in folder.retained_slots
-            or _allocation(folder, out, base, store.pc) != len(out) - 2
+            or _allocation(folder, out, base, op.pc) != len(out) - 2
         ):
             return
         parent = out[-2]
@@ -2515,6 +2521,8 @@ def _record(folder: Folder, out: list[Statement], store: Statement) -> None:
             store.start, store.pc = parent.start, candidate.pc
             store.lhs, store.rhs = candidate.lhs, candidate.rhs
             del out[-2:]
+        return
+    if alloc.name != "NEWTABLE":
         return
     if (
         not folder.jit

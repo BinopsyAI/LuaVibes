@@ -673,10 +673,23 @@ def _upvalue_groups(folder: Folder, items: list[Statement]) -> dict[int, _Upvalu
     return groups
 
 
-def _literal_fields(
+def _new_field_keys(folder: Folder, stores: list[Statement]) -> bool:
+    """Check that the stores first reference keys interned in source order."""
+    assert folder.jit is not None
+    slots = folder.jit.jit_gc_slots
+    pcs = [folder.jit.native_pcs[s.pc] for s in stores]
+    first = slots.get(pcs[0])
+    if first is None or any(slots.get(pc) != first + i for i, pc in enumerate(pcs)):
+        return False
+    if folder._constant_first_use is None:
+        folder._constant_first_use = {idx: site for site, idx in reversed(slots.items())}
+    return all(folder._constant_first_use.get(first + i) == pc for i, pc in enumerate(pcs))
+
+
+def _saved_field_values(
     folder: Folder, out: list[Statement], stmt: Statement, first_write: dict[int, int]
 ) -> None:
-    """Restore parallel field writes whose keys were interned before the values."""
+    """Restore the LuaJIT stores that commit saved RHS values right to left."""
     jit = folder.jit
     if (
         not jit
@@ -699,30 +712,49 @@ def _literal_fields(
         or base.reg in folder.first_capture
     ):
         return
-    # The highest literal is already joined to the first native store.
-    # The other n-1 loads are followed by n-1 stores before this one.
+    # The first native store can read a local directly or already have
+    # its literal folded in. The remaining n-1 stores read n-1 temporaries.
     pairs = len(out) - first
-    width = pairs // 2 + 1
+    if pairs < 2 or pairs % 2:
+        return
+    saved = pairs // 2
+    tail = out[first + saved]
+    copied = tail.start == tail.pc
     cfg = folder.ssa.cfg
     follow = stmt.pc + 1
-    start = stmt.pc - 2 * width + 1
-    if (
-        pairs < 2
-        or pairs % 2
-        or width > jit.stack
-        or start < 0
-        or cfg.owner[start] != cfg.owner[stmt.pc]
-        or floor + width - 1 in first_write
+    start = stmt.pc - pairs
+    if not copied:
+        start -= 1  # The first native store also consumes a load.
+    if saved >= jit.stack or start < 0 or cfg.owner[start] != cfg.owner[stmt.pc]:
+        return
+    if copied:
+        if floor < jit.params or "[" in base.text or folder.starts_above(floor, follow):
+            return
+        if follow < len(cfg.code):
+            following = cfg.code[follow]
+            slots = jit.jit_gc_slots
+            key = slots.get(jit.native_pcs[follow])
+            if (
+                following.name == "SETTABLE"
+                and following.a == base.reg
+                and following.c == floor - 1
+                and key is not None
+                and slots.get(jit.native_pcs[stmt.pc]) == key + 1
+            ):
+                # A lower temporary still has to be committed.
+                return
+    elif (
+        floor + saved in first_write
         or follow >= len(cfg.code)
         or follow in folder.targets
         or floor not in folder.ssa.writes[follow]
         or floor in folder.ssa.reads[follow]
     ):
         return
-    stores = [stmt, *reversed(out[first + width - 1 :])]
-    values = []
+    stores = [stmt, *reversed(out[first + saved :])]
+    values: list[Expr] = []
     for i, store in enumerate(stores):
-        high = i == width - 1
+        high = i == saved
         reg = floor + i
         if (
             store.kind != "assign"
@@ -732,64 +764,69 @@ def _literal_fields(
             or store.lhs[0].kind != "field"
             or store.pc != stmt.pc - i
             or store.last != store.pc
-            or store.start != (start + i if high else store.pc)
+            or store.start != (start + i if high and not copied else store.pc)
             or store.pc in folder.targets
-            or reg in folder.first_capture
         ):
             return
-        ref = store.lhs[0].args[0]
+        table = store.lhs[0].args[0]
         op = cfg.code[store.pc]
-        load = cfg.code[start + i]
+        ref = store.rhs[0]
         if (
-            ref.kind != "reg"
-            or (ref.text, ref.reg) != (base.text, base.reg)
-            or (op.name, op.a, op.c) != ("SETTABLE", base.reg, reg)
+            table.kind != "reg"
+            or (table.text, table.reg) != (base.text, base.reg)
+            or (op.name, op.a) != ("SETTABLE", base.reg)
             or op.b < op.rk_base
-            or (load.name, load.a) != ("LOADK", reg)
-            or jit.native_pcs[load.pc] in jit.jit_gc_slots
         ):
+            return
+        if high and copied:
+            if ref.kind != "reg" or not 0 <= ref.reg == op.c < floor or "[" in ref.text:
+                return
+            values.append(ref)
+            continue
+        load = cfg.code[start + i]
+        if reg in folder.first_capture or op.c != reg or load.a != reg:
+            return
+        if copied:
+            if load.name != "MOVE" or not 0 <= load.b < floor or load.pc in folder.targets:
+                return
+        elif load.name != "LOADK" or jit.native_pcs[load.pc] in jit.jit_gc_slots:
             return
         if high:
             value = folder.ssa.writes[load.pc].get(reg)
             if (
-                store.rhs[0].kind != "literal"
+                ref.kind != "literal"
                 or value is None
                 or folder.ssa.uses.get(value) != [store.pc]
                 or folder.names.at(load.pc, reg, write=True) in folder.local_names
             ):
                 return
-            values.append(store.rhs[0])
-        else:
-            source = out[first + i]
-            if (
-                first_write.get(reg) != first + i
-                or source.kind != "assign"
-                or source.local
-                or len(source.lhs) != 1
-                or source.lhs[0].kind != "reg"
-                or source.lhs[0].reg != reg
-                or len(source.rhs) != 1
-                or source.rhs[0].kind != "literal"
-                or not source.start == source.pc == source.last == load.pc
-                or not _private(folder, source, source.lhs[0], store.rhs[0])
-            ):
-                return
-            values.append(source.rhs[0])
-    # The first use of each key must be the corresponding TSETS.
-    # An already interned key carries no evidence about this assignment.
-    slots = jit.jit_gc_slots
-    pcs = [jit.native_pcs[s.pc] for s in stores]
-    k = slots.get(pcs[0])
-    if k is None or any(slots.get(pc) != k + i for i, pc in enumerate(pcs)):
-        return
-    if folder._constant_first_use is None:
-        folder._constant_first_use = {idx: site for site, idx in reversed(slots.items())}
-    if any(folder._constant_first_use.get(k + i) != pc for i, pc in enumerate(pcs)):
+            values.append(ref)
+            continue
+        source = out[first + i]
+        if (
+            first_write.get(reg) != first + i
+            or source.kind != "assign"
+            or source.local
+            or len(source.lhs) != 1
+            or source.lhs[0].kind != "reg"
+            or source.lhs[0].reg != reg
+            or len(source.rhs) != 1
+            or not source.start == source.pc == source.last == load.pc
+            or not _private(folder, source, source.lhs[0], ref)
+        ):
+            return
+        rhs = source.rhs[0]
+        if copied and (rhs.kind != "reg" or rhs.reg != load.b or "[" in rhs.text):
+            return
+        if not copied and rhs.kind != "literal":
+            return
+        values.append(rhs)
+    if not _new_field_keys(folder, stores):
         return
     stmt.lhs = tuple(s.lhs[0] for s in stores)
     stmt.rhs = tuple(values)
     stmt.start = start
-    for reg in range(floor, floor + width - 1):
+    for reg in range(floor, floor + saved):
         del first_write[reg]
     del out[first:]
 
@@ -991,7 +1028,7 @@ def assignments(folder: Folder, items: list[Statement]) -> None:
                     del out[first:]
             following = items[index + 1] if index + 1 < len(items) else None
             _nil_field_stores(folder, out, stmt, following, first_write)
-            _literal_fields(folder, out, stmt, first_write)
+            _saved_field_values(folder, out, stmt, first_write)
             _field_stores(folder, out, stmt, first_write)
             _parallel(folder, out, stmt, first_write)
             for slot in stmt.lhs:

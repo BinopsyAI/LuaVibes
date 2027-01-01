@@ -4547,9 +4547,25 @@ class Folder:
         base = left.args[0]
         register_key = left.kind == "index" and left.args[1].kind == "reg"
         # Some assignments snapshot the receiver before the RHS. A native
-        # TSETS or a Lua 5.1 named-field store can instead read the captured
+        # TSETS or a PUC named-field store can instead read the captured
         # receiver directly after the RHS has run.
         op = self.ssa.cfg.code[store.pc]
+        # PUC field stores read their local receiver after evaluating
+        # the RHS, even if that evaluation rebinds it through a closure.
+        # An earlier field key distinguishes a store from a separate RHS local.
+        late_field = (
+            not self.jit
+            and (
+                (op.version == "5.4" and op.name == "SETFIELD" and not op.k)
+                or (op.version == "5.1" and op.name == "SETTABLE" and op.b >= op.rk_base > op.c)
+            )
+            and base.kind == "reg"
+            and base.pc == read.pc == op.pc
+            and 0 <= base.reg == op.a < read.reg == op.c
+            and tmp.rhs[0].text in ("and", "or")
+            and (tmp.pc, store.pc) not in self.retained_slots
+            and self._field_order(tmp, store) == "key"
+        )
         if left.kind == "index":
             key = left.args[1]
             if register_key:
@@ -4603,6 +4619,7 @@ class Folder:
             or base.reg == read.reg
             or (
                 self._conditional_address_observed(base, op.pc, register_key)
+                and not late_field
                 and not (
                     op.name == "SETTABLE"
                     and op.b >= op.rk_base

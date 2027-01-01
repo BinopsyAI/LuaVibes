@@ -117,6 +117,8 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 - [x] Generate reviewable JSON inputs from register uses. Follow aliased fields, branch joins and captured values that change between closure creation and return.
 - [x] Retry position recording when line hooks exhaust a follow-up call. Keep the same callback budget and compare the full result before accepting any positions.
 - [x] Accept explicit data-only fixtures for extra library members. Keep the numbered recorder slots stable and test missing, reserved and duplicate names.
+- [x] Reconstruct the last short-circuit field of a private table and keep a captured receiver's lookup in its original position.
+- [x] Restore LuaJIT parallel field stores when the saved values, write order and first use of field names agree.
 
 ## Completion criteria
 
