@@ -767,6 +767,45 @@ class Folder:
             and self.released_table_store_slot(op, target.reg)
         )
 
+    def _direct_upvalue_field_call(self, prev: Statement, store: Statement, target: Expr) -> bool:
+        """Fold a field store when the following method lookup reuses the call slot."""
+        ssa = self.ssa
+        cfg = ssa.cfg
+        op = cfg.code[store.pc]
+        reg = target.reg
+        if (
+            not self.infer_order
+            or op.version not in ("5.4", "5.5")
+            or op.name != "SETTABUP"
+            or op.k
+            or op.c != reg
+            or store.rhs != (target,)
+            or store.lhs[0].args[0].kind != "name"
+            or "[" in store.lhs[0].args[0].text
+            or prev.local
+            or prev.rhs[0].kind != "call"
+            or not 0 <= prev.start < prev.pc == prev.last == store.pc - 1
+            or op.pc + 2 >= len(cfg.code)
+            or cfg.owner[prev.start] != cfg.owner[op.pc + 2]
+            or self.observed(target, op.pc)
+        ):
+            return False
+        call = cfg.code[prev.pc]
+        load, method = cfg.code[op.pc + 1 : op.pc + 3]
+        if (
+            (call.name, call.a, call.c) != ("CALL", reg, 2)
+            or (load.name, load.a, load.b, load.c) != ("GETTABUP", reg, op.a, op.b)
+            or (method.name, method.a, method.b) != ("SELF", reg, reg)
+            or self._field_order(prev, store) == "value"
+        ):
+            return False
+        # Resolving a newly referenced receiver at the LHS can change
+        # upvalue numbering even though SETTABUP reads it after the call.
+        first = self.first_upvalue_uses()
+        return first.get(op.a, op.pc) < prev.start or not any(
+            uv < op.a and prev.start <= pc <= prev.last for uv, pc in first.items()
+        )
+
     def _upvalue_arithmetic_window(
         self, prev: Statement, store: Instruction, first: dict[int, int]
     ) -> bool:
@@ -1298,6 +1337,48 @@ class Folder:
             and all(slot < reg for slot in self.ssa.reads[following.pc])
         )
 
+    def _puc51_saved_guard_result(self, producer: Instruction, test: Instruction) -> bool:
+        """Check whether a Lua 5.1 guard keeps the slot for a later call assignment."""
+        cfg = self.ssa.cfg
+        code = cfg.code
+        reg = test.a
+        if (
+            not self.paired_tests
+            or self.jit
+            or (producer.name, producer.a, producer.c) != ("CALL", reg, 2)
+            or test.name != "TEST"
+            or producer.pc + 1 != test.pc
+            or test.pc + 4 >= len(code)
+        ):
+            return False
+        jump, early_return, load, lookup = code[test.pc + 1 : test.pc + 5]
+        if (
+            (jump.name, jump.target) != ("JMP", load.pc)
+            or (early_return.name, early_return.b) != ("RETURN", 1)
+            or early_return.pc in self.targets
+            or (load.name, load.a) != ("GETGLOBAL", reg + 1)
+            or (lookup.name, lookup.a, lookup.b) != ("GETTABLE", load.a, load.a)
+            or lookup.c < lookup.rk_base
+            or cfg.owner[load.pc] != cfg.owner[lookup.pc]
+        ):
+            return False
+        # The continuation opens a new expression above the tested slot.
+        # Check that the first overwrite copies a tested call result down
+        # into that slot, as an assignment to the surviving local would.
+        for pc in range(lookup.pc + 1, min(lookup.pc + 64, len(code) - 1)):
+            if reg not in self.ssa.writes[pc]:
+                continue
+            call, copy, check = code[pc - 1 : pc + 2]
+            return (
+                copy.name == "MOVE"
+                and copy.b > reg
+                and (call.name, call.a, call.c) == ("CALL", copy.b, 2)
+                and (check.name, check.a) == ("TEST", reg)
+                and cfg.owner[call.pc] == cfg.owner[check.pc]
+                and cfg.dominates(load.pc, cfg.owner[copy.pc])
+            )
+        return False
+
     def _reserved_slot(self, prev: Statement, target: Expr, consumer: Statement) -> bool:
         """Check whether a single-use operand occupied a local below the expression."""
         cfg = self.ssa.cfg
@@ -1450,7 +1531,9 @@ class Folder:
                 if uses and cfg.code[uses[-1]].name == "RETURN" and op.a not in self.first_capture:
                     return False
             return True
-        if self._jit_saved_guard_result(producer, op):
+        if self._jit_saved_guard_result(producer, op) or self._puc51_saved_guard_result(
+            producer, op
+        ):
             return True
         if op.name == "TEST" or op.semantic in COMPARE:
             after = target.pc + 2
@@ -2761,9 +2844,13 @@ class Folder:
                     )
                 )
                 # SETTABUP reads its upvalue receiver at the store. A
-                # private constructor can still use the slot below the
-                # next expression when earlier locals carry <close>.
-                if direct_closure or self._direct_upvalue_table_write(prev, s, target):
+                # proven scratch value can move into the RHS without
+                # changing when that read or the write occurs.
+                if (
+                    direct_closure
+                    or self._direct_upvalue_table_write(prev, s, target)
+                    or self._direct_upvalue_field_call(prev, s, target)
+                ):
                     exprs = s.rhs
                 else:
                     exprs = (*address, *s.rhs)
@@ -4850,7 +4937,7 @@ class Folder:
             saved = self._saved_conditional_store(output, stmt)
             if saved:
                 del output[-saved:]
-            elif self.register_windows and output and self._conditional_store(output[-1], stmt):
+            elif output and self._conditional_store(output[-1], stmt):
                 output.pop()
             output.append(stmt)
         # The last choice in an arm has no following consumer. A fresh
@@ -4933,27 +5020,42 @@ class Folder:
         # provides no reason to break up an existing constructor.
         return "key" if first[key] > stop else None
 
-    def _conditional_operand(self, store: Statement) -> Expr | None:
+    def _conditional_operand(self, store: Statement, *, saved_index: bool = False) -> Expr | None:
         """Find the private input of a direct write or a single arithmetic operation."""
         left = store.lhs[0]
         code = self.ssa.cfg.code
         read = store.rhs[0]
-        if self.jit and read.kind == "bin" and left.kind == "field" and store.pc > 0:
+        indexed = saved_index and left.kind == "index"
+        if self.jit and read.kind == "bin" and (left.kind == "field" or indexed) and store.pc > 0:
             op = code[store.pc]
-            if op.name != "SETTABLE" or op.b < op.rk_base or not op.a < op.c < op.rk_base:
+            if (
+                op.name != "SETTABLE"
+                or not op.a < op.c < op.rk_base
+                or not (0 <= op.b < op.a if indexed else op.b >= op.rk_base)
+            ):
                 return None
-            # A numeric operation can update the joined RHS slot in
-            # place, before the field is assigned to its receiver.
+            # The arithmetic updates the joined RHS slot before
+            # the store reads the receiver and, for TSETV, the key.
             arithmetic = code[store.pc - 1]
-            read, constant = read.args
+            read, operand = read.args
             if (
                 store.start != arithmetic.pc
                 or store.pc in self.targets
                 or read.pc != arithmetic.pc
-                or constant.kind != "literal"
                 or arithmetic.semantic not in BINARY
-                or arithmetic.c < arithmetic.rk_base
                 or not arithmetic.a == arithmetic.b == op.c
+                or (
+                    indexed
+                    and not (
+                        operand.kind == "reg"
+                        and (operand.reg, operand.pc) == (arithmetic.c, arithmetic.pc)
+                        and 0 <= operand.reg < op.a
+                        and "[" not in operand.text
+                    )
+                )
+                or (
+                    not indexed and (operand.kind != "literal" or arithmetic.c < arithmetic.rk_base)
+                )
                 or (result := self.ssa.writes[arithmetic.pc].get(op.c)) is None
                 or self.ssa.reads[op.pc].get(op.c) != result
                 or self.ssa.uses.get(result) != [op.pc]
@@ -4962,6 +5064,56 @@ class Folder:
         if read.kind != "reg":
             return None
         return read
+
+    def _jit_guarded_index_arithmetic(
+        self, receiver: Statement, tmp: Statement, store: Statement, key: Expr
+    ) -> bool:
+        """Check the two distinct receiver evaluations and both in-place key reads."""
+        jit = self.jit
+        cfg = self.ssa.cfg
+        put = cfg.code[store.pc]
+        if (
+            jit is None
+            or key.kind != "reg"
+            or not 0 <= receiver.start == receiver.pc - 1 == tmp.start - 2
+            or receiver.last != receiver.pc
+            or tmp.start + 5 != tmp.pc
+            or tmp.last != tmp.pc
+            or tmp.last + 1 != store.start
+            or len(tmp.rhs) != 1
+            or (choice := tmp.rhs[0]).kind != "bin"
+            or choice.text != "or"
+            or (lookup := choice.args[0]).kind != "index"
+            or (index := lookup.args[1]).kind != "reg"
+        ):
+            return False
+        dst_base, dst_field, src_base, src_field, get, test, jump, fallback = cfg.code[
+            receiver.start : store.start
+        ]
+        # Keep both receiver chains as separate AST nodes. Even identical
+        # operands can trigger different metamethod results on each read.
+        # The key remains a register read at GETTABLE and again at SETTABLE.
+        return (
+            dst_base.name
+            == dst_field.name
+            == src_base.name
+            == src_field.name
+            == get.name
+            == "GETTABLE"
+            and dst_base.a == dst_field.a == dst_field.b == put.a
+            and src_base.a == src_field.a == src_field.b == get.a == get.b == put.c
+            and 0 <= dst_base.b < put.a
+            and 0 <= dst_base.c < put.a
+            and (src_base.b, src_base.c) == (dst_base.b, dst_base.c)
+            and dst_field.c == src_field.c >= dst_field.rk_base
+            and (index.reg, index.pc, index.text) == (put.b, get.pc, key.text)
+            and get.c == put.b
+            and (test.name, test.a, test.c) == ("TEST", put.c, 1)
+            and (jump.name, jump.target) == ("JMP", store.start)
+            and jit.jit_jump_bases.get(jit.native_pcs[jump.pc]) == put.c + 1
+            and (fallback.name, fallback.a) == ("LOADK", put.c)
+            and all(pc not in self.targets for pc in range(dst_field.pc, fallback.pc + 1))
+        )
 
     def _saved_conditional_store(self, pending: list[Statement], store: Statement) -> int:
         """Consume an indexed assignment's address and lazy value together."""
@@ -4977,7 +5129,7 @@ class Folder:
         code = self.ssa.cfg.code
         op = code[store.pc]
         left = store.lhs[0]
-        read = self._conditional_operand(store)
+        read = self._conditional_operand(store, saved_index=True)
         if read is None or "[" in read.text:
             return 0
         base = left.args[0]
@@ -5056,6 +5208,11 @@ class Folder:
                 return 0
         elif op.b < op.rk_base:
             return 0
+        indexed_arithmetic = False
+        if key is not None and read is not store.rhs[0]:
+            if not self._jit_guarded_index_arithmetic(receiver, tmp, store, key):
+                return 0
+            indexed_arithmetic = True
         value = self.inline_temporary(tmp, store, store.rhs[0])
         if value is None:
             return 0
@@ -5063,15 +5220,24 @@ class Folder:
         if order == "value":
             return 0
         if not self.reclaimed(op.a, store.pc + 1) and not (
-            self.jit
-            and code[receiver.pc].name == "GETUPVAL"
-            and store.pc + 2 == len(code)
+            store.pc + 2 == len(code)
             and code[-1].name == "RETURN"
-            and code[-1].b == 1
-            and order == "key"
+            and (
+                (
+                    self.jit
+                    and code[receiver.pc].name == "GETUPVAL"
+                    and code[-1].b == 1
+                    and order == "key"
+                )
+                or (
+                    indexed_arithmetic
+                    and code[-1].b in (1, 2)
+                    and all(reg < op.a for reg in self.ssa.reads[-1])
+                )
+            )
         ):
-            # At a terminal LuaJIT store, a key interned before the RHS
-            # distinguishes the assignment from a separate value binding.
+            # Terminal evidence comes from constant order or the full
+            # dynamic arithmetic window with no live address or result.
             return 0
         if key_init is None:
             address = self.inline_temporary(receiver, replace(store, start=tmp.start), left)
@@ -5119,10 +5285,47 @@ class Folder:
             and self.reclaimed(write.c, write.pc + 1)
         )
 
+    def _conditional_resource_slot(self, tmp: Statement, store: Instruction, reg: int) -> bool:
+        """A call bound to a resource can reclaim a conditional field result."""
+        ssa = self.ssa
+        cfg = ssa.cfg
+        after = store.pc + 1
+        if (
+            not self.infer_order
+            or not store.modern
+            or store.name != "SETFIELD"
+            or store.k
+            or not store.a < store.c == reg
+            or not 0 <= tmp.start < store.pc
+            or tmp.local
+            or tmp.rhs[0].text not in ("and", "or")
+            or (tmp.pc, store.pc) in self.retained_slots
+            or after >= len(cfg.code)
+            or after in self.targets
+            or cfg.owner[store.pc] != cfg.owner[after]
+        ):
+            return False
+        read, load = cfg.code[tmp.start], cfg.code[after]
+        if (
+            (read.name, read.a, read.b, read.c) != ("GETFIELD", reg, store.a, store.b)
+            or (load.name, load.a) != ("GETTABUP", reg)
+            or (callee := ssa.writes[after].get(reg)) is None
+            or len(uses := ssa.uses.get(callee, [])) != 1
+        ):
+            return False
+        call = cfg.code[uses[0]]
+        return (
+            (call.name, call.a, call.c) == ("CALL", reg, 2)
+            and call.pc + 1 < len(cfg.code)
+            and cfg.owner[after] == cfg.owner[call.pc + 1]
+            and (cfg.code[call.pc + 1].name, cfg.code[call.pc + 1].a) == ("TBC", reg)
+        )
+
     def _conditional_store(self, tmp: Statement, store: Statement) -> bool:
         """Inline a private conditional result into a stable field or indexed write."""
         if (
             store.kind != "assign"
+            or store.pc < 0
             or len(store.lhs) != 1
             or not (
                 store.lhs[0].kind == "field"
@@ -5148,6 +5351,9 @@ class Folder:
         # TSETS or a PUC named-field store can instead read the captured
         # receiver directly after the RHS has run.
         op = self.ssa.cfg.code[store.pc]
+        resource = not self.register_windows and self._conditional_resource_slot(tmp, op, read.reg)
+        if not (self.register_windows or resource):
+            return False
         # PUC field stores read their local receiver after evaluating
         # the RHS, even if that evaluation rebinds it through a closure.
         # An earlier field key distinguishes a store from a separate RHS local.
@@ -5217,7 +5423,7 @@ class Folder:
             or base.reg == read.reg
             or (
                 self._conditional_address_observed(base, op.pc, register_key)
-                and not late_field
+                and not (late_field or resource)
                 and not (
                     op.name == "SETTABLE"
                     and op.b >= op.rk_base

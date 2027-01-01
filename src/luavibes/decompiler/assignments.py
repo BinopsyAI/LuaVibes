@@ -940,6 +940,59 @@ def _new_field_keys(folder: Folder, stores: list[Statement]) -> bool:
     return all(folder._constant_first_use.get(first + i) == pc for i, pc in enumerate(pcs))
 
 
+def _guarded_last_field(folder: Folder, tail: Statement, floor: int, reg: int) -> bool:
+    """Is the last RHS a private conditional value above the saved copies?"""
+    jit = folder.jit
+    if (
+        not jit
+        or tail.start < 0
+        or not 3 <= tail.pc - tail.start <= 5
+        or len(tail.rhs) != 1
+        or tail.rhs[0].kind != "bin"
+        or tail.rhs[0].text not in ("and", "or")
+        or reg in folder.first_capture
+        or (tail.start, tail.pc) in folder.guidance.retain
+    ):
+        return False
+    ssa = folder.ssa
+    test, jump, *arms, write = ssa.cfg.code[tail.start : tail.pc + 1]
+    if test.name == "TESTSET" and test.a == reg and test.b < floor:
+        if jump.target != tail.pc:
+            return False
+        if len(arms) == 1:
+            if (arms[0].name, arms[0].a) != ("LOADK", reg):
+                return False
+        elif (
+            len(arms) != 2
+            or arms[0].name not in ("GETUPVAL", "GETGLOBAL")
+            or arms[0].a != reg
+            or (arms[1].name, arms[1].a, arms[1].b, arms[1].c) != ("CALL", reg, 1, 2)
+        ):
+            return False
+    elif test.name == "TEST" and test.a < floor and len(arms) == 3:
+        left, skip, right = arms
+        if (
+            jump.target != right.pc
+            or (left.name, left.a) != ("LOADK", reg)
+            or (skip.name, skip.target) != ("JMP", tail.pc)
+            or (right.name, right.a) != ("LOADK", reg)
+            or jit.jit_jump_bases.get(jit.native_pcs[skip.pc]) != reg + 1
+        ):
+            return False
+    else:
+        return False
+    phi = ssa.phis.get(tail.pc, {}).get(reg)
+    return (
+        jump.name == "JMP"
+        and jit.jit_jump_bases.get(jit.native_pcs[jump.pc]) == reg
+        and write.c == reg
+        and phi is not None
+        and ssa.reads[tail.pc].get(reg) == phi.value
+        and ssa.uses.get(phi.value) == [tail.pc]
+        and ssa.private_join(phi, tail.start, tail.pc)
+    )
+
+
 def _saved_field_values(
     folder: Folder, out: list[Statement], stmt: Statement, first_write: dict[int, int]
 ) -> None:
@@ -967,13 +1020,21 @@ def _saved_field_values(
         return
     saved = pairs // 2
     tail = out[first + saved]
-    copied = tail.start == tail.pc
+    if not 0 <= tail.start <= tail.pc == stmt.pc - saved:
+        return
+    guarded = _guarded_last_field(folder, tail, floor, floor + saved)
+    copied = tail.start == tail.pc or guarded
+    if not copied and tail.start != tail.pc - 1:
+        return
     cfg = folder.ssa.cfg
     follow = stmt.pc + 1
-    start = stmt.pc - pairs
-    if not copied:
-        start -= 1  # The first native store also consumes a load.
-    if saved >= jit.stack or start < 0 or cfg.owner[start] != cfg.owner[stmt.pc]:
+    start = tail.start - saved
+    if (
+        saved >= jit.stack
+        or start < 0
+        or cfg.owner[start] != cfg.owner[tail.start if guarded else stmt.pc]
+        or cfg.owner[tail.pc] != cfg.owner[stmt.pc]
+    ):
         return
     if copied:
         if floor < jit.params or "[" in base.text or folder.starts_above(floor, follow):
@@ -1014,8 +1075,8 @@ def _saved_field_values(
             or store.lhs[0].kind != "field"
             or store.pc != stmt.pc - i
             or store.last != store.pc
-            or store.start != (start + i if high and not copied else store.pc)
-            or store.pc in folder.targets
+            or store.start != (start + i if high else store.pc)
+            or (store.pc in folder.targets and not (high and guarded))
         ):
             return
         table = store.lhs[0].args[0]
@@ -1034,6 +1095,9 @@ def _saved_field_values(
                 return
         elif (table.text, table.reg) != (base.text, base.reg):
             return
+        if high and guarded:
+            values.append(ref)
+            continue
         if high and copied:
             if ref.kind != "reg" or not 0 <= ref.reg == op.c < floor or "[" in ref.text:
                 return

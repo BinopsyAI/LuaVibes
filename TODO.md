@@ -150,6 +150,9 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 - [x] Read LuaJIT jump frames to preserve saved call results, arithmetic upvalue updates and the order of comparisons with a conditional operand.
 - [x] Rebuild a conditional record passed between method arguments and check when each captured key or value is read.
 - [x] Recreate the lexical parent of an exported closure with `--capture-layout`. Verify descriptor order, argument identity, shared state and independent factory calls.
+- [x] Keep the Lua 5.1 local tested before an early return and reassigned later in the same scope.
+- [x] Reconstruct LuaJIT field assignments with a conditional last value and arithmetic updates through repeated table lookups.
+- [x] Recover field writes immediately before and after a to-be-closed binding. Confirm the stored value and the close behavior on both return paths.
 
 ## Completion criteria
 
