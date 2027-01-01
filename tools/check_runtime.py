@@ -320,6 +320,68 @@ def assessment(samples: list[tuple[Reply, Reply]]) -> dict[str, Any]:
     return report
 
 
+_EVENT = re.compile(
+    rb"(?:p[0-9]+\.(?:read|write|call)|c[0-9]+|lookup|import|publish|print|module|random):[0-9]{1,3}:"
+)
+
+
+def _event_rows(field: bytes) -> list[bytes] | None:
+    count, sep, packed = field.partition(b":")
+    if not sep or not count.isdigit() or len(count) > 3 or not 2 <= int(count) <= 256:
+        return None
+    entries = packed.split(b",", 256)
+    if len(entries) != int(count):
+        return None
+    for entry in entries:
+        if len(entry) % 2 != 1 or not re.fullmatch(rb"s[0-9a-f]+", entry):
+            return None
+        if not _EVENT.match(bytes.fromhex(entry[1:65].decode("ascii"))):
+            return None
+    return entries
+
+
+def _event_order(
+    pairs: tuple[tuple[Reply, Reply], ...], invoke: tuple[Invocation, ...]
+) -> list[dict[str, int]]:
+    """Explain permutations after grading. Never reorder the recorded observations."""
+    # Event-targeted invocations retain variable numbers of argument
+    # rows. Avoid confusing an arbitrary retained string with the log.
+    if any(step.event is not None for step in invoke):
+        return []
+    replies = {r for pair in pairs for r in pair}
+    if len(replies) < 2 or any(outcome(r) != "ok" for r in replies):
+        return []
+    runs = [completed_steps(r) for r in replies]
+    if any(len(run) != len(runs[0]) for run in runs):
+        return []
+    changes = []
+    for call, steps in enumerate(zip(*runs, strict=True), 1):
+        rows = [step.split(b"|") for step in steps]
+        if any(len(row) != len(rows[0]) for row in rows):
+            return []
+        # The result, any earlier result tuples and the arguments
+        # precede the events. The remaining groups are tables, event
+        # records, and writes. Only the event records can have this form.
+        start = (call if invoke else 1) + 1
+        different = [i for i, group in enumerate(zip(*rows, strict=True)) if len(set(group)) > 1]
+        if not different:
+            continue
+        if len(different) != 1 or different[0] < start:
+            return []
+        streams = []
+        for row in rows:
+            events = _event_rows(row[different[0]])
+            if events is None:
+                return []
+            streams.append(events)
+        original = Counter(streams[0])
+        if any(Counter(stream) != original for stream in streams[1:]):
+            return []
+        moved = sum(len(set(items)) > 1 for items in zip(*streams, strict=True))
+        changes.append(dict(call=call, events=len(streams[0]), changed_positions=moved))
+    return changes
+
+
 def check_transport(profile: str) -> None:
     """Use a negative control for return arity, a side-effect trap and a loop budget."""
 
@@ -387,6 +449,9 @@ def evaluate(
                 rounds.append(execute_pairs(pair.profile, block))
         for index, pairs in enumerate(zip(*rounds, strict=True), start):
             record = dict(index=index, **assessment(list(pairs)))
+            if record["reason"] in ("return-or-state", "unstable-observations"):
+                if changes := _event_order(pairs, vectors[index].get("invoke", ())):
+                    record["event_order_only"] = changes
             if vectors[index].get("allow_global_writes"):
                 record["allow_global_writes"] = True
             if follow := vectors[index].get("invoke"):
@@ -485,10 +550,16 @@ def main() -> int:
         help="select a compatible historical writer and enable --dump-replay",
     )
     run.add_argument("--infer-names", action="store_true")
-    run.add_argument(
+    tables = run.add_mutually_exclusive_group()
+    tables.add_argument(
         "--jit-live-tables",
         action="store_true",
         help="target loaded LuaJIT iteration order and sparse lists (padding needs --libraries)",
+    )
+    tables.add_argument(
+        "--compare-live-tables",
+        action="store_true",
+        help="also compare the LuaJIT rendering that targets loaded table layout",
     )
     run.add_argument("--no-patterns", action="store_true")
     args = ap.parse_args()
@@ -528,6 +599,9 @@ def main() -> int:
                 vector["allow_global_writes"] = True
         raw = read_regular(args.chunk, MAX_INPUT)
         path = "main" if args.module else args.function
+        chunk = load(raw)
+        if args.compare_live_tables and not chunk.is_jit:
+            raise ValueError("--compare-live-tables requires a LuaJIT dump")
         pair = prepare(
             raw,
             path,
@@ -545,7 +619,6 @@ def main() -> int:
             substitutes=args.substitutes,
         )
 
-        chunk = load(raw)
         if args.jit_live_tables:
             result["jit_live_tables"] = pair.jit_live_tables
         result.update(
@@ -565,6 +638,39 @@ def main() -> int:
             ),
         )
         failed: dict[str, str] = {}
+        if args.compare_live_tables:
+            try:
+                alternate = prepare(
+                    raw,
+                    path,
+                    module=args.module,
+                    allow_captures=any(v["captures"] for v in vectors),
+                    infer_names=args.infer_names,
+                    use_patterns=not args.no_patterns,
+                    jit_live_tables=True,
+                )
+                if alternate.original != pair.original or alternate.profile != pair.profile:
+                    raise ValueError("live rendering selected different bytecode")
+                distinct = alternate.source != pair.source
+                live = dict(
+                    source_sha256=hashlib.sha256(alternate.source).hexdigest(),
+                    distinct=distinct,
+                    jit_live_tables=alternate.jit_live_tables,
+                )
+                if distinct:
+                    live.update(
+                        evaluate(
+                            alternate,
+                            vectors,
+                            samples=args.samples,
+                            libraries=args.libraries,
+                            substitutes=args.substitutes,
+                        )
+                    )
+                result["live_tables"] = live
+            except RUNTIME_ERRORS as exc:
+                failed["live_tables"] = type(exc).__name__
+                print(f"check_runtime: live_tables: {exc}", file=sys.stderr)
         if args.dump_replay or args.dump_writer:
             try:
                 compiled = recompile(pair, args.dump_writer)
@@ -604,6 +710,8 @@ def main() -> int:
         grades = {result["grade"]}
         if "dump_replay" in result:
             grades.add(result["dump_replay"]["grade"])
+        if result.get("live_tables", {}).get("distinct"):
+            grades.add(result["live_tables"]["grade"])
         if "behavior-mismatch" in grades:
             return 1
         return 0 if not failed and grades == {"behavior-match"} else 2

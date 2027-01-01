@@ -122,6 +122,7 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 - [x] Rejoin short-circuit callees and preserve leading nil values in conditional return lists.
 - [x] Recover LuaJIT method calls with several conditional arguments. Test the time at which an open final call reads captured arguments.
 - [x] Preserve Lua 5.1 parallel assignments through multiple field receivers, including writes to aliased tables.
+- [x] Compare ordinary LuaJIT source, reloaded dumps and alternate table layouts independently. Explain event permutations without changing the comparison grade.
 
 ## Completion criteria
 

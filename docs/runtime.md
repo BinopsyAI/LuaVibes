@@ -222,6 +222,19 @@ To exercise a program that calls `math.random`, set `random_seed` to an integer 
 
 For a LuaJIT [sparse list or mixed record with an open tail](recovery.md#sparse-luajit-lists), pass `--jit-live-tables --libraries` to `check_runtime.py run`. The ordinary rendering must first pass strict reconstruction. The guest supplies `select` and `unpack` for list padding or `select` and `next` for record growth. Closed record replay needs no extra libraries. The `jit_live_tables` field identifies selection of the live rendering. Use `--dump-replay` to check a separately serialized version too.
 
+### Comparing LuaJIT table layouts
+
+A recompiled LuaJIT dump can match byte for byte even when the source compiler builds tables in a different order from the dump reader. When iteration affects the output, compare the ordinary source, its serialized dump and the alternate source with the same inputs.
+
+```sh
+python tools/check_runtime.py run example.luac --module --inputs cases.json \
+  --libraries --compare-live-tables --dump-replay
+```
+
+The top-level grade covers the ordinary source. `dump_replay` covers its recompiled dump. `live_tables` reports the alternate source digest and, when the text differs, its own observations and grade. If `distinct` is false, the runner skips the duplicate test. A mismatch in any completed comparison still yields exit status 1. For a source listing or line events from the alternate rendering alone, choose `--jit-live-tables` in place of `--compare-live-tables`.
+
+When all runs succeed and the only difference is a permutation of identical recorded events, the vector can include `event_order_only`. It lists each affected call, its cumulative event count and the number of positions that varied across the observations. Repeated events count separately. This diagnostic preserves the order-sensitive grade and never prints the event arguments. It skips invocations selected by event number, which can retain additional argument rows.
+
 ## Calling returned and registered closures
 
 An input vector can include up to 15 `invoke` entries after one initial call. The initial call keeps its 50,000-instruction limit. Each invocation gets at most 50,000 instructions, and plans longer than three invocations divide the same 150,000-instruction follow-up budget evenly. The existing event, output and guest resource limits still apply.
