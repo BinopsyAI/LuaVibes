@@ -1,13 +1,13 @@
 # LuaVibes TODO
 
-The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/tag/v0.7.2). Work proceeds in priority order. Each function has one current priority, even when it has several open questions.
+The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/tag/v0.7.2). The v0.8.0 review covered priorities 1 through 4 in order. Each function has one current priority, even when it has several open questions.
 
 | Priority | Status | Work | Evidence needed |
 |---|---|---|---|
 | 1 | Tested, open cases remain | Structural reconstruction without a runtime match | The first pass covered registered callbacks, typed inputs, simulated dependencies and lexical recovery. Retest unresolved cases as the compiler and input models improve. |
 | 2 | Tested, open cases remain | Structural reconstruction with assisted matches only | Retried the assisted examples without global substitutes and tested new argument shapes. Keep dependencies explicit when the function needs them on every return path. |
 | 3 | Tested, open cases remain | Structural reconstruction with a direct match | Repeated direct controls and tried additional branch inputs. Keep comparing differing instructions, capture descriptors and template objects. |
-| 4 | In progress | Exact reconstruction without a runtime match | Exercise unobserved paths with typed inputs, bounded callbacks, and observable results. Include newly exact functions transferred from earlier priorities. |
+| 4 | Tested, open cases remain | Exact reconstruction without a runtime match | Tested typed inputs, bounded callbacks, data-only fixtures and newly exact functions. Keep unavailable dependencies, untested callbacks and inconsistent outcomes visible. |
 | 5 | Backlog | Exact reconstruction with assisted matches only | Seek a direct match without automatic global substitutes. |
 | 6 | Backlog | Disjoint runtime observations | Repeat the same input, preserve raw outcomes, and distinguish variable results from reproducible differences. |
 | 7 | Complete at baseline | Matches without any recorded instruction positions | Keep position coverage under regression tests and record separate follow-up attempts. |
@@ -18,7 +18,7 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 - [x] Improve exact whole-program and standalone function reconstruction alongside in-context accuracy.
 - [x] Improve argument and capture inference, including callback argument and result shapes.
 - [x] Increase coverage at differing instructions, especially on unobserved branches.
-- [ ] Track header-only formats separately from supported decompilation targets.
+- [x] Track [header-only formats](docs/versions.md#unsupported-signatures) separately from supported decompilation targets.
 - [x] Verify lossless assembly round trips for the supported baseline.
 - [x] Allow explicit invocation of callbacks registered with inert recorders and closures returned by previous invocations.
 - [x] Preserve evidence from completed calls when a later result cannot be serialized.
