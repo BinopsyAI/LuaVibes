@@ -33,9 +33,13 @@ end
 local function pack(...)
   return {n=select("#", ...), ...}
 end
+-- Keep the cost of recording a callback independent of per-byte Lua
+-- callback dispatch. The guest still counts all its own instructions.
+local hex_bytes={}
+for n=0,255 do hex_bytes[char(n)]=format("%02x",n) end
 local function hex(s, framed)
   if #s > (framed and 122880 or 8192) then error(unsupported, 0) end
-  return (s:gsub(".", function(c) return format("%02x", byte(c)) end))
+  return (s:gsub(".",hex_bytes))
 end
 local function scalar(v)
   local k = type(v)

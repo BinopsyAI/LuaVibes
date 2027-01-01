@@ -93,6 +93,24 @@ if os.environ.get("LUAVIBES_TEST_KVM") == "1":
         assert list(map(outcome, results)) == ["ok", "ok", "ok", "unsupported"]
         assert compare(results[0], results[1]) == "behavior-mismatch"
 
+    @pytest.mark.parametrize("profile", ["lua51", "lua54", "lnum32", "luajit-v2.0", "luajit-fr1"])
+    def test_dense_binary_publications_fit_the_original_instruction_limit(profile):
+        body = b"local msg=...; for i=1,32 do published=msg end; return msg"
+        data = bytes(range(256))
+        replies = run_guest(
+            profile,
+            [
+                packet("T", body, [value], allow_global_writes=True)
+                for value in (data, data, data[::-1])
+            ],
+        )
+        assert [outcome(reply) for reply in replies] == ["ok"] * 3
+        encoded = data.hex().encode("ascii")
+        assert replies[0].output.startswith(b"ok|1:s" + encoded + b"|")
+        assert replies[0].output.count(encoded.hex().encode("ascii")) == 32
+        assert compare(replies[0], replies[1]) == "behavior-match"
+        assert compare(replies[0], replies[2]) == "behavior-mismatch"
+
     @pytest.mark.parametrize(
         "profile",
         [
