@@ -7,7 +7,8 @@ from dataclasses import replace
 
 import pytest
 from check_runtime import assessment, evaluate, read_vectors
-from runtime_compare import Input, Invocation, Pair, outcome, packet, prepare
+from pattern_compilers import Compiler
+from runtime_compare import Input, Invocation, Pair, compare, outcome, packet, prepare, recompile
 from runtime_coverage import line_report
 from runtime_vm import Reply, run_guest
 from targets import ARTIFACTS
@@ -67,7 +68,55 @@ def test_partial_observations_keep_prefix_disagreements() -> None:
     assert outcome(Reply(0, b"unsupported|")) == "invalid"
 
 
+def test_unencoded_results_only_disprove_known_differences() -> None:
+    early = Reply(0, b"unsupported-result|1|")
+    nested = Reply(0, b"unsupported-result|2|1:i1")
+    for peer, verdict in [
+        (Reply(0, b"error|other|1:i1;?"), "behavior-mismatch"),
+        (Reply(0, b"error|other|?"), "behavior-mismatch"),
+        (Reply(0, b"error|other|1:i1;2:n,n;?"), "unsupported"),
+        (Reply(0, b"ok|1:i1;1:n"), "behavior-mismatch"),
+        (Reply(0, b"ok|1:i1;2:n,n"), "unsupported"),
+        (Reply(0, b"unsupported-result|1|1:i1"), "behavior-mismatch"),
+        (Reply(0, b"unsupported-result|2|1:i1"), "unsupported"),
+        (Reply(0, b"unavailable|1:i1"), "unsupported"),
+        (early, "unsupported"),
+    ]:
+        assert compare(nested, peer) == compare(peer, nested) == verdict
+    assert outcome(Reply(0, b"unsupported-result|x|")) == "invalid"
+    assert assessment([(nested, nested)])["original"][0]["unencoded_result"] == {
+        "call": 2,
+        "count": 2,
+    }
+
+
 if os.environ.get("LUAVIBES_TEST_KVM") == "1":
+
+    @pytest.mark.parametrize("profile", ["luajit-v2.0", "luajit-fr1", "luajit-v2.1"])
+    def test_nested_registered_closures_in_stripped_dumps(profile: str) -> None:
+        body = "local save=...;save(function() return function(x) return x+1 end end)"
+        raw = Compiler("luajit", profile, "strip").dump(body)
+        pair = Pair(profile, raw, body.encode(), module=True)
+        plan = (Invocation((), event=1), Invocation((2,), from_call=1))
+        args = [Input.RETURN_TRUE]
+        packets = [*pair.packets(args, invoke=plan), recompile(pair).packets(args, invoke=plan)[1]]
+        results = run_guest(profile, packets)
+        assert all(outcome(r) == "ok" for r in results) and len(set(results)) == 1
+
+    @pytest.mark.parametrize("profile", ["lua51", "lua54", "luajit-v2.0", "luajit-fr1"])
+    def test_detached_event_path_and_unrepresentable_return(profile: str) -> None:
+        packets = []
+        for n in (1, 2):
+            code = f"local save=...;local t={{n=0}};local x={{child=t}};t.run=function() t.n={n} end;save(x);x.child=nil"
+            call = Invocation((), 1, ("child", "run"), event=1)
+            packets.append(packet("T", code.encode(), [Input.RETURN_TRUE], invoke=(call,)))
+        for stmt in ["return {[{}]=1}", "error('stop')", "return {},1", "return {}"]:
+            text = f"return function() {stmt} end"
+            packets.append(packet("T", text.encode(), [], libraries=True, invoke=(Invocation(()),)))
+        a, b, c, d, e, f = run_guest(profile, packets)
+        assert outcome(a) == outcome(b) == "ok" and compare(a, b) == "behavior-mismatch"
+        assert compare(c, d) == compare(c, e) == "behavior-mismatch"
+        assert compare(c, c) == compare(c, f) == "unsupported"
 
     @pytest.mark.parametrize(
         "profile", ["lua51", "lnum32", "lua54", "lua55", "luajit-v2.0", "luajit-fr1"]

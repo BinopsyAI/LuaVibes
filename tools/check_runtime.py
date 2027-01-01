@@ -42,6 +42,7 @@ from runtime_compare import (
     packet,
     prepare,
     recompile,
+    unencoded_result,
 )
 from runtime_coverage import line_report
 from runtime_engines import HISTORICAL, PROFILES, engine_path, prepare_engines
@@ -242,6 +243,8 @@ def assessment(samples: list[tuple[Reply, Reply]]) -> dict[str, Any]:
             steps = completed_steps(r)
             if outcome(r) == "unavailable":
                 item["unavailable_call"] = len(steps) + 1
+            elif (count := unencoded_result(r)) is not None:
+                item["unencoded_result"] = dict(call=len(steps) + 1, count=count)
             elif failure_steps(r) is not None:
                 item["failed_call"] = len(steps) + 1
             if steps:

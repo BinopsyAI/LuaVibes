@@ -185,7 +185,7 @@ The following vector calls the function passed as the second argument of event 3
 
 The driver resolves an event's `path` when the recorder receives the arguments. It retains that reference even if a table entry changes. The invocation runs after the preceding call completes. Subsequent snapshots include the selected event's arguments so mutations remain observable. An event selector cannot specify `from_call` or `result`. Missing or ineligible targets stay unsupported. Only Lua closures from the test program are eligible.
 
-If a later result cannot be represented, the report retains the observations from completed calls. A difference in that prefix can disprove agreement. An equal prefix with an unsupported result cannot earn a match.
+For a registered callback, the recorder keeps the plain tables along the selected path visible even if the program later detaches them. If a result cannot be represented, the report retains the observations from completed calls. When the call returned before encoding failed, `unencoded_result` gives its call number and result count. A different prefix, result count or confirmed one-sided error can disprove agreement. An equal prefix with an unsupported result cannot earn a match.
 
 The report includes the initial result count followed by each completed invocation's return count. The comparison retains earlier returned tables so later mutations remain visible, including changes made before an exception. If a closure cannot be reached, `unavailable_call` identifies the missed call. Differences in completed calls still count. An uncalled closure in the observation keeps an otherwise matching test inconclusive. Line events continue to describe the originally selected function.
 

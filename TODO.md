@@ -22,6 +22,7 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 - [x] Verify lossless assembly round trips for the supported baseline.
 - [x] Allow explicit invocation of callbacks registered with inert recorders and closures returned by previous invocations.
 - [x] Preserve evidence from completed calls when a later result cannot be serialized.
+- [x] Retain detached tables along a registered callback path and distinguish missed side effects, one-sided errors and incompatible return counts.
 
 ## Completion criteria
 

@@ -142,11 +142,14 @@ local function watch(name, t)
   watched[#watched+1]={name=name,live=t,original=original}
   return original
 end
-local function select_target(fn, path)
-  for _,key in ipairs(path) do
+local function select_target(fn, path, retain)
+  for level,key in ipairs(path) do
     if type(fn)~="table" or fn==env or mocks[fn] or getmetatable(fn)~=nil then
       return nil
     end
+    -- A table on the selected path can be detached before invocation.
+    -- The event row already holds the first object.
+    if retain and level>1 then retained_events[#retained_events+1]=pack(fn) end
     fn=rawget(fn,key)
   end
   return fn
@@ -157,7 +160,7 @@ end
 local function retain_event(row)
   retained_events[#retained_events+1]=row
   for _,call in ipairs(event_targets[events.n]) do
-    call.target=select_target(row[call.result],call.path)
+    call.target=select_target(row[call.result],call.path,true)
   end
 end
 local function note(event, ...)
@@ -551,14 +554,16 @@ local function line_event(event, line)
     seen[line]=true
   end
 end
-local phase,steps="load",{}
+local phase,steps,output_count="load",{},nil
 local function observe(f,values)
   phase="call"
   if trace then hook(line_event,"l",50000) else hook(limit,"",50000) end
   local outcome=pack(f(unpack(values,1,values.n)))
   hook()
   phase="output"
+  output_count=outcome.n
   steps[#steps+1]=snapshot(outcome)
+  output_count=nil
   if invocations[1] then completed[#completed+1]=outcome end
 end
 local function run()
@@ -603,6 +608,8 @@ elseif result==exhausted then write("limit")
 elseif result==event_limit then write("event-limit")
 elseif result==unsupported and phase=="resolve" then
   write("unavailable|",table.concat(steps,";"))
+elseif result==unsupported and phase=="output" and output_count then
+  write("unsupported-result|",output_count,"|",table.concat(steps,";"))
 elseif result==unsupported then
   if steps[1] then write("unsupported|",table.concat(steps,";"))
   else write("unsupported") end

@@ -482,6 +482,13 @@ def prepare(
     )
 
 
+def unencoded_result(r: Reply) -> int | None:
+    """Arity of a completed call whose output graph could not be compared."""
+    if not r.status and (m := re.match(rb"unsupported-result\|([0-9]{1,9})\|", r.output)):
+        return int(m[1])
+    return None
+
+
 def outcome(r: Reply) -> str:
     if r.status in (152, 301):
         return "timeout"
@@ -504,7 +511,11 @@ def outcome(r: Reply) -> str:
         return "event-limit"
     if r.output == b"limit":
         return "timeout"
-    if r.output == b"unsupported" or (status == b"unsupported" and sep and payload):
+    if (
+        r.output == b"unsupported"
+        or (status == b"unsupported" and sep and payload)
+        or unencoded_result(r) is not None
+    ):
         return "unsupported"
     return "invalid"
 
@@ -523,10 +534,29 @@ def completed_steps(reply: Reply) -> list[bytes]:
     """Keep the visible prefix even when a later return path cannot be resolved."""
     if outcome(reply) in ("ok", "opaque", "unavailable"):
         return reply.output.partition(b"|")[2].split(b";")
+    if unencoded_result(reply) is not None:
+        prior = reply.output.split(b"|", 2)[2]
+        return prior.split(b";") if prior else []
     if outcome(reply) == "unsupported" and b"|" in reply.output:
         return reply.output.partition(b"|")[2].split(b";")
     failed = failure_steps(reply)
     return failed[0] if failed else []
+
+
+def _contradicts_result(
+    incomplete: Reply, position: int, peer: Reply, completed: list[bytes]
+) -> bool:
+    count = unencoded_result(incomplete)
+    if count is None:
+        return False
+    if position < len(completed):
+        match = re.match(rb"([0-9]{1,3}):", completed[position])
+        return bool(match and count != int(match[1]))
+    if outcome(peer) == "error" and failure_steps(peer) is not None:
+        # The peer failed before or at the call known to have returned.
+        return True
+    other = unencoded_result(peer)
+    return position == len(completed) and other is not None and count != other
 
 
 def compare(left: Reply, right: Reply) -> str:
@@ -558,7 +588,11 @@ def compare(left: Reply, right: Reply) -> str:
     if "unavailable" in (a, b) or "unsupported" in (a, b):
         first, second = completed_steps(left), completed_steps(right)
         width = min(len(first), len(second))
-        if first[:width] != second[:width]:
+        if (
+            first[:width] != second[:width]
+            or _contradicts_result(left, len(first), right, second)
+            or _contradicts_result(right, len(second), left, first)
+        ):
             return "behavior-mismatch"
         return "unsupported"
     if {a, b} & {"blocked", "output-limit", "event-limit"}:
