@@ -321,6 +321,19 @@ class Folder:
                     self._upvalue_first_use.setdefault(uv, pc)
         return self._upvalue_first_use
 
+    def _upvalue_write_order(self, prev: Statement, op: Instruction) -> bool | None:
+        # The parser resolves a destination before its RHS. In
+        # x = y.read(), x can be the first capture even though the
+        # first executable access loads y. A saved result reverses
+        # this order. Only newly introduced upvalues are evidence.
+        if not self.infer_order:
+            return None
+        first = self.first_upvalue_uses()
+        if first.get(op.b) != op.pc:
+            return None
+        keys = [uv for uv, at in first.items() if prev.start <= at <= prev.last and uv != op.b]
+        return op.b < min(keys) if keys else None
+
     def _direct_name_write(self, prev: Statement, store: Statement, target: Expr) -> bool:
         """Recognize the scratch slot used to evaluate a bare global or upvalue RHS."""
         if (
@@ -338,17 +351,35 @@ class Folder:
         elif op.name not in ("SETGLOBAL", "SETUPVAL") or op.a != target.reg:
             return False
         if op.name == "SETUPVAL" and self.infer_order:
-            # The parser resolves a destination before its RHS. In
-            # x = y.read(), x can be the first capture even though the
-            # first executable access loads y. A saved result reverses
-            # this order. Only newly introduced upvalues are evidence.
+            direct = self._upvalue_write_order(prev, op)
+            if direct is not None:
+                return direct
             first = self.first_upvalue_uses()
-            if first.get(op.b) == op.pc:
-                keys = [
-                    uv for uv, at in first.items() if prev.start <= at <= prev.last and uv != op.b
-                ]
-                if keys:
-                    return op.b < min(keys)
+            if (
+                self.paired_tests
+                and not self.jit
+                and prev.rhs[0].kind == "bin"
+                and prev.start > 0
+                and code[prev.start - 1].name == "SETTABLE"
+                and code[prev.start - 1].a == op.a
+                and (prev.start - 1, op.a) in self.consumed
+                and op.pc == prev.last + 1
+                and prev.start + 1 == prev.pc == prev.last
+                and (read := code[prev.start]).name == "GETUPVAL"
+                and (read.a, read.b) == (op.a, op.b)
+                and (arithmetic := code[prev.pc]).semantic in BINARY
+                and arithmetic.a == arithmetic.b == op.a
+                and arithmetic.c >= arithmetic.rk_base
+                and op.pc + 1 < len(code)
+                and code[op.pc + 1].name == "RETURN"
+                and code[op.pc + 1].b == 1
+                and self.ssa.cfg.owner[read.pc] == self.ssa.cfg.owner[op.pc]
+                and target.text not in self.local_names
+                and (prev.pc, op.pc) not in self.retained_slots
+            ):
+                # A terminal update of the same upvalue uses one
+                # private scratch slot for the read and the result.
+                return True
             # An assignment can read its destination as a call argument.
             # For a bare upvalue callee and simple arguments, the parser
             # sees the callee before those arguments. A lower-numbered
@@ -391,6 +422,18 @@ class Folder:
             if read.name == "GETGLOBAL":
                 # A fresh GGET at the same level proves the scratch
                 # register was released by the upvalue store.
+                return True
+            if (
+                read.name == "GETTABLE"
+                and read.b < op.a
+                and read.c >= read.rk_base
+                and test.name == "GETTABLE"
+                and test.a == test.b == op.a
+                and test.c >= test.rk_base
+                and op.a not in self.ssa.reads[after]
+            ):
+                # A subsequent field chain starts with a new receiver
+                # and uses the old result slot as its scratch register.
                 return True
             if read.name == "NEWTABLE":
                 return test.name == "SETUPVAL" and test.a == op.a and test.b != op.b
@@ -749,6 +792,11 @@ class Folder:
         start = pc
         while pc + 1 < len(cfg.code) and pc not in self.targets:
             op, jump = cfg.code[pc : pc + 2]
+            if op.name == "SETTABLE" and op.a < reg and all(x < reg for x in cfg.effects[pc].reads):
+                # A run of writes through lower locals does not require
+                # a scratch register and leaves the call result in place.
+                pc += 1
+                continue
             if op.name != "TEST" and op.semantic not in COMPARE:
                 break
             if (
@@ -4223,19 +4271,40 @@ class Folder:
             return None
         phi = self.ssa.phis.get(store.start, {}).get(ref.reg)
         if phi:
+            op = self.ssa.cfg.code[store.pc]
+            comparison = producer.kind == "bin" and producer.text in (
+                "==",
+                "~=",
+                "<",
+                "<=",
+                ">",
+                ">=",
+            )
+            # A PUC 5.1 comparison materializes a Boolean in two
+            # branches. Capture order can prove that the joined slot
+            # is the store's scratch RHS, even at the end of a block.
+            upvalue_comparison = (
+                comparison
+                and self.paired_tests
+                and op.name == "SETUPVAL"
+                and op.a == ref.reg
+                and store.start == store.pc == ref.pc
+                and store.rhs == (ref,)
+                and not tmp.local
+                and not producer.expand
+                and (tmp.pc, ref.pc) not in self.retained_slots
+                and (not self.visible or not (self.visible[ref.pc] & (1 << ref.reg)))
+                and (
+                    (not self.jit and self._upvalue_write_order(tmp, op) is True)
+                    or (self.jit is not None and self.reclaimed(op.a, op.pc + 1))
+                )
+            )
             if (
                 not (
                     self._boolean_field(tmp, store)
-                    or (
-                        tmp.rhs[0].kind == "bin"
-                        and (
-                            tmp.rhs[0].text in ("and", "or")
-                            or (
-                                self.ssa.cfg.code[store.pc].name in ("SETTABLE", "SETFIELD", "SETI")
-                                and tmp.rhs[0].text in ("==", "~=", "<", "<=", ">", ">=")
-                            )
-                        )
-                    )
+                    or (producer.kind == "bin" and producer.text in ("and", "or"))
+                    or (comparison and op.name in ("SETTABLE", "SETFIELD", "SETI"))
+                    or upvalue_comparison
                 )
                 or self.ssa.reads[ref.pc].get(ref.reg) != phi.value
                 or self.ssa.uses.get(phi.value) != [ref.pc]

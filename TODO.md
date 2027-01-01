@@ -78,6 +78,9 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 - [x] Rejoin nested method calls and their optional arguments, including a final argument that returns multiple values.
 - [x] Recheck direct runtime controls and expand instruction coverage on paths where the reconstruction differs.
 - [x] Report distinct and shared outcomes for unstable input vectors, including cases where only table lengths changed.
+- [x] Restore parallel Lua 5.1 upvalue assignments when reverse stores and capture order identify one assignment.
+- [x] Rejoin lazy indices and record fields after verifying which table and key the VM saved.
+- [x] Distinguish a saved field receiver from a temporary overwritten by its lookup, and keep comparison results in the intended capture slots.
 
 ## Completion criteria
 

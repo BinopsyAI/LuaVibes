@@ -532,6 +532,19 @@ def _operands(
             read = folder.ssa.cfg.code[ref.pc]
             if (
                 folder.jit
+                and read.name == "GETTABLE"
+                and read.b == reg < read.a
+                and read.c >= read.rk_base
+                and value.kind == "bin"
+                and value.text in ("and", "or")
+                and read.pc == end
+                and reg in folder.ssa.phis.get(end, {})
+            ):
+                # TGETS above its receiver keeps the joined value in
+                # a binding. Folding it would read and write one slot.
+                break
+            if (
+                folder.jit
                 and read.semantic in BINARY
                 and read.a == read.b == reg
                 and reg < read.c < read.rk_base
@@ -1063,7 +1076,7 @@ def _tested_comparison(folder: Folder, out: list[Statement], stmt: Statement) ->
     stmt.start = out.pop().start
 
 
-def _tested_method_receiver(folder: Folder, out: list[Statement], stmt: Statement) -> None:
+def _tested_receiver(folder: Folder, out: list[Statement], stmt: Statement) -> None:
     """Rejoin a LuaJIT short circuit used as the receiver of a predicate."""
     if (
         folder.jit is None
@@ -1080,6 +1093,35 @@ def _tested_method_receiver(folder: Folder, out: list[Statement], stmt: Statemen
         method = method.args[0]
     if method.kind == "un" and method.text == "not ":
         method = method.args[0]
+    if (
+        method.kind == "bin"
+        and method.text in ("==", "~=", "<", "<=", ">", ">=")
+        and method.args[1].kind == "literal"
+    ):
+        method = method.args[0]
+    if method.kind == "field" and stmt.pc == stmt.start + 1:
+        part = out[-1]
+        base = method.args[0]
+        ssa = folder.ssa
+        operand = ssa.cfg.code[stmt.start]
+        # TGETS can overwrite the private joined receiver when the
+        # conditional was part of the tested expression.
+        if (
+            base.kind == "reg"
+            and base.pc == stmt.start
+            and part.rhs[0].kind == "bin"
+            and part.rhs[0].text in ("and", "or")
+            and base.reg in ssa.phis.get(stmt.start, {})
+            and operand.name == "GETTABLE"
+            and operand.a == operand.b == base.reg
+            and operand.c >= operand.rk_base
+            and (value0 := ssa.writes[stmt.start].get(base.reg)) is not None
+            and ssa.uses.get(value0) == [stmt.pc]
+            and _private_value(folder, part, base, stmt.start)
+        ):
+            stmt.rhs = (test.substitute(base, _single_value(part)),)
+            stmt.start = out.pop().start
+        return
     if method.kind != "method" or method.pc + 1 != stmt.pc:
         return
     part = out[-1]
@@ -1375,6 +1417,100 @@ def _allocation(folder: Folder, out: list[Statement], base: Expr, pc: int) -> in
     return at
 
 
+def _index_store_slot_reused(folder: Folder, reg: int, pc: int) -> bool:
+    """Check for a fresh call frame or an in-place upvalue update after the write."""
+    ssa = folder.ssa
+    cfg = ssa.cfg
+    code = cfg.code
+    if pc >= len(code) or pc in folder.targets:
+        return False
+    if pc + 3 < len(code):
+        load, update, put = code[pc : pc + 3]
+        if (
+            (load.name, load.a) == ("GETUPVAL", reg)
+            and update.semantic in BINARY
+            and update.a == update.b == reg
+            and update.c >= update.rk_base
+            and (put.name, put.a, put.b) == ("SETUPVAL", reg, load.b)
+            and cfg.owner[pc] == cfg.owner[put.pc]
+            and (old := ssa.writes[pc].get(reg)) is not None
+            and (new := ssa.writes[update.pc].get(reg)) is not None
+            and ssa.uses.get(old) == [update.pc]
+            and ssa.uses.get(new) == [put.pc]
+        ):
+            pc += 3
+            if code[pc].name == "RETURN":
+                return code[pc].b != 0 and all(r < reg for r in ssa.reads[pc])
+            if pc in folder.targets:
+                return False
+
+    load = code[pc]
+    if load.name not in ("GETUPVAL", "GETGLOBAL") or load.a != reg or reg not in ssa.writes[pc]:
+        return False
+    users = ssa.uses.get(ssa.writes[pc][reg], [])
+    if len(users) != 1:
+        return False
+    call = code[users[0]]
+    return (
+        call.name in ("CALL", "TAILCALL") and call.a == reg and cfg.owner[pc] == cfg.owner[call.pc]
+    )
+
+
+def _lazy_upvalue_index_store(folder: Folder, out: list[Statement], store: Statement) -> None:
+    """Rejoin a Lua 5.1 write whose saved upvalue receiver precedes a lazy key."""
+    if (
+        not folder.paired_tests
+        or folder.jit
+        or len(out) < 2
+        or store.kind != "assign"
+        or store.local
+        or len(store.lhs) != 1
+        or len(store.rhs) != 1
+        or not store.start == store.pc == store.last
+        or store.lhs[0].kind != "index"
+        or not all(_binding(part) for part in out[-2:])
+    ):
+        return
+
+    receiver, choice = out[-2:]
+    left, value = store.lhs[0], store.rhs[0]
+    table, key = left.args
+    ssa = folder.ssa
+    code = ssa.cfg.code
+    put = code[store.pc]
+    if (
+        put.name != "SETTABLE"
+        or not all(
+            ref.kind == "reg" and ref.pc == put.pc and "[" not in ref.text
+            for ref in (table, key, value)
+        )
+        or (put.a, put.b, put.c) != (table.reg, key.reg, value.reg)
+        or not 0 <= value.reg < table.reg < key.reg < put.rk_base
+        or key.reg != table.reg + 1
+        or not 0 <= receiver.start == receiver.pc == receiver.last
+        or code[receiver.pc].name != "GETUPVAL"
+        or receiver.rhs[0].kind != "name"
+        or "[" in receiver.rhs[0].text
+        or choice.rhs[0].kind != "bin"
+        or choice.rhs[0].text not in ("and", "or")
+        or any(node.kind == "reg" and node.reg >= table.reg for node in choice.rhs[0].walk())
+        or key.reg not in ssa.phis.get(put.pc, {})
+        or not _private_value(folder, choice, key, put.pc)
+        or not _private_value(folder, receiver, table, choice.start)
+        or ssa.uses[ssa.reads[put.pc][table.reg]] != [put.pc]
+        or (folder.visible and folder.visible[put.pc] & ((1 << table.reg) | (1 << key.reg)))
+        or not _index_store_slot_reused(folder, table.reg, put.pc + 1)
+    ):
+        return
+
+    # Lua 5.1 loads the upvalue before it evaluates either key arm. The
+    # lower RHS register is still read by SETTABLE after the key completes.
+    store.lhs = (replace(left, args=(_single_value(receiver), _single_value(choice))),)
+    store.start = receiver.start
+    folder.consumed.update(((put.pc, put.a), (put.pc, put.b)))
+    del out[-2:]
+
+
 def _upvalue_key_store(folder: Folder, out: list[Statement], store: Statement) -> None:
     """Recover an indexed write whose key runs before the captured-table read."""
     if (
@@ -1474,6 +1610,87 @@ def _upvalue_store_guard(folder: Folder, out: list[Statement], stmt: Statement) 
         test = folder._ordered_test(guard, stmt, ref)
     stmt.rhs = (test.substitute(ref, _single_value(guard)),)
     stmt.start = out.pop().start
+
+
+def _indexed_record_store(folder: Folder, out: list[Statement], store: Statement) -> None:
+    """Rejoin a private Lua 5.1 record and the address saved before its fields."""
+    if (
+        folder.jit
+        or not folder.paired_tests
+        or not out
+        or store.kind != "assign"
+        or store.local
+        or len(store.lhs) != 1
+        or len(store.rhs) != 1
+        or store.lhs[0].kind != "index"
+        or store.pc < 1
+        or store.last != store.pc
+    ):
+        return
+    ssa = folder.ssa
+    code = ssa.cfg.code
+    op = code[store.pc]
+    base, key = store.lhs[0].args
+    if (
+        op.name != "SETTABLE"
+        or op.a + 2 != op.c
+        or op.b != op.a + 1
+        or op.c >= op.rk_base
+        or base.kind != "reg"
+        or "[" in base.text
+        or base.reg != op.a
+        or base.pc != op.pc
+        or not _index_store_slot_reused(folder, op.a, op.pc + 1)
+        or (owner := ssa.reads[op.pc].get(op.c)) is None
+        or not owner[1]
+        or not 0 < (alloc := ssa.lifetimes[owner][0]) < op.pc
+        or code[alloc].name != "NEWTABLE"
+        or code[alloc].a != op.c
+        or ssa.writes[alloc].get(op.c) != owner
+    ):
+        return
+    value = store.rhs[0]
+    if value.kind == "reg":
+        if len(out) < 3 or not all(_binding(t) for t in out[-3:]):
+            return
+        address, index, record = out[-3:]
+        if (
+            store.pc != store.start
+            or value.pc != op.pc
+            or value.reg != op.c
+            or key.pc != op.pc
+            or key.reg != op.b
+            or record.start != alloc
+            or record.pc != alloc
+            or record.rhs[0].kind != "table"
+            or not _private_value(folder, record, value, store.start)
+            or not _private_value(folder, index, key, alloc)
+        ):
+            return
+        start = index.start
+        key, value = _single_value(index), _single_value(record)
+        count = 3
+    elif value.kind == "table" and value.pc == alloc:
+        address = out[-1]
+        start = store.start
+        count = 1
+    else:
+        return
+    if (
+        not _binding(address)
+        or not 0 <= address.start == address.pc == address.last
+        or code[address.pc].name != "GETUPVAL"
+        or address.rhs[0].kind != "name"
+        or key.kind not in ("bin", "concat", "call", "method", "name")
+        or not _private_value(folder, address, base, start)
+        or any(u.reg >= op.a for expr in (key, value) for u in expr.walk())
+    ):
+        return
+    store.start = address.start
+    store.lhs = (replace(store.lhs[0], args=(_single_value(address), key)),)
+    store.rhs = (value,)
+    folder.consumed.update(((op.pc, op.a), (op.pc, op.b), (op.pc, op.c)))
+    del out[-count:]
 
 
 def _indexed_assignment(folder: Folder, out: list[Statement], store: Statement) -> None:
@@ -2531,7 +2748,7 @@ def recover_values(folder: Folder, items: list[Statement], helper: str | None) -
                 _jit_lazy_index_store(folder, out, stmt)
                 _upvalue_key(folder, out, stmt)
                 _tested_comparison(folder, out, stmt)
-                _tested_method_receiver(folder, out, stmt)
+                _tested_receiver(folder, out, stmt)
                 _operands(folder, out, stmt)
                 if (
                     _binding(stmt)
@@ -2565,8 +2782,10 @@ def recover_values(folder: Folder, items: list[Statement], helper: str | None) -
                     # Joining a table or expression may have made its
                     # final temporary private only after the first pass.
                     stmt.start = out.pop().start
+                _lazy_upvalue_index_store(folder, out, stmt)
                 _upvalue_key_store(folder, out, stmt)
                 _upvalue_store_guard(folder, out, stmt)
+                _indexed_record_store(folder, out, stmt)
                 _indexed_assignment(folder, out, stmt)
                 _saved_index_receiver(folder, out, stmt)
                 _method_field_store(folder, out, stmt)

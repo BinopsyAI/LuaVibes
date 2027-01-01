@@ -140,6 +140,8 @@ In LuaJIT, the order of objects in the constant pool can show that a child table
 
 An assignment such as `x.a, x.b = x:build()` can compile to one call followed by two field stores in reverse order. A later closure may capture either the receiver or a register that formerly held a call result. LuaVibes checks when the register can first become visible to a closure, including paths through a loop back edge. If the earlier results have no other uses and the field addresses are stable, one assignment lets the next call reuse those registers. An active capture or a later use of a result can require separate locals.
 
+For Lua 5.1, the order in which the compiler first encounters upvalues can identify a parallel assignment such as `a, b = adapt(x), adapt(y or 1)`. The compiler sees both destinations before the callee, computes the two results and then writes them in reverse order. LuaVibes checks that both result slots are private. This matters when the second call can still read the old value of `a`.
+
 ## Nested LuaJIT records
 
 Some LuaJIT 2.0 writers omit the temporary keys reserved for computed fields. In a returned table, one register may hold a child only until the next store puts it in its parent. LuaVibes checks the lifetime of each child and when the compiler added the keys and tables to its constant pool. A new field name that precedes its child in the pool can indicate a later assignment.

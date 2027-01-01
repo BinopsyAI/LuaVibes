@@ -340,6 +340,118 @@ def _upvalue_source(folder: Folder, part: Statement, store: Statement, reg: int)
     )
 
 
+def _puc_rhs_window(folder: Folder, start: int, end: int, base: int) -> bool:
+    """Allow only forward joins internal to the saved expression window."""
+    cfg = folder.ssa.cfg
+    entry = cfg.owner[start]
+    for pc in range(start, end):
+        block = cfg.blocks[cfg.owner[pc]]
+        if (
+            pc == block.start
+            and pc != entry
+            and any(pred < entry or pred >= pc for pred in block.predecessors)
+        ):
+            return False
+        if pc == block.stop - 1 and (
+            not block.successors or any(not pc < target <= end for target in block.successors)
+        ):
+            return False
+        if any(reg < base for reg in folder.ssa.writes[pc]):
+            return False
+    return True
+
+
+def _puc_upvalue_pair(
+    folder: Folder, out: list[Statement], stmt: Statement, first_write: dict[int, int]
+) -> None:
+    """Recover two call results with a parser-order witness for the reverse stores."""
+    if len(out) < 2 or not stmt.rhs or (base := stmt.rhs[0].reg) < 0 or stmt.pc <= 0:
+        return
+    cfg = folder.ssa.cfg
+    other = out[-1]
+    if (
+        other.kind != "assign"
+        or other.local
+        or not 0 <= other.start <= other.pc == other.last == stmt.pc - 1
+        or len(other.lhs) != 1
+        or len(other.rhs) != 1
+        or other.lhs[0].kind != "name"
+        or "[" in other.lhs[0].text
+        or other.pc in folder.targets
+        or stmt.pc in folder.targets
+    ):
+        return
+    store = cfg.code[other.pc]
+    if (store.name, store.a) != ("SETUPVAL", base + 1):
+        return
+    if other.start == other.pc:
+        if len(out) < 3:
+            return
+        first = len(out) - 3
+        right = out[-2]
+        if right.last + 1 != other.pc or not _upvalue_source(folder, right, other, base + 1):
+            return
+    else:
+        # An earlier fold can inline the right call into SETUPVAL when
+        # it first reads another upvalue, including inside a lazy argument.
+        first = len(out) - 2
+        right = other
+        pc = store.pc - 1
+        reg = base + 1
+        value = folder.ssa.writes[pc].get(reg)
+        if (
+            other.rhs[0].pc != pc
+            or reg in folder.first_capture
+            or (pc, store.pc) in folder.retained_slots
+            or (pc, store.pc) in folder.guidance.retain
+            or value is None
+            or folder.ssa.reads[store.pc].get(reg) != value
+            or folder.ssa.uses.get(value) != [store.pc]
+        ):
+            return
+    left = out[first]
+    if (
+        not _upvalue_source(folder, left, stmt, base)
+        or first_write.get(base) != first
+        or first_write.get(base + 1) != (first + 1 if right is not other else None)
+        or left.last + 1 != right.start
+    ):
+        return
+    for part, op in ((left, cfg.code[left.pc]), (right, cfg.code[store.pc - 1])):
+        if (
+            part.rhs[0].kind not in ("call", "method")
+            or (op.name, op.c) != ("CALL", 2)
+            or any(node.reg >= base or node.kind == "function" for node in part.rhs[0].walk())
+        ):
+            return
+    if not _puc_rhs_window(folder, left.start, stmt.pc, base):
+        return
+
+    # The parser resolves both destinations before a fresh RHS capture.
+    # Separate local initializers would resolve the callee first, then
+    # introduce the upvalues in the order of their individual stores.
+    dest = cfg.code[stmt.pc].b
+    first_use = folder.first_upvalue_uses()
+    sources = [uv for uv, pc in first_use.items() if left.start <= pc < other.pc]
+    if (
+        dest >= store.b
+        or stmt.lhs == other.lhs
+        or first_use[dest] != stmt.pc
+        or first_use[store.b] != other.pc
+        or not sources
+        or min(sources) <= store.b
+    ):
+        return
+
+    stmt.lhs += other.lhs
+    stmt.rhs = (_single_value(left), _single_value(right))
+    stmt.start = left.start
+    del first_write[base]
+    if right is not other:
+        del first_write[base + 1]
+    del out[first:]
+
+
 def _released_pair(folder: Folder, following: Statement | None, after: int, base: int) -> bool:
     """Use a subsequent call or return at the temporary base as scope evidence."""
     cfg = folder.ssa.cfg
@@ -539,8 +651,11 @@ def assignments(folder: Folder, items: list[Statement]) -> None:
     first_write: dict[int, int] = {}
     out: list[Statement] = []
     pairs = _upvalue_pairs(folder, items)
+    puc51 = folder.paired_tests and not folder.jit and folder.infer_order
     for index, stmt in enumerate(items):
         if stmt.kind == "assign":
+            if puc51:
+                _puc_upvalue_pair(folder, out, stmt, first_write)
             if (
                 index in pairs
                 and len(out) >= 3
