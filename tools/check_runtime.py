@@ -176,6 +176,8 @@ def read_vectors(data: bytes) -> list[dict[str, Any]]:
             "modules",
             "recorders",
             "extensions",
+            "table_prototypes",
+            "module_cache",
             "mock_results",
             "random_seed",
             "allow_global_writes",
@@ -193,7 +195,15 @@ def read_vectors(data: bytes) -> list[dict[str, Any]]:
             if type(item["allow_global_writes"]) is not bool:
                 raise ValueError("allow_global_writes must be a Boolean")
             row["allow_global_writes"] = item["allow_global_writes"]
-        if any(k in item for k in ("globals", "modules", "recorders", "extensions")):
+        prototypes = item.get("table_prototypes", False)
+        cache = item.get("module_cache", False)
+        if type(prototypes) is not bool or type(cache) is not bool:
+            raise ValueError("table_prototypes and module_cache must be Booleans")
+        if (
+            prototypes
+            or cache
+            or any(k in item for k in ("globals", "modules", "recorders", "extensions"))
+        ):
             values, modules = item.get("globals", {}), item.get("modules", {})
             recorders = item.get("recorders", {})
             if not isinstance(recorders, dict):
@@ -208,6 +218,8 @@ def read_vectors(data: bytes) -> list[dict[str, Any]]:
                 tuple(modules.items()),
                 tuple(recorders.items()),
                 tuple(extensions.items()),
+                table_prototypes=prototypes,
+                module_cache=cache,
             )
         if "mock_results" in item:
             values = item["mock_results"]
@@ -321,7 +333,7 @@ def assessment(samples: list[tuple[Reply, Reply]]) -> dict[str, Any]:
 
 
 _EVENT = re.compile(
-    rb"(?:p[0-9]+\.(?:read|write|call)|c[0-9]+|lookup|import|publish|print|module|random):[0-9]{1,3}:"
+    rb"(?:p[0-9]+\.(?:read|write|call)|c[0-9]+|lookup|import|publish|print|module|random|prototype|cache|package):[0-9]{1,3}:"
 )
 
 
@@ -464,6 +476,10 @@ def evaluate(
                     record["fixtures"]["recorders"] = [name for name, _ in fixtures.recorders]
                 if fixtures.extensions:
                     record["fixtures"]["extensions"] = [name for name, _ in fixtures.extensions]
+                if fixtures.table_prototypes:
+                    record["fixtures"]["table_prototypes"] = True
+                if fixtures.module_cache:
+                    record["fixtures"]["module_cache"] = True
             if sequence := vectors[index].get("mock_results"):
                 record["mock_results"] = len(sequence)
             if "random_seed" in vectors[index]:

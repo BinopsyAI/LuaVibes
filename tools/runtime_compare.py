@@ -157,10 +157,14 @@ class Fixtures:
     modules: tuple[tuple[str, Any], ...] = ()
     recorders: tuple[tuple[str, Returns | CallbackSequence], ...] = ()
     extensions: tuple[tuple[str, Returns | CallbackSequence], ...] = ()
+    table_prototypes: bool = False
+    module_cache: bool = False
 
     def __post_init__(self) -> None:
         count = len(self.globals) + len(self.modules) + len(self.recorders) + len(self.extensions)
-        if not 1 <= count <= 64:
+        if type(self.table_prototypes) is not bool or type(self.module_cache) is not bool:
+            raise ValueError("table_prototypes and module_cache must be Booleans")
+        if count > 64 or not (count or self.table_prototypes or self.module_cache):
             raise ValueError("expected 1 to 64 named fixtures")
         for group in (self.globals, self.modules):
             names = set()
@@ -399,6 +403,9 @@ def packet(
                 buf.extend(value(result, seen=seen))
                 if len(buf) > MAX_PACKET:
                     raise ValueError("oversize extension data")
+        if fixtures.table_prototypes or fixtures.module_cache:
+            flags = int(fixtures.table_prototypes) + 2 * int(fixtures.module_cache)
+            buf.extend(f"Y{flags}\n".encode("ascii"))
     if mock_results:
         if substitutes is None or mode == "C" or len(mock_results) > 64:
             raise ValueError("use up to 64 mock results with an explicit substitute policy")

@@ -19,6 +19,9 @@ local denied, exhausted, unsupported, event_limit = {}, {}, {}, {}
 local blocked = false
 local dependency, opaque, anonymous = nil, false, 0
 local allow_global_writes=false
+local table_prototypes,module_cache=false,false
+local prototypes, prototype_rows={},{}
+local validate_prototype
 local env, mocks = {}, {}
 local invocations, pending = {}, {}
 local event_targets, retained_events = {}, {}
@@ -104,7 +107,7 @@ local function encode(nodes, publish, final)
     end
     if type(v) ~= "table" then return scalar(v) end
     if known[v] then return "@" .. known[v] end
-    if getmetatable(v) ~= nil then error(unsupported, 0) end
+    if getmetatable(v) ~= nil and not prototypes[v] then error(unsupported, 0) end
     if not identity[v] then
       next_id = next_id + 1
       identity[v] = next_id
@@ -127,6 +130,14 @@ local function encode(nodes, publish, final)
     end
     table.sort(keys)
     local fields = {}
+    local metadata=prototypes[v]
+    if metadata then
+      -- A callback can read through the parent before the caller restores
+      -- it. Include the metadata in this snapshot's identity graph. The
+      -- reserved marker cannot equal any encoded scalar or input key.
+      validate_prototype(metadata)
+      fields[1]="^=" .. value(metadata,depth+1)
+    end
     for _,s in ipairs(keys) do
       local key=order[s]
       -- A callback can inspect a table-valued key as well as the field.
@@ -167,8 +178,9 @@ local function encode(nodes, publish, final)
   return text
 end
 
-local allowed, watched = {}, {}
+local allowed, watched, protected_tables = {}, {}, {}
 local function watch(name, t)
+  protected_tables[t]=true
   local original={}
   for k,v in next,t do original[k]=v end
   watched[#watched+1]={name=name,live=t,original=original}
@@ -176,7 +188,7 @@ local function watch(name, t)
 end
 local function select_target(fn, path, retain)
   for level,key in ipairs(path) do
-    if type(fn)~="table" or fn==env or mocks[fn] or getmetatable(fn)~=nil then
+    if type(fn)~="table" or fn==env or mocks[fn] or (getmetatable(fn)~=nil and not prototypes[fn]) then
       return nil
     end
     -- A table on the selected path can be detached before invocation.
@@ -421,6 +433,13 @@ if options then
     end
     extra=read("*l")
   end
+  if extra and extra:sub(1,1)=="Y" then
+    local flags=tonumber(assert(extra:match("^Y([123])$")))
+    assert(dependency and mode~="C")
+    table_prototypes=flags%2==1
+    module_cache=flags>=2
+    extra=read("*l")
+  end
   if extra and extra:sub(1,1)=="P" then
     local length=tonumber(assert(extra:match("^P(%d+)$")))
     assert(dependency and mode~="C" and length>=1 and length<=64)
@@ -550,6 +569,83 @@ if allow_global_writes and libraries then
     return pairs(t)
   end
 end
+local package_fields, loaded, cache_write
+if module_cache then
+  local entries=0
+  loaded={}
+  cache_write=function(view,key,value)
+    if type(key)~="string" or suppressed[key] then return deny() end
+    if #key>8192 then error(unsupported,0) end
+    local present=rawget(loaded,key)~=nil
+    if value~=nil and not present and entries>=256 then error(unsupported,0) end
+    if view~=nil then note("cache",key,value) end
+    if value==nil and present then
+      entries=entries-1
+    elseif value~=nil and not present then
+      entries=entries+1
+    end
+    rawset(loaded,key,value)
+  end
+  local cache=setmetatable({},{__index=loaded,__newindex=cache_write})
+  package_fields={loaded=cache,path="",cpath=""}
+  local package_view=setmetatable({}, {
+    __index=function(_,key)
+      local value=rawget(package_fields,key)
+      if value==nil then return deny() end
+      return value
+    end,
+    __newindex=function(_,key,value)
+      if key=="path" or key=="cpath" then
+        if type(value)~="string" then return deny() end
+        if #value>8192 then error(unsupported,0) end
+      elseif key~="seeall" or rawget(package_fields,key)==nil then
+        return deny()
+      end
+      note("package",key,value)
+      rawset(package_fields,key,value)
+    end,
+  })
+  mocks[cache]="package.loaded"
+  mocks[package_view]="recorder.package"
+  allowed.package=package_view
+  watch("package.loaded",loaded)
+  watch("package.loaded.view",cache)
+  if libraries then
+    local views={[package_view]=package_fields,[cache]=loaded}
+    local get,set,next_key,iterate=allowed.rawget,allowed.rawset,allowed.next,allowed.pairs
+    local function view_next(t,key)
+      return next_key(views[t] or t,key)
+    end
+    allowed.rawget=function(t,key) return get(views[t] or t,key) end
+    allowed.rawset=function(t,key,value)
+      if t==cache then
+        cache_write(t,key,value)
+        return t
+      end
+      return set(t,key,value)
+    end
+    allowed.next=view_next
+    allowed.pairs=function(t)
+      if views[t] then return view_next,t,nil end
+      return iterate(t)
+    end
+    -- Older interpreters' table mutators may bypass __newindex.
+    for _,key in ipairs({"insert","remove","sort"}) do
+      local mutate=allowed.table[key]
+      allowed.table[key]=function(t,...)
+        if views[t] then return deny() end
+        return mutate(t,...)
+      end
+    end
+    local move=allowed.table.move
+    if move then
+      allowed.table.move=function(t,first,last,dest,target)
+        if views[t] or views[target] then return deny() end
+        return move(t,first,last,dest,target)
+      end
+    end
+  end
+end
 -- OS, stream and package slots use fresh tables with no fallback. The
 -- computational libraries can receive specific nonstandard methods.
 if next(recorder_inputs) then
@@ -570,7 +666,7 @@ if next(recorder_inputs) then
         -- One process handles one side of a single vector.
         getmetatable("").__mod=member
       else
-        rawset(allowed[namespace],key,member)
+        rawset(namespace=="package" and package_fields or allowed[namespace],key,member)
         if namespace=="string" then
           -- Keep driver methods separate from the writable library copy.
           if not methods then
@@ -592,11 +688,73 @@ local initial=watch("published",published)
 for _,name in ipairs({"os","io","package"}) do
   if allowed[name] then watch("recorder."..name,allowed[name]) end
 end
+-- A data-only prototype can model inheritance between plain test
+-- tables. Never install a program-supplied metatable or expose the
+-- guest's own metatables. Keep the data graph observable after a call.
+if table_prototypes then
+  local function plain(t)
+    if type(t)~="table" or protected_tables[t] or mocks[t]
+       or (getmetatable(t)~=nil and not prototypes[t]) then return deny() end
+  end
+  validate_prototype=function(meta)
+    plain(meta)
+    local count=0
+    for key in next,meta do
+      count=count+1
+      if count>512 then error(unsupported,0) end
+      if type(key)=="string" and key:sub(1,2)=="__" and key~="__index" then
+        return deny()
+      end
+    end
+    local parent=rawget(meta,"__index")
+    if parent~=nil then plain(parent) end
+    return parent
+  end
+  local function lookup(t,key)
+    for level=1,64 do
+      local meta=prototypes[t]
+      if not meta then return nil end
+      t=validate_prototype(meta)
+      if not t then return nil end
+      local v=rawget(t,key)
+      if v~=nil then return v end
+    end
+    error(unsupported,0)
+  end
+  allowed.getmetatable=function(t)
+    plain(t)
+    if prototypes[t] then validate_prototype(prototypes[t]) end
+    return prototypes[t]
+  end
+  allowed.setmetatable=function(t,...)
+    if select("#",...)==0 then error(unsupported,0) end
+    local meta=...
+    plain(t)
+    if prototypes[t] then validate_prototype(prototypes[t]) end
+    if meta~=nil then validate_prototype(meta) end
+    if #prototype_rows>=64 then error(event_limit,0) end
+    note("prototype",t,meta)
+    prototype_rows[#prototype_rows+1]=pack(t,meta)
+    prototypes[t]=meta
+    -- Only the trusted, bounded lookup is installed. A later metadata
+    -- update can replace the parent but cannot add callable hooks.
+    return setmetatable(t,meta and {__index=lookup} or nil)
+  end
+end
+if package_fields then watch("package",package_fields) end
 if dependency then
   local imports={}
   allowed.require=function(key)
     if type(key)~="string" or suppressed[key] then return deny() end
     note("import",key)
+    if loaded then
+      local value=rawget(loaded,key)
+      if value then return value end
+      local fixture=module_inputs[key]
+      if fixture then value=fixture.value else value=proxy() end
+      cache_write(nil,key,value)
+      return value
+    end
     if module_inputs[key] then return module_inputs[key].value end
     if not imports[key] then imports[key]=proxy() end
     return imports[key]
@@ -659,6 +817,9 @@ local function snapshot(outcome)
     end
   end
   if edits.n>1 then rows[#rows+1]=edits end
+  for _,pair in ipairs(prototype_rows) do
+    rows[#rows+1]=pair
+  end
   return encode(rows,false,true)
 end
 setmetatable(env,{

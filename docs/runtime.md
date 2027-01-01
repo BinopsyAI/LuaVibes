@@ -202,6 +202,26 @@ Some embedded Lua programs expect extra functions on `os` or `io`. Model each on
 
 Each member name after the dot starts with an ASCII letter and contains up to 48 letters, digits or underscores. The guest adds only the specified callbacks to fresh tables. Use `recorders` for the standard names in the table above. The names `os.exit`, `io.stdin`, `io.stdout` and `io.stderr` stay reserved. Unknown members, wildcard entries and importing these tables with `require` stay blocked. Each comparison using extensions counts as assisted.
 
+Two further per-vector settings model common table operations. Both default to false, require `--substitutes` and appear in the vector's fixture report when enabled.
+
+```json
+[
+  {
+    "args": [{"count": 2}],
+    "modules": {"defaults": {"unit": "boxes"}},
+    "module_cache": true,
+    "table_prototypes": true
+  }
+]
+```
+
+With that input, a program can call `require("defaults")` and read the resulting table through `package.loaded.defaults`. For example, `setmetatable(row, {__index = require("defaults")})` lets `row.unit` fall back to `"boxes"` while `row.count` remains 2.
+
+- `module_cache` starts with an empty `package.loaded` and empty `package.path` and `package.cpath` strings. A truthy entry supplies the next import. A nil or false entry makes the next import consult the fixture again or create a new proxy. The cache holds up to 256 entries with string keys. Explicit cache and path writes are recorded in order. The paths are data only. The guest never searches them or loads code.
+- `table_prototypes` supports `setmetatable`, `getmetatable` and table-valued `__index` on ordinary data tables. Use an explicit nil to detach metadata. The guest never installs a program-supplied metatable. It follows at most 64 parent links, records up to 64 setter calls and includes the metadata graph in observations. A callback sees the parent values at the time of the call. The graph depth, event count and instruction budgets still apply. Function-valued lookups, other metamethods and operations on protected tables are outside this model.
+
+These settings model only the specified operations. A matching result with either option is evidence for that synthetic environment.
+
 With both `--libraries` and `--substitutes`, a vector can also model `string.split`, `string.trim`, `table.find`, `table.clone` and a custom string remainder operator. For example, the following fixture makes `("a,b"):split(",")` and `string.split("a,b", ",")` return the same table. The operator fixture records the two operands when Lua dispatches a string `%` operation to its metamethod.
 
 ```json

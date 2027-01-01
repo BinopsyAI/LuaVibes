@@ -131,6 +131,7 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 - [x] Use capture numbering to distinguish a direct LuaJIT upvalue assignment from a call saved in a temporary.
 - [x] Recover guarded Boolean returns and method chains with shared return slots. Check nil, false and truthy operands.
 - [x] Rejoin literal table assignments after a to-be-closed declaration when later register use proves the constructor was private.
+- [x] Model table-valued prototype lookups and a private module cache on explicit request. Include parent changes at callback time and retain the original observation limits.
 
 ## Completion criteria
 
