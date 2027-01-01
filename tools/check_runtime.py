@@ -123,14 +123,30 @@ def _object(fields: list[tuple[str, Any]]) -> Any:
     return obj
 
 
-def _invocation(item: Any) -> Invocation:
-    if not isinstance(item, dict) or set(item) - {"result", "path", "args"}:
-        raise ValueError("expected an invocation with args and optional result and path")
+def _invocation(item: Any, number: int) -> Invocation:
+    if not isinstance(item, dict) or set(item) - {
+        "result",
+        "path",
+        "args",
+        "from_call",
+        "event",
+        "argument",
+    }:
+        raise ValueError("invalid invocation fields")
     args = item.get("args")
     path = item.get("path", [])
     if not isinstance(args, list) or not isinstance(path, list):
         raise ValueError("invocation args and path must be arrays")
-    return Invocation(tuple(args), item.get("result", 1), tuple(path))
+    if "event" in item:
+        if "result" in item or "from_call" in item or type(item["event"]) is not int:
+            raise ValueError("an event selects an argument instead of a return value")
+        return Invocation(tuple(args), item.get("argument", 1), tuple(path), event=item["event"])
+    if "argument" in item:
+        raise ValueError("argument requires an event")
+    call = Invocation(tuple(args), item.get("result", 1), tuple(path), item.get("from_call", 0))
+    if call.from_call >= number:
+        raise ValueError("from_call must name an earlier invocation")
+    return call
 
 
 def read_vectors(data: bytes) -> list[dict[str, Any]]:
@@ -155,7 +171,7 @@ def read_vectors(data: bytes) -> list[dict[str, Any]]:
             steps = item["invoke"]
             if not isinstance(steps, list) or not 1 <= len(steps) <= 3 or calls != 1:
                 raise ValueError("use one to three invocations after a single test call")
-            row["invoke"] = tuple(_invocation(step) for step in steps)
+            row["invoke"] = tuple(_invocation(step, j) for j, step in enumerate(steps, 1))
         vectors.append(row)
     return vectors
 
@@ -180,7 +196,7 @@ def assessment(samples: list[tuple[Reply, Reply]]) -> dict[str, Any]:
         else:
             reason = "incomplete-observation"
     elif grade == "behavior-mismatch":
-        if "unavailable" in (outcome(a), outcome(b)):
+        if {outcome(a), outcome(b)} & {"unavailable", "unsupported"}:
             reason = "different-completed-calls"
         elif outcome(a) == outcome(b) == "error":
             reason = "effects-before-error"

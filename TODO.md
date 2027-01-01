@@ -20,6 +20,8 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 - [ ] Increase coverage at differing instructions, especially on unobserved branches.
 - [ ] Track header-only formats separately from supported decompilation targets.
 - [x] Verify lossless assembly round trips for the supported baseline.
+- [x] Allow explicit invocation of callbacks registered with inert recorders and closures returned by previous invocations.
+- [x] Preserve evidence from completed calls when a later result cannot be serialized.
 
 ## Completion criteria
 

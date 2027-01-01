@@ -111,7 +111,7 @@ The runner records lookups, writes and calls. It never resolves vendor packages.
 
 For a LuaJIT [sparse list or mixed record with an open tail](recovery.md#sparse-luajit-lists), pass `--jit-live-tables --libraries` to `check_runtime.py run`. The ordinary rendering must first pass strict reconstruction. The guest supplies `select` and `unpack` for list padding or `select` and `next` for record growth. Closed record replay needs no extra libraries. The `jit_live_tables` field identifies selection of the live rendering. Use `--dump-replay` to check a separately serialized version too.
 
-## Calling returned closures
+## Calling returned and registered closures
 
 An input vector can include up to three `invoke` entries after one initial call. For example, suppose a function returns a table containing a counter closure.
 
@@ -137,6 +137,29 @@ Select that function with `--function main.0`. This vector calls the counter twi
 ```
 
 Each entry selects a one-based `result` from the initial call, defaulting to 1. Omit `path` to call a directly returned closure. A path can contain up to four string or integer keys. The guest looks them up again before each call using raw reads on plain tables. Arguments use the same typed input format, including table references. Keep `calls` at 1 when using `invoke`.
+
+Set `from_call` to the one-based number of an earlier invocation to use its results. Zero or an omitted field uses the initial call. For example, this plan calls the initial result, then calls the second result of that invocation.
+
+```json
+[{"args":[],"invoke":[{"args":[]},{"from_call":1,"result":2,"args":[3]}]}]
+```
+
+An invocation can also select an `event` and its `argument`, both one-based. The default argument is 1. Count every recorded event, including imports, lookups, reads and writes. For example, this module produces an import, a read and a call under `--substitutes nil`.
+
+```lua
+require("bus").on("tick", function(n) return n + 1, nil end)
+return true
+```
+
+The following vector calls the function passed as the second argument of event 3. It returns `5, nil`.
+
+```json
+[{"args":[],"invoke":[{"event":3,"argument":2,"args":[4]}]}]
+```
+
+The driver resolves an event's `path` when the recorder receives the arguments. It retains that reference even if a table entry changes. The invocation runs after the preceding call completes. Subsequent snapshots include the selected event's arguments so mutations remain observable. An event selector cannot specify `from_call` or `result`. Missing or ineligible targets stay unsupported. Only Lua closures from the test program are eligible.
+
+If a later result cannot be represented, the report retains the observations from completed calls. A difference in that prefix can disprove agreement. An equal prefix with an unsupported result cannot earn a match.
 
 The report includes the initial result count followed by each completed invocation's return count. The comparison retains earlier returned tables so later mutations remain visible, including changes made before an exception. If a closure cannot be reached, `unavailable_call` identifies the missed call. Differences in completed calls still count. An uncalled closure in the observation keeps an otherwise matching test inconclusive. Line events continue to describe the originally selected function.
 

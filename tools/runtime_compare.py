@@ -102,15 +102,24 @@ class TableRef:
 
 @dataclass(frozen=True, slots=True)
 class Invocation:
-    """One call to a Lua closure reached through the first call's results."""
+    """One call through a result tuple or a recorded event's arguments."""
 
     args: tuple[Any, ...]
     result: int = 1
     path: tuple[str | bytes | int, ...] = ()
+    from_call: int = 0
+    event: int | None = None
 
     def __post_init__(self) -> None:
         if type(self.result) is not int or not 1 <= self.result <= 256:
-            raise ValueError("invoke result must be a one-based index up to 256")
+            raise ValueError("invoke result or argument must be a one-based index up to 256")
+        if type(self.from_call) is not int or not 0 <= self.from_call <= 2:
+            raise ValueError("from_call must name an earlier invocation")
+        if self.event is not None:
+            if type(self.event) is not int or not 1 <= self.event <= 256:
+                raise ValueError("event must be a one-based index up to 256")
+            if self.from_call:
+                raise ValueError("an event and from_call cannot be combined")
         if not isinstance(self.args, tuple) or len(self.args) > 64:
             raise ValueError("expected up to 64 invocation arguments")
         if (
@@ -251,9 +260,15 @@ def packet(
         buf.extend(f"D{SUBSTITUTES.index(substitutes)}\n".encode("ascii"))
     if invoke:
         buf.extend(f"V{len(invoke)}\n".encode("ascii"))
-        for call in invoke:
+        for number, call in enumerate(invoke, 1):
             if not isinstance(call, Invocation):
-                raise ValueError("expected a returned closure invocation")
+                raise ValueError("expected a closure invocation")
+            if call.from_call >= number:
+                raise ValueError("from_call must name an earlier invocation")
+            if call.event is not None:
+                buf.extend(f"E {call.event} ".encode("ascii"))
+            elif call.from_call:
+                buf.extend(f"R {call.from_call} ".encode("ascii"))
             buf.extend(f"{call.result} {len(call.path)} {len(call.args)}\n".encode("ascii"))
             for item in (*call.path, *call.args):
                 buf.extend(value(item, seen=seen))
@@ -426,7 +441,7 @@ def outcome(r: Reply) -> str:
         return "output-limit"
     if r.status:
         return "worker-error"
-    status, sep, _ = r.output.partition(b"|")
+    status, sep, payload = r.output.partition(b"|")
     if status == b"ok" and sep:
         return "ok"
     if status == b"error" and sep:
@@ -441,7 +456,7 @@ def outcome(r: Reply) -> str:
         return "event-limit"
     if r.output == b"limit":
         return "timeout"
-    if r.output == b"unsupported":
+    if r.output == b"unsupported" or (status == b"unsupported" and sep and payload):
         return "unsupported"
     return "invalid"
 
@@ -459,6 +474,8 @@ def failure_steps(reply: Reply) -> tuple[list[bytes], bytes] | None:
 def completed_steps(reply: Reply) -> list[bytes]:
     """Keep the visible prefix even when a later return path cannot be resolved."""
     if outcome(reply) in ("ok", "opaque", "unavailable"):
+        return reply.output.partition(b"|")[2].split(b";")
+    if outcome(reply) == "unsupported" and b"|" in reply.output:
         return reply.output.partition(b"|")[2].split(b";")
     failed = failure_steps(reply)
     return failed[0] if failed else []
@@ -490,13 +507,13 @@ def compare(left: Reply, right: Reply) -> str:
         return "behavior-mismatch"
     if "timeout" in (a, b):
         return "timeout"
-    if "unavailable" in (a, b):
+    if "unavailable" in (a, b) or "unsupported" in (a, b):
         first, second = completed_steps(left), completed_steps(right)
         width = min(len(first), len(second))
         if first[:width] != second[:width]:
             return "behavior-mismatch"
         return "unsupported"
-    if {a, b} & {"unsupported", "blocked", "output-limit", "event-limit"}:
+    if {a, b} & {"blocked", "output-limit", "event-limit"}:
         return "unsupported"
     return "inconclusive"
 

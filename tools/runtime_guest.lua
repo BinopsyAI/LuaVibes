@@ -18,6 +18,7 @@ local blocked = false
 local dependency, opaque, anonymous = nil, false, 0
 local env, mocks = {}, {}
 local invocations, pending = {}, {}
+local event_targets, retained_events = {}, {}
 local driver_source = debug.getinfo(1,"S").source
 local events = {n=0}
 local function deny()
@@ -141,10 +142,30 @@ local function watch(name, t)
   watched[#watched+1]={name=name,live=t,original=original}
   return original
 end
+local function select_target(fn, path)
+  for _,key in ipairs(path) do
+    if type(fn)~="table" or fn==env or mocks[fn] or getmetatable(fn)~=nil then
+      return nil
+    end
+    fn=rawget(fn,key)
+  end
+  return fn
+end
+-- A registrar can retain an argument even if the program later replaces
+-- it in its original table. Take the reference at the event, not at call
+-- time. Keep the selected rows visible to subsequent snapshots as well.
+local function retain_event(row)
+  retained_events[#retained_events+1]=row
+  for _,call in ipairs(event_targets[events.n]) do
+    call.target=select_target(row[call.result],call.path)
+  end
+end
 local function note(event, ...)
   if events.n>=256 then error(event_limit,0) end
   events.n=events.n+1
-  events[events.n]=event .. ":" .. encode({pack(...)})
+  local row=pack(...)
+  events[events.n]=event .. ":" .. encode({row})
+  if event_targets[events.n] then retain_event(row) end
 end
 local next_proxy=0
 local callback
@@ -206,6 +227,7 @@ callback=function(kind,results,sequence)
     local args=pack(...)
     events.n=events.n+1
     events[events.n]=name .. ":" .. encode({args})
+    if event_targets[events.n] then retain_event(args) end
     if sequence then
       step=step+1
       local row=sequence[step]
@@ -304,7 +326,9 @@ if options then
     local total=tonumber(assert(extra:match("^V([1-3])$")))
     assert(repeats==1 and mode~="C")
     for i=1,total do
-      local index,length,width=assert(read("*l")):match("^(%d+) ([0-4]) (%d+)$")
+      local spec=assert(read("*l"))
+      local kind,source,rest=spec:match("^([ER]) (%d+) (.+)$")
+      local index,length,width=(rest or spec):match("^(%d+) ([0-4]) (%d+)$")
       local call={result=assert(tonumber(index)),path={},args={n=assert(tonumber(width))}}
       assert(call.result>=1 and call.result<=256 and call.args.n<=64)
       for j=1,tonumber(length) do
@@ -313,6 +337,16 @@ if options then
         call.path[j]=key
       end
       for j=1,call.args.n do call.args[j]=take(0) end
+      if kind=="E" then
+        call.event=assert(tonumber(source))
+        assert(call.event>=1 and call.event<=256)
+        local targets=event_targets[call.event] or {}
+        targets[#targets+1]=call
+        event_targets[call.event]=targets
+      elseif kind=="R" then
+        call.from=assert(tonumber(source))
+        assert(call.from>=1 and call.from<i)
+      end
       invocations[i]=call
     end
     assert(not read(1))
@@ -387,6 +421,7 @@ local function snapshot(outcome)
   -- A later closure can mutate a table returned by an earlier one.
   -- Keep those references in the same identity graph as the new result.
   for _,values in ipairs(completed) do rows[#rows+1]=values end
+  for _,values in ipairs(retained_events) do rows[#rows+1]=values end
   rows[#rows+1]=args
   if retained.n>2048 then error(unsupported,0) end
   if retained.n>256 then
@@ -521,12 +556,10 @@ local function run()
   -- can change the exported table before the next path is resolved.
   for _,call in ipairs(invocations) do
     phase="resolve"
-    local fn=completed[1][call.result]
-    for _,key in ipairs(call.path) do
-      if type(fn)~="table" or fn==env or mocks[fn] or getmetatable(fn)~=nil then
-        error(unsupported,0)
-      end
-      fn=rawget(fn,key)
+    local fn=call.target
+    if not call.event then
+      local results=completed[(call.from or 0)+1]
+      fn=select_target(results[call.result],call.path)
     end
     if type(fn)~="function" or pending[fn]==nil then error(unsupported,0) end
     local info=debug.getinfo(fn,"S")
@@ -552,7 +585,9 @@ elseif result==exhausted then write("limit")
 elseif result==event_limit then write("event-limit")
 elseif result==unsupported and phase=="resolve" then
   write("unavailable|",table.concat(steps,";"))
-elseif result==unsupported then write("unsupported")
+elseif result==unsupported then
+  if steps[1] then write("unsupported|",table.concat(steps,";"))
+  else write("unsupported") end
 elseif ok and mode=="C" then write(result)
 elseif ok then write(opaque and "opaque|" or "ok|",result)
 elseif phase=="call" then
