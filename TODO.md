@@ -87,6 +87,12 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 - [x] Keep a LuaJIT method's open final argument intact when a later closure captures the same register.
 - [x] Preserve the native length operation for literal strings used inside Lua 5.4 and 5.5 method arguments.
 - [x] Keep the previous Lua 5.1 receiver available on the skipped path of a method call and preserve captured assignments that read their own destination.
+- [x] Trace LuaJIT field order across a conditional value, nested allocations and repeated names. Keep explicit writes after a table escapes.
+- [x] Recover a LuaJIT parallel assignment that clears fields before a call reuses the nil registers.
+- [x] Separate a closed table capture from a later mutable table capture occupying the same register.
+- [x] Restore short-circuit operands in Lua 5.1 accumulator updates and record appends. Test callbacks that replace the destination or its key.
+- [x] Recognize nested Boolean arguments in Lua 5.1 calls and guarded calls on both sides of a Lua 5.4 or 5.5 equality test.
+- [x] Preserve the result of a skipped operand in a compound Lua 5.1 return, including nil and non-Boolean values.
 
 ## Completion criteria
 

@@ -148,6 +148,12 @@ For Lua 5.1, the order in which the compiler first encounters upvalues can ident
 
 Some LuaJIT 2.0 writers omit the temporary keys reserved for computed fields. In a returned table, one register may hold a child only until the next store puts it in its parent. LuaVibes checks the lifetime of each child and when the compiler added the keys and tables to its constant pool. A new field name that precedes its child in the pool can indicate a later assignment.
 
+This distinction also matters when a LuaJIT field has a conditional value. In `{count = item and item.size, text = describe(item)}`, both expressions can use the same temporary slot. The stores to the fresh table are consecutive uses of that table even when the first expression branches. LuaVibes checks that the branches rejoin before the store, that the table stays private and that the pool entries support the constructor. It keeps both evaluations of a repeated field name. A callback that has already received the table can observe later writes, so those writes stay separate.
+
+LuaJIT can fill several registers with nil in one instruction. For `row.left, row.right = nil`, the two stores run from right to left. A following call that reuses the same registers gives evidence that the nils were temporary. This matters when the first write invokes `__newindex` and changes a captured receiver or key. A computed index is still evaluated before the writes.
+
+When Lua 5.1 compiles `counts[k] = (counts[k] or 0) + 1`, the addition can overwrite the register that held the short-circuit result. LuaVibes checks that the addition is the only reader of that result before combining the expression. If a later operation uses the old count, the saved value needs its own binding.
+
 When the dump retains the reserved keys, LuaVibes can try several positions for literal fields and compare the resulting hash layout with the serialized one. The search is bounded and keeps the computed values in evaluation order. Several source spellings can still produce identical bytecode. Use `--jit-live-tables` when the order observed by a running program matters. Compiling source directly and loading a dump can give different iteration orders.
 
 ## Sparse LuaJIT lists

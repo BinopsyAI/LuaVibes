@@ -21,7 +21,7 @@ from .iterators import iterator_aliases, restore_initializers, stripped_iterator
 from .jit_borders import preserve_iterated_hashes, preserve_sparse_tables, trimmed_open_lists
 from .jit_layout import ERASED_VALUE
 from .jit_order import LegacyOrder, iterated_records, physical_order
-from .jit_records import RecordHelpers, record_layouts
+from .jit_records import RecordHelpers, mark_record_prefixes, record_layouts
 from .lift import Lifter
 from .names import ChunkNames, Names
 from .result import Diagnostic, LineMap, Origin, Reconstruction, make_map, native
@@ -1206,6 +1206,8 @@ def _reconstruct(
         if legacy_order and p.templates:
             lift.folder.legacy_order = LegacyOrder(p, ssa, live=jit_live_tables)
             lift.folder.private_arguments.update(lift.folder.legacy_order.returned_tree())
+        if original.is_jit and not jit_live_tables and p.templates:
+            mark_record_prefixes(lift.folder)
         flat = lift.run()
         if version == "5.1" and not p.native_pcs and not p.stack_version:
             recover_return_joins(lift.folder, flat)

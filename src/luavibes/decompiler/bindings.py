@@ -6,6 +6,7 @@ from bisect import bisect_left
 from collections import defaultdict, deque
 
 from ..analysis import SSA, Value
+from ..chunk.prototype import Prototype
 from ..opcodes import Instruction
 from ..opcodes.tables import TESTS
 from .names import Names
@@ -560,6 +561,133 @@ def closed_jit_values(
                 labels.add(names.regs[reg])
             slots[reg] = labels
             result.add(reg)
+    return result
+
+
+def jit_reused_tables(
+    ssa: SSA,
+    p: Prototype,
+    names: Names,
+    visible: list[int],
+    slots: dict[int, set[str]],
+    excluded: set[int],
+    limit: int,
+) -> set[int]:
+    """Separate a closed, immutable table binding from a later mutable binding."""
+    cfg = ssa.cfg
+    sites: dict[int, list[int]] = defaultdict(list)
+    boundaries: dict[int, list[int]] = defaultdict(list)
+    closes: list[Instruction] = []
+    for ins in cfg.code:
+        if ins.name == "CLOSURE":
+            for reg in cfg.effects[ins.pc].reads:
+                if reg >= p.params and reg not in excluded:
+                    sites[reg].append(ins.pc)
+        elif ins.name == "CLOSE":
+            closes.append(ins)
+            if ins.pc + 1 == len(cfg.code):
+                continue
+            following = cfg.code[ins.pc + 1]
+            if following.name == "NEWTABLE" and following.a == ins.a:
+                boundaries[ins.a].append(ins.pc)
+
+    if not boundaries:
+        return set()
+    repeating = loop_depth(ssa)
+    result = set()
+    for reg, captures in sites.items():
+        ends = boundaries.get(reg, ())
+        if len(ends) != 1 or len(names.regs) + len(names.scopes) + 2 > limit:
+            continue
+        end = ends[0]
+        start_later = end + 1
+        bit = 1 << reg
+        split = bisect_left(captures, end)
+        # The close can have no reaching capture when the entire arm returns.
+        # In either case no earlier upvalue may still be live at the new table.
+        if (
+            split == 0
+            or split == len(captures)
+            or repeating[end]
+            or repeating[start_later]
+            or visible[start_later] & bit
+            or any(ins.pc > end and ins.a <= reg for ins in closes)
+        ):
+            continue
+        early = ssa.reads[captures[0]].get(reg)
+        if early is None or not early[1]:
+            continue
+        start_early = ssa.lifetimes[early][0]
+        if (
+            not start_early < captures[0]
+            or cfg.code[start_early].name != "NEWTABLE"
+            or ssa.writes[start_early].get(reg) != early
+            or repeating[start_early]
+            or visible[start_early] & bit
+            or any(start_early < ins.pc < end and ins.a <= reg for ins in closes)
+            or any(reg in row for row in ssa.writes[start_early + 1 : end])
+            or not all(start_early < use < end for use in ssa.uses.get(early, ()))
+        ):
+            continue
+        if any(
+            ssa.reads[pc].get(reg) != early
+            or cfg.code[pc].a == reg
+            or repeating[pc]
+            or not cfg.dominates(cfg.owner[start_early], cfg.owner[pc])
+            or not any(
+                uv.instack and uv.index == reg and uv.kind == 1
+                for uv in p.children[cfg.code[pc].bx].upvalues
+            )
+            for pc in captures[:split]
+        ):
+            continue
+
+        # The second cell is initialized once and stays open until return.
+        # Reassignments and their phi values must all belong to this cell.
+        start_block = cfg.owner[start_later]
+        later_writes = {
+            pc: row[reg]
+            for pc, row in enumerate(ssa.writes[start_later:], start_later)
+            if reg in row
+        }
+        phis = {pc: group[reg] for pc, group in ssa.phis.items() if reg in group}
+        later = set(later_writes.values()) | {
+            phi.value for pc, phi in phis.items() if pc > start_later
+        }
+        if (
+            len(later_writes) < 2
+            or any(
+                pc != start_later
+                and (not visible[pc] & bit or not cfg.dominates(start_block, cfg.owner[pc]))
+                for pc in later_writes
+            )
+            or any(
+                early in phi.incoming.values()
+                or (pc > start_later and not later.issuperset(phi.incoming.values()))
+                for pc, phi in phis.items()
+            )
+            or any(
+                repeating[pc] or cfg.code[pc].a == reg or ssa.reads[pc].get(reg) not in later
+                for pc in captures[split:]
+            )
+            or any(
+                use <= start_later or not cfg.dominates(start_block, cfg.owner[use])
+                for value in later
+                for use in ssa.uses.get(value, ())
+            )
+        ):
+            continue
+
+        first = names.allocate(f"captured_{reg}")
+        second = names.allocate(f"captured_{reg}")
+        names.values[early] = first
+        for value in later:
+            names.values[value] = second
+        names.scopes[first] = start_early + 1, end
+        names.scopes[second] = start_later + 1, len(cfg.code)
+        names.closed_captures[first] = start_early, end
+        slots[reg] = {first, second}
+        result.add(reg)
     return result
 
 

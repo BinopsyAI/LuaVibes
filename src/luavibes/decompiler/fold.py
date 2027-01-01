@@ -235,6 +235,7 @@ class Folder:
         self.published_values: set[int] = set()
         self._recursive_inputs: Counter[tuple[Value, int]] | None = None
         self.private_arguments = private_arguments(jit, ssa, self._private_fill) if jit else set()
+        self.record_fields: set[int] = set()
 
     def _recursive_uses(self) -> Counter[tuple[Value, int]]:
         """Identify phi edges feeding only a closure's self-reference."""
@@ -413,6 +414,12 @@ class Folder:
                 # A terminal update of the same upvalue uses one
                 # private scratch slot for the read and the result.
                 return True
+            if (
+                self.paired_tests
+                and not self.jit
+                and self._upvalue_arithmetic_window(prev, op, first)
+            ):
+                return True
             # An assignment can read its destination as a call argument.
             # For a bare upvalue callee and simple arguments, the parser
             # sees the callee before those arguments. A lower-numbered
@@ -560,6 +567,79 @@ class Folder:
                 and self.jit.jit_jump_bases.get(self.jit.native_pcs[after]) == target.reg
             )
         return self.reclaimed(target.reg, after)
+
+    def _upvalue_arithmetic_window(
+        self, prev: Statement, store: Instruction, first: dict[int, int]
+    ) -> bool:
+        """Recognize an arithmetic RHS whose slot is reused by a guarded return."""
+        ssa = self.ssa
+        cfg = ssa.cfg
+        code = cfg.code
+        reg = store.a
+        test_pc = store.pc + 1
+        if (
+            prev.rhs[0].kind != "bin"
+            or code[prev.pc].semantic not in BINARY
+            or cfg.owner[prev.start] != cfg.owner[store.pc]
+            or reg not in ssa.writes[prev.start]
+            or reg in ssa.reads[prev.start]
+            or test_pc + 2 >= len(code)
+            or cfg.owner[store.pc] != cfg.owner[test_pc]
+            # A direct assignment resolves its destination before its RHS.
+            or (
+                first.get(store.b, store.pc) >= prev.start
+                and any(uv < store.b and prev.start <= pc <= prev.last for uv, pc in first.items())
+            )
+        ):
+            return False
+
+        test, jump, early = code[test_pc : test_pc + 3]
+        alternate = jump.target
+        if (
+            (test.name != "TEST" and test.semantic not in COMPARE)
+            or any(r >= reg for r in cfg.effects[test.pc].reads)
+            or jump.name != "JMP"
+            or alternate not in (early.pc + 1, early.pc + 2)
+            or early.name != "RETURN"
+            or early.b == 0
+            or any(r >= reg for r in cfg.effects[early.pc].reads)
+        ):
+            return False
+        branch = cfg.blocks.get(alternate)
+        if branch is None or branch.predecessors != [jump.pc] or reg in branch.live_in:
+            return False
+        if alternate == early.pc + 2:
+            skip = code[early.pc + 1]
+            if skip.name != "JMP" or skip.target is None or skip.target < branch.stop:
+                return False
+
+        # The lower-register return does not reveal the free slot.
+        # The other path starts there and returns a new result from it.
+        ret = code[branch.stop - 1]
+        return (
+            ret.name == "RETURN"
+            and ret.a == reg
+            and ret.b > 1
+            and (value := ssa.reads[ret.pc].get(reg)) is not None
+            and ssa.uses.get(value) == [ret.pc]
+            and code[alternate].a == reg
+            and reg in ssa.writes[alternate]
+            and reg not in ssa.reads[alternate]
+            and all(
+                reg not in ssa.writes[pc]
+                or (
+                    (operand := ssa.reads[pc].get(reg)) is not None
+                    and ssa.uses.get(operand) == [pc]
+                )
+                for pc in range(alternate + 1, ret.pc)
+            )
+            and (
+                not self.visible
+                or not any(
+                    self.visible[pc] & (1 << reg) for pc in (prev.start, store.pc, alternate)
+                )
+            )
+        )
 
     def _testset_reclaims(self, reg: int, pc: int) -> bool:
         """The test takes a lower value or initializes the same slot on fall-through."""
@@ -977,6 +1057,23 @@ class Folder:
         if after >= len(cfg.code) or after in self.targets:
             return False
         first = cfg.code[after]
+        if (
+            op.modern
+            and op.name == "EQ"
+            and producer.name == "CALL"
+            and producer.c == 2
+            and first.name in ("LOADFALSE", "LFALSESKIP", "LOADTRUE")
+            and first.a > reg
+        ):
+            ret = after + (2 if first.name == "LFALSESKIP" else 1)
+            if (
+                ret < len(cfg.code)
+                and cfg.code[ret].name == "RETURN1"
+                and cfg.code[ret].a == first.a
+            ):
+                # An immediate Boolean return allocates its value above the
+                # locals that survived the equality, even in stripped code.
+                return True
         if (
             self.jit
             and op.name == "TEST"
@@ -1723,6 +1820,7 @@ class Folder:
                         or hint.previous_object_pc > self.jit.native_pcs[at]
                         or not self.jit.templates[at]
                         or at in self.private_arguments
+                        or op.pc in self.record_fields
                         or (
                             prev.rhs[0].kind not in ("call", "method")
                             and store.pc + 1 < len(code)
@@ -2711,7 +2809,13 @@ class Folder:
                 if key is not None and key.startswith('"'):
                     if (
                         key not in self.reserved_keys.get(prev.pc, {})
-                        and (prev.pc not in self.private_arguments or s.rhs[0].kind == "literal")
+                        and (
+                            (
+                                prev.pc not in self.private_arguments
+                                and s.pc not in self.record_fields
+                            )
+                            or s.rhs[0].kind == "literal"
+                        )
                         and not self._unreserved_field(prev, s)
                     ):
                         return False
@@ -2741,7 +2845,7 @@ class Folder:
                     # later one is permitted only after the unreserved
                     # field check above established constructor order.
                     repeated_name = (
-                        prev.pc in self.string_templates
+                        (prev.pc in self.string_templates or s.pc in self.record_fields)
                         and s.rhs[0].kind != "literal"
                         and any(
                             field.kind == "pair" and field.pc > prev.pc and _key(field) == key
@@ -3651,7 +3755,7 @@ class Folder:
                             and self.ssa.cfg.code[no.pc].name == "MOVE"
                         )
                         or (no.rhs[0].kind == "bin" and no.rhs[0].text == "or")
-                        or self._arithmetic_choice(arm)
+                        or self._fallback_choice(arm)
                     )
                 )
             )
@@ -3661,18 +3765,22 @@ class Folder:
         value = Expr("bin", "or", (first, _single_value(no)))
         return replace(no, rhs=(value,), start=arm.start, last=max(yes.last, no.last))
 
-    def _arithmetic_choice(self, arm: Statement) -> bool:
+    def _fallback_choice(self, arm: Statement) -> bool:
         """Check that both arms supply the joined result in their own frame."""
         yes, no = arm.body[0], arm.other[0]
         value = no.rhs[0]
         reg = no.lhs[0].reg
         join = no.last + 1
         cfg = self.ssa.cfg
-        if value.kind != "bin" or not 0 <= no.start <= no.pc == no.last < join < len(cfg.code):
+        if not 0 <= no.start <= no.pc == no.last < join < len(cfg.code):
             return False
         op = cfg.code[no.pc]
         if (
-            BINARY.get(op.semantic) != value.text
+            not (
+                (value.kind == "bin" and BINARY.get(op.semantic) == value.text)
+                or (value.kind in ("field", "index") and op.name == "GETTABLE")
+                or (value.kind == "name" and op.name in ("GETGLOBAL", "GETUPVAL"))
+            )
             or op.a != reg
             or not arm.last + 1 == yes.start == yes.pc == yes.last
             or (cfg.code[yes.pc].name, cfg.code[yes.pc].a) != ("LOADK", reg)
@@ -4829,6 +4937,126 @@ class Folder:
             del output[at:]
         return True
 
+    def _guarded_comparison_call(self, stmt: Statement) -> None:
+        """Join a fixed argument window before its call is folded into an equality test."""
+        if not self.register_windows or stmt.kind != "assign" or len(stmt.rhs) != 1:
+            return
+        ssa = self.ssa
+        cfg = ssa.cfg
+        op = cfg.code[stmt.pc]
+        call = stmt.rhs[0]
+        if (
+            not op.modern
+            or op.name != "CALL"
+            or op.b < 2
+            or op.c != 2
+            or stmt.start != stmt.pc
+            or call.kind != "call"
+            or len(call.args) != op.b
+            or any(
+                arg.kind != "reg" or arg.pc != op.pc or arg.reg != op.a + i
+                for i, arg in enumerate(call.args)
+            )
+            or (result := ssa.writes[op.pc].get(op.a)) is None
+            or len(uses := ssa.uses.get(result, [])) != 1
+        ):
+            return
+        compare = cfg.code[uses[0]]
+        if compare.name != "EQ" or compare.b != compare.a + 1 or op.a not in (compare.a, compare.b):
+            return
+        other = compare.b if op.a == compare.a else compare.a
+        value = ssa.reads[compare.pc].get(other)
+        if value is None or (source := ssa.lifetimes[value][0]) < 0:
+            return
+        producer = cfg.code[source]
+        if (
+            producer.name != "CALL"
+            or producer.a != other
+            or producer.c != 2
+            or ssa.writes[producer.pc].get(other) != value
+        ):
+            return
+
+        parts = []
+        at = len(self.output)
+        after = op.pc
+        for arg in reversed(call.args):
+            if not at:
+                return
+            at -= 1
+            part = self.output[at]
+            if (
+                part.kind != "assign"
+                or part.local
+                or len(part.lhs) != 1
+                or len(part.rhs) != 1
+                or part.lhs[0].kind != "reg"
+                or part.last + 1 != after
+                or (part.lhs[0].reg, part.lhs[0].text) != (arg.reg, arg.text)
+                or "[" in arg.text
+                or (part.pc, op.pc) in self.retained_slots
+            ):
+                return
+            if at and (choice := self._comparison_argument(self.output[at - 1], part, op.pc)):
+                at -= 1
+                part = choice
+            parts.append(part)
+            after = part.start
+
+        # The entire setup is one expression. A jump into the middle can
+        # skip a callee lookup or one of its argument evaluations.
+        if (
+            any(
+                pred < 0 or not after <= cfg.blocks[pred].stop - 1 < op.pc
+                for pc in range(after + 1, op.pc + 1)
+                if (block := cfg.blocks.get(pc)) is not None
+                for pred in block.predecessors
+            )
+            or any(
+                (self.visible and self.visible[pc] >> op.a)
+                or any(reg < op.a for reg in cfg.effects[pc].writes)
+                for pc in range(after, op.pc)
+            )
+            or any(node.reg >= op.a for part in parts for node in part.rhs[0].walk())
+        ):
+            return
+        parts.reverse()
+        self._guarded_arguments(parts, stmt)
+        if not parts:
+            del self.output[at:]
+
+    def _comparison_argument(
+        self, guard: Statement, fallback: Statement, consumer: int
+    ) -> Statement | None:
+        """Turn a private TESTSET and fall-through value into a candidate argument."""
+        if (
+            guard.kind != "branch"
+            or guard.start != guard.pc
+            or guard.last + 1 != fallback.start
+            or guard.dest != fallback.last + 1
+            or len(guard.body) != 1
+        ):
+            return None
+        test = self.ssa.cfg.code[guard.pc]
+        slot = fallback.lhs[0]
+        copy = guard.body[0]
+        if (
+            test.name != "TESTSET"
+            or not test.b < test.a == slot.reg
+            or copy.kind != "assign"
+            or len(copy.lhs) != 1
+            or len(copy.rhs) != 1
+            or copy.lhs[0].text != slot.text
+            or copy.rhs[0].kind != "reg"
+            or any(
+                (pc, consumer) in self.retained_slots or (pc, consumer) in self.guidance.retain
+                for pc in (guard.pc, fallback.pc)
+            )
+        ):
+            return None
+        value = Expr("bin", "or" if test.k else "and", (copy.rhs[0], fallback.rhs[0].single()))
+        return replace(fallback, pc=guard.pc, start=guard.start, rhs=(value,))
+
     def _guarded_arguments(
         self, output: list[Statement], stmt: Statement, *, constructor: bool = False
     ) -> None:
@@ -5173,6 +5401,7 @@ class Folder:
         if stmt.kind == "forin" and self._iterator_inputs(stmt):
             self.output.append(stmt)
             return
+        self._guarded_comparison_call(stmt)
         depth = 0
         # Wide returns and calls have many siblings but need not be deeply
         # nested. Leaving half their constants as locals exhausts the frame.

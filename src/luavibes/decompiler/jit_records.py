@@ -1,4 +1,4 @@
-"""Preserve mixed LuaJIT 2.0 table layouts when their traversal is observable."""
+"""Recover private LuaJIT record fields and preserve observable table layouts."""
 
 from __future__ import annotations
 
@@ -8,9 +8,150 @@ from typing import NamedTuple
 
 from ..literals import literal
 from .ast import Expr, Statement
+from .fold import Folder
 from .jit_layout import _array_capacity
 from .jit_order import LegacyOrder, _bucket
 from .names import ChunkNames
+
+
+def mark_record_prefixes(folder: Folder) -> None:
+    """Recognize private TSETS sequences even across short-circuit field values.
+
+    Work from parent allocations to their children. A proved parent
+    store can identify where an otherwise ambiguous child ends. The
+    normal folder still checks each expression and its users.
+    """
+    jit = folder.jit
+    assert jit is not None
+    retained = any(folder.reserved_keys.values())
+    for start in sorted(jit.templates):
+        # A retained nil name demonstrates that this writer records
+        # reservations. Do not infer additional ones on a neighboring
+        # literal just because it receives a delayed child.
+        if retained and not folder.reserved_keys.get(start):
+            continue
+        _record_prefix(folder, start)
+
+
+def _record_prefix(folder: Folder, start: int) -> None:
+    jit = folder.jit
+    assert jit is not None
+    cfg = folder.ssa.cfg
+    hint = jit.jit_tables[start]
+    if hint.capacity or start in folder.private_arguments:
+        return
+    reservations = {k for k, v in jit.templates[start] if isinstance(k, bytes) and v is None}
+    if start not in folder.string_templates and len(reservations) < 2:
+        return
+    base = cfg.code[start].a
+    owner = folder.ssa.writes[start].get(base)
+    if owner is None:
+        return
+    last = start
+    static = {k for k, v in jit.templates[start] if v is not None}
+    writes: list[int] = []
+    keep = 0
+    uses = folder.ssa.uses.get(owner, [])
+    if hint.dump_nil_keys and not reservations and uses:
+        # Publication through a computed key has its own proof. It
+        # validates the complete sequence, including any earlier escape.
+        final = cfg.code[uses[-1]]
+        if final.name == "SETTABLE" and final.c == base and final.b < final.rk_base:
+            return
+    remaining = reservations.copy()
+    delayed = hint.previous_object_pc > jit.native_pcs[start]
+    for pc in uses:
+        op = cfg.code[pc]
+        if (
+            not last < pc <= start + 512
+            or len(writes) >= 128
+            or op.name != "SETTABLE"
+            or op.a != base
+            or op.b < op.rk_base
+            or not isinstance(key := jit.constants[op.b - op.rk_base], bytes)
+            or key in static
+            or (reservations and key not in reservations)
+            or folder.ssa.reads[pc].get(base) != owner
+            or folder.local_starts.get(owner, pc + 1) <= pc
+            or not ((op.c == base + 1 and pc > last + 1) or (op.c < base and pc == last + 1))
+            or not folder._private_fill(last, pc, base)
+        ):
+            break
+        order = (
+            folder._constant_order(Statement("assign", pc - 1, start=last + 1, last=pc - 1), pc)
+            if pc > last + 1
+            else None
+        )
+        if order == "key":
+            break
+        # The parser may finish a computed child before it
+        # interns that child's surrounding table template.
+        child = jit.jit_tables.get(last + 1)
+        if (
+            child
+            and pc > last + 1
+            and cfg.code[last + 1].a == op.c
+            and child.previous_object_pc > jit.native_pcs[last + 1]
+        ):
+            delayed = True
+        writes.append(pc)
+        if reservations:
+            if key in remaining:
+                remaining.remove(key)
+                keep = len(writes)
+        elif order == "value":
+            # The parser introduced the fresh name after evaluating
+            # the RHS. This can confirm earlier stores from locals
+            # whose values introduced no pool entry of their own.
+            keep = len(writes)
+        last = pc
+    if reservations:
+        # Reservations are consumed on first write. A repeated
+        # store before the last reserved field still belongs to
+        # this same private construction. Retain both effects.
+        if keep > len(reservations) - len(remaining):
+            folder.record_fields.update(writes[:keep])
+        return
+    if (
+        writes
+        and len(uses) == len(writes) + 1
+        and uses[-1] in folder.record_fields
+        and cfg.code[uses[-1]].c == base
+        and uses[-1] == last + 1
+        and not jit.templates[start]
+    ):
+        folder.record_fields.update(writes)
+        return
+    if not keep:
+        return
+    if (
+        hint.dump_nil_keys
+        and not jit.templates[start]
+        and all(pc == start + 2 * i and pc - 1 in jit.templates for i, pc in enumerate(writes, 1))
+    ):
+        # A run of TDUP/TSETS pairs has its own boundary rule. After
+        # the first fresh name, the next child can be an independent
+        # local with a lifetime that disappeared when debug data was stripped.
+        return
+    if delayed:
+        folder.record_fields.update(writes[:keep])
+        return
+    # An isolated test immediately before a named write can
+    # also be a saved local assigned to a completed record.
+    # Look for reuse of the same result slot by a subsequent
+    # computation, or a capture of the initialized object.
+    computed = [pc for pc in writes[:keep] if cfg.code[pc].c == base + 1]
+    joined = [pc for pc in computed if base + 1 in folder.ssa.phis.get(pc, {})]
+    if not joined:
+        return
+    following = cfg.code[uses[keep]] if keep < len(uses) else None
+    if (
+        joined[0] < computed[-1]
+        or (following and following.name == "CLOSURE")
+        or (jit.templates[start] and keep < len(writes))
+        or (len(computed) > 1 and keep == len(writes))
+    ):
+        folder.record_fields.update(writes[:keep])
 
 
 class _Shape(NamedTuple):

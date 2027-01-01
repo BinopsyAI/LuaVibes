@@ -1378,13 +1378,43 @@ def _logical_result(arm: Statement, folder: Folder) -> Statement:
         return arm
     if copied := _copied_alternative(arm, folder):
         return copied
-    value, other = arm.body[0], arm.other[0]
+    other = arm.other[0]
+    if (
+        not _assignment(other)
+        or other.rhs[0].kind != "literal"
+        or other.rhs[0].text not in ("true", "false")
+    ):
+        return arm
+
+    body = arm.body
+    if (
+        folder.paired_tests
+        and not folder.jit
+        and len(body) > 1
+        and len(arm.other) == 1
+        and _assignment(call := body[-1])
+        and _same(call.lhs[0], other.lhs[0])
+        and call.rhs[0].kind == "call"
+        and call.rhs[0].pc == call.pc
+    ):
+        # The argument's own Boolean join may have separated the callee
+        # lookup from this branch's result. Stage the entire call so a
+        # failed outer materializer match leaves the branch intact.
+        prefix = body[:-1]
+        if all(
+            not part.local and (part.pc, call.pc) not in folder.retained_slots for part in prefix
+        ):
+            joined = replace(call)
+            folder._guarded_arguments(prefix, joined)
+            if not prefix:
+                body = [joined]
+
+    value = body[0]
     # In "x = predicate and x" the successful path jumps straight
     # over both Boolean loads. Only the false store is reachable.
     implicit = value.kind == "empty" or (value.kind == "if" and folder.jit is not None)
     if (
-        not _assignment(other)
-        or (
+        (
             not implicit
             and (
                 not _assignment(value)
@@ -1392,8 +1422,6 @@ def _logical_result(arm: Statement, folder: Folder) -> Statement:
                 or value.lhs[0].reg != other.lhs[0].reg
             )
         )
-        or other.rhs[0].kind != "literal"
-        or other.rhs[0].text not in ("true", "false")
         or value.start != arm.last + 1
         or other.start != other.last
         or folder.observed(other.lhs[0], other.pc)
@@ -1443,7 +1471,7 @@ def _logical_result(arm: Statement, folder: Folder) -> Statement:
         ):
             return arm
     elif (
-        len(arm.body) != 1
+        len(body) != 1
         or len(arm.other) != 1
         or not (
             (a.name, b.name) == ("LFALSESKIP", "LOADTRUE")

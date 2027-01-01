@@ -279,6 +279,12 @@ class Lifter:
                         jit_closes=self.reset_slots if variant == "normalized" else None,
                     )
                 )
+            if variant == "normalized" and infer_closed_captures:
+                separate.update(
+                    bindings.jit_reused_tables(
+                        ssa, p, names, visible, capture_names, separate, min(145, threshold)
+                    )
+                )
         self.repeat_resources: dict[int, str] = {}
         if (
             version in ("5.4", "5.5")

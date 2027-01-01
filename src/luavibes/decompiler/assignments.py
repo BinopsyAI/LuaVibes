@@ -646,6 +646,170 @@ def _literal_fields(
     del out[first:]
 
 
+def _nil_field_stores(
+    folder: Folder,
+    out: list[Statement],
+    stmt: Statement,
+    following: Statement | None,
+    first_write: dict[int, int],
+) -> None:
+    """Recover a private KNIL range consumed by right-to-left field stores."""
+    jit = folder.jit
+    if (
+        not jit
+        or not folder.infer_order
+        or following is None
+        or len(stmt.rhs) != 1
+        or stmt.rhs[0].kind != "reg"
+        or (floor := stmt.rhs[0].reg) < 0
+        or (first := first_write.get(floor)) is None
+    ):
+        return
+    init = out[first]
+    if not init.lhs or init.rhs != (Expr("literal", "nil"),):
+        return
+    prefix = floor - init.lhs[0].reg
+    width = len(init.lhs) - prefix
+    cfg = folder.ssa.cfg
+    code = cfg.code
+    after = stmt.pc + 1
+    if (
+        prefix < 0
+        or width < 2
+        or len(out) - first != width
+        or init.local
+        or not 0 <= init.start == init.pc == init.last == stmt.pc - width
+        or (code[init.pc].name, code[init.pc].a, code[init.pc].b)
+        != ("LOADNIL", floor - prefix, floor + width - 1)
+        or cfg.owner[init.pc] != cfg.owner[stmt.pc]
+        or following.start != after
+        or after >= len(code)
+        or cfg.owner[after] != cfg.owner[stmt.pc]
+        or len(following.rhs) != 1
+        or following.rhs[0].kind not in ("call", "method")
+        or (call := following.rhs[0].pc) < after
+        or cfg.owner[call] != cfg.owner[after]
+        or code[call].name not in ("CALL", "TAILCALL")
+    ):
+        return
+
+    base = code[call].a
+    lead = code[after]
+    if (
+        lead.a != base
+        or (
+            lead.name not in ("GETUPVAL", "GETGLOBAL")
+            and not (lead.name == "MOVE" and lead.b < base)
+        )
+        or base not in (floor, floor - 1)
+    ):
+        return
+    # A computed destination may reserve one slot below the nil range.
+    # The next call has to release both windows before combining them.
+    start = init.start
+    address = None
+    if base < floor:
+        if prefix or first == 0 or first_write.get(base) != first - 1:
+            return
+        address = out[first - 1]
+        if (
+            address.kind != "assign"
+            or address.local
+            or len(address.lhs) != 1
+            or address.lhs[0].kind != "reg"
+            or address.lhs[0].reg != base
+            or len(address.rhs) != 1
+            or any(e.reg >= base or e.kind == "function" for e in address.rhs[0].walk())
+            or address.start < 0
+            or address.last + 1 != init.start
+            or cfg.owner[address.start] != cfg.owner[init.start]
+        ):
+            return
+        start = address.start
+
+    stores = [stmt, *reversed(out[first + 1 :])]
+    targets = []
+    sites = []
+    restored_address = False
+    for offset, (slot, store) in enumerate(zip(init.lhs[prefix:], stores, strict=True)):
+        reg = floor + offset
+        if (
+            slot.kind != "reg"
+            or slot.reg != reg
+            or first_write.get(reg) != first
+            or store.kind != "assign"
+            or store.local
+            or not store.start == store.pc == store.last == stmt.pc - offset
+            or len(store.lhs) != 1
+            or store.lhs[0].kind not in ("field", "index")
+            or len(store.rhs) != 1
+            or not _private(folder, init, slot, store.rhs[0])
+        ):
+            return
+        left = store.lhs[0]
+        table = left.args[0]
+        op = code[store.pc]
+        if (
+            op.name != "SETTABLE"
+            or op.c != reg
+            or table.kind != "reg"
+            or not 0 <= table.reg == op.a < floor
+            or "[" in table.text
+            or (
+                left.kind == "index"
+                and not (
+                    (left.args[1].kind == "literal" and op.b >= op.rk_base)
+                    or (
+                        left.args[1].kind == "reg"
+                        and 0 <= left.args[1].reg == op.b < floor
+                        and "[" not in left.args[1].text
+                    )
+                )
+            )
+        ):
+            return
+        if address is not None:
+            for ref in left.args:
+                if ref.kind == "reg" and ref.reg == base:
+                    if restored_address or not _private(folder, address, address.lhs[0], ref):
+                        return
+                    left = left.substitute(ref, _single_value(address))
+                    sites.extend(jit.native_pcs[address.start : address.last + 1])
+                    restored_address = True
+        targets.append(left)
+        sites.append(jit.native_pcs[store.pc])
+    if address is not None and not restored_address:
+        return
+
+    # New keys are interned in source order, including those introduced
+    # while evaluating a computed address. Reused keys carry no ordering.
+    slots = jit.jit_gc_slots
+    if folder._constant_first_use is None:
+        folder._constant_first_use = {slot: pc for pc, slot in reversed(slots.items())}
+    introduced = list(
+        dict.fromkeys(
+            key_slot
+            for pc in sites
+            if (key_slot := slots.get(pc)) is not None
+            and folder._constant_first_use[key_slot] >= jit.native_pcs[start]
+        )
+    )
+    if introduced and introduced != list(range(introduced[0], introduced[0] + len(introduced))):
+        return
+    stmt.lhs = tuple(targets)
+    stmt.rhs = init.rhs
+    stmt.start = start
+    for reg in range(base, floor + width):
+        del first_write[reg]
+    # KNIL can merge preceding local declarations with the scratch range.
+    if prefix:
+        init.lhs = init.lhs[:prefix]
+        first += 1
+    elif address is not None:
+        first -= 1
+    del out[first:]
+
+
 def assignments(folder: Folder, items: list[Statement]) -> None:
     """Track bindings in this lexical block while consuming private copies."""
     first_write: dict[int, int] = {}
@@ -673,6 +837,8 @@ def assignments(folder: Folder, items: list[Statement]) -> None:
                     del first_write[base]
                     del first_write[base + 1]
                     del out[-3:]
+            following = items[index + 1] if index + 1 < len(items) else None
+            _nil_field_stores(folder, out, stmt, following, first_write)
             _literal_fields(folder, out, stmt, first_write)
             _field_stores(folder, out, stmt, first_write)
             _parallel(folder, out, stmt, first_write)

@@ -9,7 +9,7 @@ from ..opcodes.tables import BINARY, COMPARE, MM, UNARY
 from .assignments import assignments
 from .ast import Expr, Statement, invert
 from .fold import Folder, _before, _key, _record_minimum, _single_value, _table_sizes
-from .jit_tables import positional
+from .jit_tables import place_constants, positional
 
 
 def _binding(stmt: Statement) -> bool:
@@ -185,26 +185,26 @@ def _return_window(
 
     expr = _single_value(tail)
     at -= 1
-    # A comparison can short-circuit to a literal. A TESTSET could
-    # instead preserve nil or a truthy non-Boolean in the result slot.
-    gate = flat[at - 1] if at else None
-    while gate is not None and stop - at < 64 and gate.dest in (no.pc, yes.pc):
-        predicate = _return_test(folder, gate, flat[at].start)
-        if predicate is None or code[gate.pc].name == "TEST":
-            break
-        positive = gate.dest == yes.pc
-        expr = Expr(
-            "bin", "or" if positive else "and", (predicate if positive else invert(predicate), expr)
-        )
-        at -= 1
-        gate = flat[at - 1] if at else None
-    if flat[at] is tail:
-        return None
-
     joined_guard = False
     while at and stop - at < 64:
         tail_start = flat[at].start
         test = flat[at - 1]
+        # Comparisons may leave a Boolean even before an operand test
+        # that preserves nil or another non-Boolean in the result slot.
+        if test.dest in (no.pc, yes.pc):
+            predicate = _return_test(folder, test, tail_start)
+            if predicate is None or code[test.pc].name == "TEST":
+                break
+            positive = test.dest == yes.pc
+            expr = Expr(
+                "bin",
+                "or" if positive else "and",
+                (predicate if positive else invert(predicate), expr),
+            )
+            at -= 1
+            continue
+        if flat[at] is tail:
+            return None
         if (
             test.dest != end
             or not 0 <= test.pc < end
@@ -306,6 +306,22 @@ def _result_window(folder: Folder, stmt: Statement) -> bool:
     kind = stmt.rhs[0].kind
     if len(stmt.lhs) > 1:
         return kind in ("call", "method") and op.name == "CALL"
+    if (
+        stmt.lhs[0].kind in ("field", "index")
+        and folder.paired_tests
+        and not folder.jit
+        and op.name == "SETTABLE"
+        and 0 < stmt.pc
+        and kind == "bin"
+    ):
+        arithmetic = code[stmt.pc - 1]
+        return (
+            op.a < op.c < op.rk_base
+            and (op.b < op.c or op.b >= op.rk_base)
+            and arithmetic.a == op.c
+            and stmt.rhs[0].text == BINARY.get(arithmetic.semantic)
+            and all(x.reg < op.c for x in stmt.lhs[0].walk())
+        )
     if stmt.lhs[0].kind != "name":
         return False
     if kind == "concat":
@@ -437,7 +453,7 @@ def _operands(
             return
     if minimum is not None:
         base = minimum
-    elif op.name == "SETTABUP":
+    elif op.name in ("SETTABUP", "SETTABLE"):
         base = op.c
     else:
         base = op.b if op.name == "MOVE" else op.a
@@ -1794,14 +1810,12 @@ def _indexed_record_store(folder: Folder, out: list[Statement], store: Statement
     base, key = store.lhs[0].args
     if (
         op.name != "SETTABLE"
-        or op.a + 2 != op.c
-        or op.b != op.a + 1
+        or not op.a < op.b == op.c - 1
         or op.c >= op.rk_base
         or base.kind != "reg"
         or "[" in base.text
         or base.reg != op.a
         or base.pc != op.pc
-        or not _index_store_slot_reused(folder, op.a, op.pc + 1)
         or (owner := ssa.reads[op.pc].get(op.c)) is None
         or not owner[1]
         or not 0 < (alloc := ssa.lifetimes[owner][0]) < op.pc
@@ -1812,9 +1826,9 @@ def _indexed_record_store(folder: Folder, out: list[Statement], store: Statement
         return
     value = store.rhs[0]
     if value.kind == "reg":
-        if len(out) < 3 or not all(_binding(t) for t in out[-3:]):
+        if len(out) < 2 or not all(_binding(t) for t in out[-2:]):
             return
-        address, index, record = out[-3:]
+        index, record = out[-2:]
         if (
             store.pc != store.start
             or value.pc != op.pc
@@ -1830,6 +1844,39 @@ def _indexed_record_store(folder: Folder, out: list[Statement], store: Statement
             return
         start = index.start
         key, value = _single_value(index), _single_value(record)
+        # An append to a local builds its index above all live locals
+        # and evaluates the record's fields before the indexed write.
+        if (
+            0 <= start == alloc - 2
+            and (code[start].name, code[start].a, code[start].b) == ("LEN", op.b, op.a)
+            and (code[start + 1].semantic, code[start + 1].a, code[start + 1].b)
+            == ("ADD", op.b, op.b)
+            and code[start + 1].c >= op.rk_base
+            and key.kind == "bin"
+            and key.text == "+"
+            and key.args[0].kind == "un"
+            and key.args[0].args[0].text == base.text
+            and all(e.reg < op.b for expr in (key, value) for e in expr.walk())
+            and op.pc + 1 < len(code)
+            and op.pc + 1 not in folder.targets
+            and (
+                (op.b in ssa.writes[op.pc + 1] and op.b not in ssa.reads[op.pc + 1])
+                or (
+                    code[op.pc + 1].name == "RETURN"
+                    and code[op.pc + 1].b != 0
+                    and all(reg < op.b for reg in ssa.reads[op.pc + 1])
+                )
+            )
+        ):
+            store.start = start
+            store.lhs = (replace(store.lhs[0], args=(base, key)),)
+            store.rhs = (value,)
+            folder.consumed.update(((op.pc, op.b), (op.pc, op.c)))
+            del out[-2:]
+            return
+        if len(out) < 3:
+            return
+        address = out[-3]
         count = 3
     elif value.kind == "table" and value.pc == alloc:
         address = out[-1]
@@ -1838,7 +1885,9 @@ def _indexed_record_store(folder: Folder, out: list[Statement], store: Statement
     else:
         return
     if (
-        not _binding(address)
+        op.b != op.a + 1
+        or not _index_store_slot_reused(folder, op.a, op.pc + 1)
+        or not _binding(address)
         or not 0 <= address.start == address.pc == address.last
         or code[address.pc].name != "GETUPVAL"
         or address.rhs[0].kind != "name"
@@ -2563,7 +2612,7 @@ def _jit_record(folder: Folder, out: list[Statement], store: Statement) -> bool:
     if at is None or at < len(out) - 2:
         return False
     init = out[at]
-    argument = init.pc in folder.private_arguments
+    argument = init.pc in folder.private_arguments or store.pc in folder.record_fields
     if (
         init.pc not in folder.string_templates
         or (op.c < op.a and not argument)
@@ -2584,7 +2633,19 @@ def _jit_record(folder: Folder, out: list[Statement], store: Statement) -> bool:
     candidate = replace(store, kind="store")
     if at + 1 < len(out):
         tmp = out[-1]
-        if not _binding(tmp) or tmp.rhs[0].kind != "bin" or store.rhs[0].kind != "reg":
+        if (
+            not _binding(tmp)
+            or (
+                tmp.rhs[0].kind != "bin"
+                and not (
+                    store.pc in folder.record_fields
+                    and tmp.rhs[0].kind == "table"
+                    and tmp.start == tmp.pc
+                    and store.rhs[0].reg == op.a + 1
+                )
+            )
+            or store.rhs[0].kind != "reg"
+        ):
             return False
         value = folder.inline_temporary(tmp, store, store.rhs[0])
         if value is None:
@@ -2609,6 +2670,10 @@ def _jit_record(folder: Folder, out: list[Statement], store: Statement) -> bool:
         init = replace(init, rhs=(replace(table, args=()),))
     if not folder._table(init, candidate):
         return False
+    # A branch can postpone recovery of the first dynamic field
+    # until after the pass that orders the template constants.
+    if jit.jit_tables[init.pc].previous_object_pc > jit.native_pcs[init.pc]:
+        candidate.rhs = (place_constants(jit, init.pc, candidate.rhs[0]),)
     candidate.start = init.start
     out[at:] = [candidate]
     return True
