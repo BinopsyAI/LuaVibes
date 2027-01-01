@@ -36,6 +36,22 @@ def test_event_and_result_sources() -> None:
         Invocation((), from_call=1, event=2)
 
 
+def test_select_table_supplied_before_the_plan() -> None:
+    (row,) = read_vectors(
+        b'[{"args":[{"sub":{}}],"invoke":[{"input_table":2,"path":["run"],"args":[]}]}]'
+    )
+    assert row["invoke"] == (Invocation((), path=("run",), input_table=2),)
+    assert packet("T", b"x", row["args"], invoke=row["invoke"]).endswith(
+        b"V1\nT 2 1 1 0\ns72756e\n"
+    )
+    with pytest.raises(ValueError, match="before invoke"):
+        packet("T", b"x", [{}], invoke=(Invocation(({},)), *row["invoke"]))
+    actions = (Invocation((), path=(1,), input_table=1),) * 15
+    assert b"V15\n" in packet("T", b"x", [{}], invoke=actions)
+    with pytest.raises(ValueError, match="15"):
+        packet("T", b"x", [{}], invoke=actions * 2)
+
+
 @pytest.mark.parametrize(
     "fields",
     [
@@ -53,6 +69,14 @@ def test_event_and_result_sources() -> None:
         b'"from_call":-1',
         b'"from_call":true',
         b'"from_call":3',
+        b'"input_table":null,"path":[1]',
+        b'"input_table":true,"path":[1]',
+        b'"input_table":0,"path":[1]',
+        b'"input_table":2049,"path":[1]',
+        b'"input_table":1',
+        b'"input_table":1,"path":["f"],"event":1',
+        b'"input_table":1,"path":["f"],"result":1',
+        b'"input_table":1,"path":["f"],"argument":1',
     ],
 )
 def test_invalid_source(fields: bytes) -> None:
@@ -91,6 +115,34 @@ def test_unencoded_results_only_disprove_known_differences() -> None:
 
 
 if os.environ.get("LUAVIBES_TEST_KVM") == "1":
+
+    @pytest.mark.parametrize("profile", ["lua51", "lua54", "lnum32", "luajit-v2.0", "luajit-fr1"])
+    def test_input_callbacks_and_long_plans(profile: str) -> None:
+        install = b"local t=...;for i=1,15 do local k=i; t[i]=function(v) return k+v,nil end end;return true"
+        actions = tuple(Invocation((7,), path=(i,), input_table=1) for i in range(1, 16))
+
+        def run(text: bytes, calls: tuple[Invocation, ...]) -> bytes:
+            return packet("T", text, [{}], invoke=calls)
+
+        result = run_guest(
+            profile,
+            [
+                run(install, actions),
+                run(install, actions[:-1]),
+                run(install.replace(b"k+v", b"k-v"), actions),
+                run(b"local t=...;t[1]=function() while true do end end", actions),
+                run(b"local t=...;t[1]=function() t[1]=nil end", actions[:1] * 2),
+                run(
+                    b"local t=...;t[1]=function() t[1]=function()return 2 end end", actions[:1] * 2
+                ),
+            ],
+        )
+        assert list(map(outcome, result)) == ["ok", "opaque", "ok", "timeout", "unavailable", "ok"]
+        assert compare(result[0], result[2]) == "behavior-mismatch"
+        assert (
+            assessment([(result[0], result[0])])["original"][0]["return_counts"] == [1] + [2] * 15
+        )
+        assert compare(result[1], result[1]) == "inconclusive"
 
     @pytest.mark.parametrize("profile", ["luajit-v2.0", "luajit-fr1", "luajit-v2.1"])
     def test_nested_registered_closures_in_stripped_dumps(profile: str) -> None:

@@ -139,7 +139,9 @@ For a LuaJIT [sparse list or mixed record with an open tail](recovery.md#sparse-
 
 ## Calling returned and registered closures
 
-An input vector can include up to three `invoke` entries after one initial call. For example, suppose a function returns a table containing a counter closure.
+An input vector can include up to 15 `invoke` entries after one initial call. The initial call keeps its 50,000-instruction limit. Each invocation gets at most 50,000 instructions, and plans longer than three invocations divide the same 150,000-instruction follow-up budget evenly. The existing event, output and guest resource limits still apply.
+
+For example, suppose a function returns a table containing a counter closure.
 
 ```lua
 return function(start)
@@ -162,7 +164,15 @@ Select that function with `--function main.0`. This vector calls the counter twi
 ]
 ```
 
-Each entry selects a one-based `result` from the initial call, defaulting to 1. Omit `path` to call a directly returned closure. A path can contain up to four string or integer keys. The guest looks them up again before each call using raw reads on plain tables. Arguments use the same typed input format, including table references. Keep `calls` at 1 when using `invoke`.
+By default, each entry selects a one-based `result` from the initial call, defaulting to 1. Omit `path` to call a directly returned closure. A path can contain up to four string or integer keys. The guest looks them up again before each call using raw reads on plain tables. Arguments use the same typed input format, including table references. Keep `calls` at 1 when using `invoke`.
+
+When the function installs a callback on a table supplied by the caller, use `input_table` with a nonempty `path`. The ordinal follows the same one-based order as `$ref`, and the table must exist before the invocation list. For instance, after `local t = ...; t.run = function(x) return x + 1 end`, the following module test observes the installed callback.
+
+```json
+[{"args":[{}],"invoke":[{"input_table":1,"path":["run"],"args":[4]}]}]
+```
+
+The path is resolved at invocation time. If one call deletes the field, a later attempt to call it is unavailable. Every distinct observed Lua closure must still be called before a run can count as a match.
 
 Set `from_call` to the one-based number of an earlier invocation to use its results. Zero or an omitted field uses the initial call. For example, this plan calls the initial result, then calls the second result of that invocation.
 

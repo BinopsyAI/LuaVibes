@@ -24,6 +24,7 @@ from targets import ROOT, digest
 
 sys.path.insert(0, str(ROOT / "src"))
 from runtime_compare import (
+    MAX_INVOCATIONS,
     SUBSTITUTES,
     CallbackSequence,
     Fixtures,
@@ -133,12 +134,17 @@ def _invocation(item: Any, number: int) -> Invocation:
         "from_call",
         "event",
         "argument",
+        "input_table",
     }:
         raise ValueError("invalid invocation fields")
     args = item.get("args")
     path = item.get("path", [])
     if not isinstance(args, list) or not isinstance(path, list):
         raise ValueError("invocation args and path must be arrays")
+    if "input_table" in item:
+        if set(item) - {"args", "path", "input_table"} or type(item["input_table"]) is not int:
+            raise ValueError("input_table selects a path in an input table")
+        return Invocation(tuple(args), path=tuple(path), input_table=item["input_table"])
     if "event" in item:
         if "result" in item or "from_call" in item or type(item["event"]) is not int:
             raise ValueError("an event selects an argument instead of a return value")
@@ -183,8 +189,8 @@ def read_vectors(data: bytes) -> list[dict[str, Any]]:
             row["fixtures"] = Fixtures(tuple(values.items()), tuple(modules.items()))
         if "invoke" in item:
             steps = item["invoke"]
-            if not isinstance(steps, list) or not 1 <= len(steps) <= 3 or calls != 1:
-                raise ValueError("use one to three invocations after a single test call")
+            if not isinstance(steps, list) or not 1 <= len(steps) <= MAX_INVOCATIONS or calls != 1:
+                raise ValueError(f"use 1 to {MAX_INVOCATIONS} invocations after a single test call")
             row["invoke"] = tuple(_invocation(step, j) for j, step in enumerate(steps, 1))
         vectors.append(row)
     return vectors

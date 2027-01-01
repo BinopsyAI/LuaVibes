@@ -39,7 +39,7 @@ def test_invocation_wire_order_and_shared_tables() -> None:
         b'{"args":[],"invoke":[]}',
         b'{"args":[],"invoke":"first"}',
         b'{"args":[],"calls":2,"invoke":[{"args":[]}]}',
-        b'{"args":[],"invoke":[{"args":[]},{"args":[]},{"args":[]},{"args":[]}]}',
+        b'{"args":[],"invoke":[' + b",".join([b'{"args":[]}'] * 16) + b"]}",
         b'{"args":[],"invoke":[{"arg":[]}]}',
         b'{"args":[],"invoke":[{"args":[],"path":{}}]}',
         b'{"args":[],"invoke":[{"args":[],"path":[1,2,3,4,5]}]}',

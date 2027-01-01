@@ -47,6 +47,7 @@ def engine(chunk: Chunk) -> str:
     raise LuaError("no matching isolated interpreter")
 
 
+MAX_INVOCATIONS = 15
 SUBSTITUTES = (
     "nil",
     "false",
@@ -138,24 +139,30 @@ class Fixtures:
 
 @dataclass(frozen=True, slots=True)
 class Invocation:
-    """One call through a result tuple or a recorded event's arguments."""
+    """One call through a result tuple, recorder arguments or an input table."""
 
     args: tuple[Any, ...]
     result: int = 1
     path: tuple[str | bytes | int, ...] = ()
     from_call: int = 0
     event: int | None = None
+    input_table: int | None = None
 
     def __post_init__(self) -> None:
         if type(self.result) is not int or not 1 <= self.result <= 256:
             raise ValueError("invoke result or argument must be a one-based index up to 256")
-        if type(self.from_call) is not int or not 0 <= self.from_call <= 2:
+        if type(self.from_call) is not int or not 0 <= self.from_call < MAX_INVOCATIONS:
             raise ValueError("from_call must name an earlier invocation")
         if self.event is not None:
             if type(self.event) is not int or not 1 <= self.event <= 256:
                 raise ValueError("event must be a one-based index up to 256")
             if self.from_call:
                 raise ValueError("an event and from_call cannot be combined")
+        if self.input_table is not None:
+            if type(self.input_table) is not int or not 1 <= self.input_table <= 2048:
+                raise ValueError("input_table must be a positive table ordinal up to 2048")
+            if self.event is not None or self.from_call or self.result != 1 or not self.path:
+                raise ValueError("input_table requires its own nonempty path")
         if not isinstance(self.args, tuple) or len(self.args) > 64:
             raise ValueError("expected up to 64 invocation arguments")
         if (
@@ -283,8 +290,8 @@ def packet(
         or (mode in ("M", "T") and (bindings or repeats != 1))
     ):
         raise ValueError("invalid capture or repeat count")
-    if invoke and (len(invoke) > 3 or repeats != 1 or mode == "C"):
-        raise ValueError("use up to three invocations after a single test call")
+    if invoke and (len(invoke) > MAX_INVOCATIONS or repeats != 1 or mode == "C"):
+        raise ValueError(f"use up to {MAX_INVOCATIONS} invocations after a single test call")
     if bindings or repeats != 1 or libraries or wide or substitutes is not None or invoke:
         buf.extend(f"O {len(bindings)} {repeats} {int(libraries)} {int(wide)}\n".encode("ascii"))
         for binding in bindings:
@@ -305,13 +312,18 @@ def packet(
             if len(buf) > MAX_PACKET:
                 raise ValueError("oversize fixture data")
     if invoke:
+        supplied = len(seen)
         buf.extend(f"V{len(invoke)}\n".encode("ascii"))
         for number, call in enumerate(invoke, 1):
             if not isinstance(call, Invocation):
                 raise ValueError("expected a closure invocation")
             if call.from_call >= number:
                 raise ValueError("from_call must name an earlier invocation")
-            if call.event is not None:
+            if call.input_table is not None:
+                if call.input_table > supplied:
+                    raise ValueError("input_table must refer to a table supplied before invoke")
+                buf.extend(f"T {call.input_table} ".encode("ascii"))
+            elif call.event is not None:
                 buf.extend(f"E {call.event} ".encode("ascii"))
             elif call.from_call:
                 buf.extend(f"R {call.from_call} ".encode("ascii"))

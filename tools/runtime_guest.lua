@@ -342,11 +342,12 @@ if options then
     extra=read("*l")
   end
   if extra then
-    local total=tonumber(assert(extra:match("^V([1-3])$")))
-    assert(repeats==1 and mode~="C")
+    local total=tonumber(assert(extra:match("^V(%d+)$")))
+    assert(total>=1 and total<=15 and repeats==1 and mode~="C")
+    local supplied=retained.n
     for i=1,total do
       local spec=assert(read("*l"))
-      local kind,source,rest=spec:match("^([ER]) (%d+) (.+)$")
+      local kind,source,rest=spec:match("^([ERT]) (%d+) (.+)$")
       local index,length,width=(rest or spec):match("^(%d+) ([0-4]) (%d+)$")
       local call={result=assert(tonumber(index)),path={},args={n=assert(tonumber(width))}}
       assert(call.result>=1 and call.result<=256 and call.args.n<=64)
@@ -365,6 +366,9 @@ if options then
       elseif kind=="R" then
         call.from=assert(tonumber(source))
         assert(call.from>=1 and call.from<i)
+      elseif kind=="T" then
+        call.input_table=assert(tonumber(source))
+        assert(call.input_table>=1 and call.input_table<=supplied and #call.path>0 and call.result==1)
       end
       invocations[i]=call
     end
@@ -555,9 +559,12 @@ local function line_event(event, line)
   end
 end
 local phase,steps,output_count="load",{},nil
-local function observe(f,values)
+-- Longer callback plans share the same total follow-up budget as three
+-- full calls. The selected function keeps its original line-event budget.
+local callback_budget=math.floor(150000/math.max(3,#invocations))
+local function observe(f,values,budget)
   phase="call"
-  if trace then hook(line_event,"l",50000) else hook(limit,"",50000) end
+  if trace then hook(line_event,"l",budget) else hook(limit,"",budget) end
   local outcome=pack(f(unpack(values,1,values.n)))
   hook()
   phase="output"
@@ -574,20 +581,22 @@ local function run()
   -- Dumping a closure after binding it would lose upvalue state.
   if mode=="C" then return dump(f, true) end
   target=f
-  for step=1,repeats do observe(f,args) end
+  for step=1,repeats do observe(f,args,50000) end
   -- Only follow explicit raw paths through returned data. A fresh call
   -- can change the exported table before the next path is resolved.
   for _,call in ipairs(invocations) do
     phase="resolve"
     local fn=call.target
-    if not call.event then
+    if call.input_table then
+      fn=select_target(retained[call.input_table],call.path)
+    elseif not call.event then
       local results=completed[(call.from or 0)+1]
       fn=select_target(results[call.result],call.path)
     end
     if type(fn)~="function" or pending[fn]==nil then error(unsupported,0) end
     local info=debug.getinfo(fn,"S")
     if info.what~="Lua" or info.source==driver_source then error(unsupported,0) end
-    observe(fn,call.args)
+    observe(fn,call.args,callback_budget)
     pending[fn]=false
   end
   for _,unobserved in pairs(pending) do
