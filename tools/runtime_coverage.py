@@ -81,6 +81,7 @@ def line_report(
                 libraries=result["libraries"],
                 substitutes=result.get("substitutes"),
                 invoke=item.get("invoke", ()),
+                fixtures=item.get("fixtures"),
                 wide=pair.capture_table,
             )
             if body is marked:

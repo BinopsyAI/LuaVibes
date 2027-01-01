@@ -109,6 +109,32 @@ By default the test environment blocks external lookups. `--libraries` exposes s
 
 The runner records lookups, writes and calls. It never resolves vendor packages. Treat these results as evidence about the simulated interaction only. Two matching closure shapes remain inconclusive. A different visible field, a different result type or a one-sided error can still disprove agreement. File access, OS commands and dynamic loading stay unavailable to the test program.
 
+### Typed dependency fixtures
+
+The `missing` substitute policy returns nil for an unknown global or a missing field of an imported recorder. The existing `nil` policy still supplies a recorder and returns nil **when called**. Choose `missing` to exercise fallback paths such as `if optional then ... end`.
+
+With an explicit `--substitutes` policy, a vector can supply typed values for individual `globals` and `modules`. For example, run the following module with `--module --substitutes missing`.
+
+```lua
+local catalog = require("catalog")
+local quantity, unit = catalog.lookup(selection)
+return quantity, unit, optional
+```
+
+```json
+[
+  {
+    "args": [],
+    "globals": {"selection": 7},
+    "modules": {"catalog": {"lookup": {"$returns": [4, "boxes"]}}}
+  }
+]
+```
+
+This vector returns `4, "boxes", nil`. Repeated imports of a named module receive the same value. A fixture can be false or nil. Use ordinary input values, including tables, recording callbacks and sequences. Table references follow the wire order of arguments, captures, globals, modules and invocation arguments. Entries within each object keep their JSON order. The report includes the counts of supplied global and module fixtures. These comparisons use simulated dependencies.
+
+Use up to 64 names per vector in total. Names start with an ASCII letter or underscore and contain at most 128 letters, digits, underscores, dots or hyphens. Guest built-ins and restricted names such as `io`, `os`, `debug`, `package` and `require` cannot be replaced. Fixtures use no host modules, services or files.
+
 For a LuaJIT [sparse list or mixed record with an open tail](recovery.md#sparse-luajit-lists), pass `--jit-live-tables --libraries` to `check_runtime.py run`. The ordinary rendering must first pass strict reconstruction. The guest supplies `select` and `unpack` for list padding or `select` and `next` for record growth. Closed record replay needs no extra libraries. The `jit_live_tables` field identifies selection of the live rendering. Use `--dump-replay` to check a separately serialized version too.
 
 ## Calling returned and registered closures

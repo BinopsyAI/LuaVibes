@@ -183,7 +183,7 @@ local function proxy()
       if not written[key] then
         -- Reading a generated field already has a trace entry. Its
         -- initial value is not a write from the tested function.
-        fields[key]=proxy()
+        if dependency~=9 then fields[key]=proxy() end
         initial[key]=fields[key]
         written[key]=true
       end
@@ -196,7 +196,7 @@ local function proxy()
     end,
     __call=function(_,...)
       note(id..".call",...)
-      if not dependency or dependency==0 then return nil end
+      if not dependency or dependency==0 or dependency==9 then return nil end
       if dependency==1 then return false end
       if dependency==2 then return true end
       if dependency==3 then return 1 end
@@ -310,6 +310,7 @@ assert(n>=0 and n<=64)
 local args = {n=n}
 for i=1,n do args[i]=take(0) end
 local bindings, repeats, libraries, wide = {n=0}, 1, false, false
+local global_inputs, module_inputs = {}, {}
 local options=read("*l")
 if options then
   local count, times, libs, table_mode=options:match("^O (%d+) ([1-4]) ([01]) ([01])$")
@@ -319,7 +320,22 @@ if options then
   for i=1,bindings.n do bindings[i]=take(0) end
   local extra=read("*l")
   if extra and extra:sub(1,1)=="D" then
-    dependency=tonumber(assert(extra:match("^D([0-8])$")))
+    dependency=tonumber(assert(extra:match("^D([0-9])$")))
+    extra=read("*l")
+  end
+  if extra and extra:sub(1,1)=="F" then
+    assert(dependency and mode~="C")
+    local g,m=extra:match("^F (%d+) (%d+)$")
+    g,m=assert(tonumber(g)),assert(tonumber(m))
+    assert(g+m>=1 and g+m<=64)
+    for i=1,g+m do
+      local target=i<=g and global_inputs or module_inputs
+      local key=take(0)
+      assert(type(key)=="string" and #key<=128 and key:match("^[A-Za-z_][A-Za-z0-9_.%-]*$"))
+      assert(not target[key])
+      -- Preserve a supplied nil separately from an absent fixture.
+      target[key]={value=take(0)}
+    end
     extra=read("*l")
   end
   if extra then
@@ -405,6 +421,7 @@ if dependency then
   allowed.require=function(key)
     if type(key)~="string" or suppressed[key] then return deny() end
     note("import",key)
+    if module_inputs[key] then return module_inputs[key].value end
     if not imports[key] then imports[key]=proxy() end
     return imports[key]
   end
@@ -474,7 +491,8 @@ setmetatable(env,{
     if allowed[k]~=nil then return allowed[k] end
     if not dependency or suppressed[k] then return deny() end
     note("lookup",k)
-    published[k]=proxy()
+    if global_inputs[k] then published[k]=global_inputs[k].value
+    elseif dependency~=9 then published[k]=proxy() end
     initial[k]=published[k]
     assigned[k]=true
     return published[k]

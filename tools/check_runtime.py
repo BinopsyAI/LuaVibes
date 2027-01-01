@@ -26,6 +26,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from runtime_compare import (
     SUBSTITUTES,
     CallbackSequence,
+    Fixtures,
     Input,
     Invocation,
     KeyedTable,
@@ -157,8 +158,15 @@ def read_vectors(data: bytes) -> list[dict[str, Any]]:
     for item in inputs:
         if isinstance(item, list):
             item = {"args": item}
-        if not isinstance(item, dict) or set(item) - {"args", "captures", "calls", "invoke"}:
-            raise ValueError("expected a list or a vector with args, captures, calls and invoke")
+        if not isinstance(item, dict) or set(item) - {
+            "args",
+            "captures",
+            "calls",
+            "invoke",
+            "globals",
+            "modules",
+        }:
+            raise ValueError("expected a list or a vector with args and optional test settings")
         args = item.get("args")
         captures = item.get("captures", [])
         calls = item.get("calls", 1)
@@ -167,6 +175,11 @@ def read_vectors(data: bytes) -> list[dict[str, Any]]:
         if type(calls) is not int or not 1 <= calls <= 4:
             raise ValueError("calls must be an integer from 1 through 4")
         row = dict(args=args, captures=captures, calls=calls)
+        if "globals" in item or "modules" in item:
+            values, modules = item.get("globals", {}), item.get("modules", {})
+            if not isinstance(values, dict) or not isinstance(modules, dict):
+                raise ValueError("globals and modules must be objects")
+            row["fixtures"] = Fixtures(tuple(values.items()), tuple(modules.items()))
         if "invoke" in item:
             steps = item["invoke"]
             if not isinstance(steps, list) or not 1 <= len(steps) <= 3 or calls != 1:
@@ -286,6 +299,7 @@ def evaluate(
             libraries=libraries,
             substitutes=substitutes,
             invoke=row.get("invoke", ()),
+            fixtures=row.get("fixtures"),
         )
         size += sum(map(len, item))
         if size > MAX_CASE_BYTES:
@@ -310,6 +324,10 @@ def evaluate(
             record = dict(index=index, **assessment(list(pairs)))
             if follow := vectors[index].get("invoke"):
                 record["invocations"] = len(follow)
+            if fixtures := vectors[index].get("fixtures"):
+                record["fixtures"] = dict(
+                    globals=len(fixtures.globals), modules=len(fixtures.modules)
+                )
             results.append(record)
     totals = Counter(r["grade"] for r in results)
     grade = (

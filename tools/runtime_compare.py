@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import re
 import struct
 from dataclasses import dataclass, replace
 from enum import Enum
@@ -56,6 +57,7 @@ SUBSTITUTES = (
     "empty-string",
     "empty-table",
     "iterator",
+    "missing",
 )
 
 
@@ -98,6 +100,40 @@ class TableRef:
     """One-based reference to an input table already entered in this vector."""
 
     index: int
+
+
+# These names belong to the guest's built-ins or are deliberately unavailable.
+# A fixture can supply ordinary data, never an alternate implementation of the
+# guest loader, environment controls, or its computational libraries.
+_RESTRICTED = frozenset(
+    "debug io os jit ffi package coroutine load loadstring dofile loadfile collectgarbage "
+    "getmetatable setmetatable getfenv setfenv _G require module print type select next "
+    "pairs ipairs unpack assert error tonumber tostring rawequal rawget rawset math string "
+    "table bit".split()
+)
+
+
+@dataclass(frozen=True, slots=True)
+class Fixtures:
+    """Typed global values and import results supplied to inert dependency recorders."""
+
+    globals: tuple[tuple[str, Any], ...] = ()
+    modules: tuple[tuple[str, Any], ...] = ()
+
+    def __post_init__(self) -> None:
+        if not 1 <= len(self.globals) + len(self.modules) <= 64:
+            raise ValueError("expected 1 to 64 named fixtures")
+        for group in (self.globals, self.modules):
+            names = set()
+            for name, _ in group:
+                if (
+                    not isinstance(name, str)
+                    or not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9.-]{0,127}", name)
+                    or name in _RESTRICTED
+                    or name in names
+                ):
+                    raise ValueError("invalid, reserved or duplicate fixture name")
+                names.add(name)
 
 
 @dataclass(frozen=True, slots=True)
@@ -221,6 +257,7 @@ def packet(
     libraries: bool = False,
     substitutes: str | None = None,
     invoke: tuple[Invocation, ...] = (),
+    fixtures: Fixtures | None = None,
 ) -> bytes:
     if (
         mode not in ("B", "S", "M", "T", "C", "R")
@@ -258,6 +295,15 @@ def packet(
         if substitutes not in SUBSTITUTES:
             raise ValueError("unknown substitute behavior")
         buf.extend(f"D{SUBSTITUTES.index(substitutes)}\n".encode("ascii"))
+    if fixtures is not None:
+        if not isinstance(fixtures, Fixtures) or substitutes is None or mode == "C":
+            raise ValueError("named fixtures require an explicit substitute policy")
+        buf.extend(f"F {len(fixtures.globals)} {len(fixtures.modules)}\n".encode("ascii"))
+        for name, data in (*fixtures.globals, *fixtures.modules):
+            buf.extend(value(name, seen=seen))
+            buf.extend(value(data, seen=seen))
+            if len(buf) > MAX_PACKET:
+                raise ValueError("oversize fixture data")
     if invoke:
         buf.extend(f"V{len(invoke)}\n".encode("ascii"))
         for number, call in enumerate(invoke, 1):
@@ -301,6 +347,7 @@ class Pair:
         libraries: bool = False,
         substitutes: str | None = None,
         invoke: tuple[Invocation, ...] = (),
+        fixtures: Fixtures | None = None,
     ) -> tuple[bytes, bytes]:
         if len(captures or []) != self.capture_count:
             raise ValueError("supply one synthetic value per upvalue")
@@ -318,6 +365,7 @@ class Pair:
                 libraries=libraries,
                 substitutes=substitutes,
                 invoke=invoke,
+                fixtures=fixtures,
             )
 
         if self.module:
