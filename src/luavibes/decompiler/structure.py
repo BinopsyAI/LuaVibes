@@ -912,6 +912,60 @@ class Structurer:
             self._native_jump(pc + 1) and skip.target == after.target and pc + 1 in self.unreachable
         )
 
+    def _two_boolean_exits(self, at: int, hi: int) -> Statement | None:
+        """Recover a LuaJIT short circuit with distinct false and true exits."""
+        if not self.jump_bases or at + 7 >= hi:
+            return None
+        a, b, tail, jump, no, skip, yes, ret = self.flat[at : at + 8]
+        if (
+            a.kind != "branch"
+            or b.kind != "branch"
+            or a.body
+            or b.body
+            or self.edges.get(at) != at + 4
+            or self.edges.get(at + 1) != at + 6
+            or jump.kind != "jump"
+            or skip.kind != "jump"
+            or jump.body
+            or skip.body
+            or self.edges.get(at + 3) != at + 7
+            or self.edges.get(at + 5) != at + 7
+            or ret.kind != "return"
+            or len(ret.rhs) != 1
+            or ret.rhs[0].kind != "reg"
+            or not self._closed(at + 1, at + 8, at)
+        ):
+            return None
+        ref = ret.rhs[0]
+        if (
+            ref.reg < 0
+            or not all(
+                t.kind == "assign"
+                and len(t.lhs) == len(t.rhs) == 1
+                and t.lhs[0].kind == "reg"
+                and t.lhs[0].reg == ref.reg
+                and t.lhs[0].text == ref.text
+                for t in (no, yes, tail)
+            )
+            or (no.rhs[0].kind, no.rhs[0].text) != ("literal", "false")
+            or (yes.rhs[0].kind, yes.rhs[0].text) != ("literal", "true")
+            or (tail.rhs[0].kind, tail.rhs[0].text) != ("un", "not ")
+            or any(
+                s.start != p.last + 1
+                for p, s in zip(self.flat[at : at + 7], self.flat[at + 1 : at + 8], strict=True)
+            )
+            or any(
+                self.jump_bases.get(self.native_pcs[p.last]) != ref.reg + x
+                for p, x in ((a, 0), (b, 0), (jump, 1), (skip, 1))
+            )
+        ):
+            return None
+        # Each branch selects a Boolean, including when a tested operand
+        # is nil or is a truthy non-Boolean.
+        nested = Expr("bin", "or", (truth(b.rhs[0]), tail.rhs[0]))
+        expr = Expr("bin", "and", (truth(invert(a.rhs[0])), nested))
+        return replace(tail, start=a.start, last=yes.last, rhs=(expr,))
+
     def _body(
         self, lo: int, hi: int, follow: set[int], exit_loop: int | None = None
     ) -> list[Statement]:
@@ -1047,6 +1101,10 @@ class Structurer:
                 i = endpos
                 continue
             if s.kind == "branch":
+                if (condition := self._two_boolean_exits(i, hi)) is not None:
+                    result.append(condition)
+                    i += 7
+                    continue
                 cond = s.rhs[0]
                 at = i
                 tests = self._joined_tests(i, hi, exit_loop)

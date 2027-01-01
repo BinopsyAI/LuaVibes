@@ -636,6 +636,126 @@ def _resources(items: list[Statement], lift: Lifter) -> None:
         items.pop()
 
 
+def _split_jit_declarations(body: list[Statement], lift: Lifter, ends: dict[int, int]) -> None:
+    """Find a lexical boundary within a single LuaJIT KNIL."""
+    code = lift.code
+    split: list[Statement] = []
+    for part in body:
+        if (
+            part.local
+            and part.kind == "assign"
+            and len(part.lhs) > 1
+            and len(part.rhs) == 1
+            and part.rhs[0].kind == "literal"
+            and part.rhs[0].text == "nil"
+            and 0 <= part.pc == part.start == part.last < len(code)
+            and (op := code[part.pc]).name == "LOADNIL"
+            and tuple(v.reg for v in part.lhs) == tuple(range(op.a, op.b + 1))
+            and all(v.kind == "reg" and v.reg not in lift.cells for v in part.lhs)
+        ):
+            # KNIL coalesces adjacent declarations, even when a do
+            # block starts between them. Its close can identify the
+            # suffix whose locals belong inside that block.
+            for idx, ref in enumerate(part.lhs[1:], 1):
+                span = lift.names.scopes.get(ref.text)
+                if (
+                    span
+                    and span[0] == part.pc + 1
+                    and ends.get(span[1]) == ref.reg
+                    and all(lift.names.scopes.get(v.text) == span for v in part.lhs[idx:])
+                    and all(
+                        (outer := lift.names.scopes.get(v.text)) is None
+                        or (outer[0] == span[0] and outer[1] > span[1])
+                        for v in part.lhs[:idx]
+                    )
+                ):
+                    split.append(replace(part, lhs=part.lhs[:idx]))
+                    part = replace(part, lhs=part.lhs[idx:])
+                    break
+        split.append(part)
+    body[:] = split
+
+
+def _nested_closes(
+    lift: Lifter,
+    body: list[Statement],
+    out: list[Statement],
+    active: dict[int, int],
+    ends: dict[int, int],
+    mentions: dict[str, list[int]],
+    depth: int,
+    outer: tuple[int, int, int],
+) -> list[tuple[int, int, int]]:
+    """Collect the descending close levels whose locals are all accounted for."""
+    start, reg, end = outer
+    # A run of native fall-through closes can end several
+    # nested scopes without an intervening source statement.
+    cfg, native = lift.ssa.cfg, lift.p.native_pcs
+    boundaries = [(start, reg, end)]
+    for close in range(end - 1, max(-1, end + depth - 120), -1):
+        level = ends.get(close, -1)
+        outer_start, outer_level, _ = boundaries[-1]
+        first = active.get(level, -1)
+        inner_block, outer_block = cfg.owner[close], cfg.owner[close + 1]
+        if (
+            level <= outer_level
+            or not outer_start < first < len(out)
+            or native[close] + 1 != native[close + 1]
+            or (
+                inner_block != outer_block
+                and (
+                    cfg.blocks[inner_block].successors != (outer_block,)
+                    or cfg.blocks[outer_block].predecessors != [inner_block]
+                )
+            )
+            or not cfg.dominates(cfg.owner[out[first].pc], inner_block)
+        ):
+            break
+        boundaries.append((first, level, close))
+
+    if len(boundaries) == 1:
+        return []
+    # Each segment owns exactly the bindings it releases.
+    # A prior do block has already released its bindings.
+    first_close = boundaries[-1][2]
+    for n, (first, level, close) in enumerate(boundaries):
+        following_scope = boundaries[n + 1] if n + 1 < len(boundaries) else None
+        stop = following_scope[0] if following_scope else len(out)
+        segment = out[first:stop]
+        slots = [(part, slot) for part in segment if part.local for slot in part.lhs]
+        if following_scope and any(slot.reg >= following_scope[1] for _, slot in slots):
+            return []
+        if n == 0:
+            continue  # the existing outer-scope checks already ran
+        if any(
+            part.start < out[first].start
+            or part.last >= first_close
+            or (part.latch is not None and part.latch.pc >= first_close)
+            or (part.local and any(v.reg < level for v in part.lhs))
+            for node in segment
+            for part in node.walk()
+        ):
+            return []
+        if any(
+            (span := lift.names.scopes.get(slot.text)) is not None and span[1] != close
+            for _, slot in slots
+        ):
+            return []
+        captures = [(part, slot) for part, slot in slots if slot.text in lift.volatile]
+        if any(
+            slot.text not in lift.names.scopes
+            or not mentions.get(slot.text)
+            or body[mentions[slot.text][0]] is not part
+            for part, slot in captures
+        ):
+            return []
+        registers = {slot.reg for _, slot in captures}
+        released = (lift.folder.visible[close] >> level) << level
+        if len(registers) != len(captures) or sum(1 << r for r in registers) != released:
+            return []
+    return boundaries[1:]
+
+
 def restore_scopes(items: list[Statement], lift: Lifter) -> None:
     """A CLOSE, UCLO or closing JMP can mark the end of a local do block."""
     if lift.compact or lift.p.stack_version or lift.folder.delayed_method:
@@ -679,6 +799,8 @@ def restore_scopes(items: list[Statement], lift: Lifter) -> None:
     def visit(body: list[Statement], depth: int) -> None:
         if depth > 120:
             return
+        if lift.folder.jit and ends:
+            _split_jit_declarations(body, lift, ends)
         mentions: dict[str, list[int]] = defaultdict(list)
         for i, stmt in enumerate(body):
             for t in stmt.walk():
@@ -810,14 +932,50 @@ def restore_scopes(items: list[Statement], lift: Lifter) -> None:
             else:
                 for new in later:
                     new.local = True
-                # Clear the pending proof only when this exact declaration
-                # has been placed at the native closure's scope boundary.
-                if physical and len(declaration.lhs) == len(declaration.rhs) == 1:
-                    name = declaration.lhs[0].text
-                    if declaration.rhs[0].kind == "function" and lift.names.recursive_siblings.get(
-                        name
-                    ) == (declaration.pc, end):
-                        del lift.names.recursive_siblings[name]
+                placed = [(declaration, end)]
+                if (
+                    lift.folder.jit
+                    and physical
+                    and not reset
+                    and end - 1 in ends
+                    and lift.p.native_pcs
+                ):
+                    boundaries = _nested_closes(
+                        lift, body, out, active, ends, mentions, depth, (start, reg, end)
+                    )
+                    if boundaries:
+                        # Assemble from the deepest block outward so
+                        # each closing line retains its native boundary.
+                        nested: list[Statement] = []
+                        stop = len(out)
+                        for first, _, close in reversed(boundaries):
+                            inner_decl = out[first]
+                            nested = [
+                                Statement(
+                                    "do",
+                                    inner_decl.pc,
+                                    body=out[first:stop] + nested,
+                                    start=inner_decl.start,
+                                    last=close,
+                                    latch=Statement("boundary", close),
+                                )
+                            ]
+                            placed.append((inner_decl, close))
+                            stop = first
+                        region = out[start:stop] + nested
+                # Clear a pending proof when its exact declaration moves
+                # to the matching native boundary.
+                if physical:
+                    for local_decl, boundary in placed:
+                        if (
+                            len(local_decl.lhs) != 1
+                            or len(local_decl.rhs) != 1
+                            or local_decl.rhs[0].kind != "function"
+                        ):
+                            continue
+                        name = local_decl.lhs[0].text
+                        if lift.names.recursive_siblings.get(name) == (local_decl.pc, boundary):
+                            del lift.names.recursive_siblings[name]
                 out[start:] = [
                     Statement(
                         "do",

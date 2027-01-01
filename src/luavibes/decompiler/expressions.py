@@ -267,14 +267,15 @@ def _operands(
                     # the method in the reclaimed call slot.
                     value.kind in ("call", "method")
                     and folder.method_base(join) == reg
-                    and folder.ssa.cfg.code[join].b == op.a
-                    and (join, op.a) in folder.consumed
+                    and (owner := folder.ssa.cfg.code[join].b) < reg
+                    and (owner == op.a or value.kind == "call")
+                    and (join, owner) in folder.consumed
                 )
                 or folder.reclaimed(
                     reg,
                     stmt.last + 1,
                     lower_tables=folder.jit is not None,
-                    guard_transfers=op.version == "5.1" and folder.jit is None,
+                    guard_transfers=op.version == "5.1",
                 )
             )
         )
@@ -342,6 +343,125 @@ def _operands(
         _method_call(folder, out, stmt)
 
 
+def _parallel_upvalues(folder: Folder, out: list[Statement], stmt: Statement) -> None:
+    """Save consecutive upvalue receivers before a shared multivalue call."""
+    if (
+        not folder.jit
+        or stmt.kind != "assign"
+        or stmt.local
+        or len(stmt.lhs) < 2
+        or len(stmt.rhs) != 1
+        or stmt.rhs[0].kind != "call"
+        or not stmt.rhs[0].expand
+        or stmt.last != stmt.pc + len(stmt.lhs)
+    ):
+        return
+    # The last result can be copied directly to a lower local, before
+    # the fields are committed in reverse order.
+    count = len(stmt.lhs) - int(stmt.lhs[-1].kind == "reg")
+    if len(out) < count or not all(item.kind == "field" for item in stmt.lhs[:count]):
+        return
+    parts = out[-count:]
+    cfg = folder.ssa.cfg
+    code = cfg.code
+    fields = stmt.lhs[:count]
+    call = code[stmt.pc]
+    if (
+        call.name != "CALL"
+        or call.c != len(stmt.lhs) + 1
+        or call.a < count
+        or stmt.last + 1 >= len(code)
+        or code[stmt.last + 1].name != "GETUPVAL"
+        or code[stmt.last + 1].a != call.a - count
+        or stmt.last + 1 in folder.targets
+    ):
+        return
+    if count < len(stmt.lhs):
+        copy = code[stmt.pc + 1]
+        if not (
+            copy.name == "MOVE"
+            and 0 <= copy.a == stmt.lhs[-1].reg < call.a - count
+            and copy.b == call.a + count
+        ):
+            return
+    for n, (part, left) in enumerate(zip(parts, fields, strict=True)):
+        ref = left.args[0]
+        write = code[stmt.last - n]
+        if (
+            not _binding(part)
+            or part.rhs[0].kind != "name"
+            or part.pc < 0
+            or not part.start == part.pc == part.last == stmt.start - count + n
+            or cfg.owner[part.pc] != cfg.owner[stmt.last]
+            or code[part.pc].name != "GETUPVAL"
+            or ref.kind != "reg"
+            or ref.pc != write.pc
+            or ref.reg != call.a - count + n
+            or write.name != "SETTABLE"
+            or write.a != ref.reg
+            or write.b < write.rk_base
+            or write.c != call.a + n
+            or not _private_value(folder, part, ref, part.pc + 1)
+        ):
+            return
+    stmt.lhs = (
+        *(replace(dst, args=(_single_value(p),)) for dst, p in zip(fields, parts, strict=True)),
+        *stmt.lhs[count:],
+    )
+    stmt.start = parts[0].start
+    del out[-count:]
+
+
+def _logical_index_store(folder: Folder, out: list[Statement], stmt: Statement) -> None:
+    """Restore a dynamic read between two preloaded LuaJIT upvalue tables."""
+    if (
+        not folder.jit
+        or len(out) < 3
+        or stmt.kind != "assign"
+        or stmt.local
+        or len(stmt.lhs) != 1
+        or len(stmt.rhs) != 1
+        or stmt.lhs[0].kind != "index"
+        or stmt.rhs[0].kind != "index"
+        or stmt.start + 1 != stmt.pc
+        or not all(_binding(x) for x in out[-3:])
+    ):
+        return
+    dst, src, value = out[-3:]
+    left, key = stmt.lhs[0].args
+    right, index = stmt.rhs[0].args
+    code = folder.ssa.cfg.code
+    load = code[stmt.start]
+    put = code[stmt.pc]
+    if (
+        not all(z.kind == "reg" for z in (left, key, right, index))
+        or not 0 <= key.reg < left.reg
+        or right.reg != left.reg + 1
+        or index.reg != right.reg + 1
+        or key.text in folder.captured
+        or "[" in key.text
+        or not (value.rhs[0].kind == "bin" and value.rhs[0].text in ("and", "or"))
+        or index.reg not in folder.ssa.phis.get(stmt.start, {})
+        or not _private_value(folder, value, index, stmt.start)
+        or (load.name, load.a, load.b, load.c) != ("GETTABLE", right.reg, right.reg, index.reg)
+        or (put.name, put.a, put.b, put.c) != ("SETTABLE", left.reg, key.reg, right.reg)
+    ):
+        return
+    for part, ref, after in ((dst, left, src.start), (src, right, value.start)):
+        if (
+            not 0 <= part.pc == part.start == part.last
+            or part.pc + 1 != after
+            or part.rhs[0].kind != "name"
+            or code[part.pc].name != "GETUPVAL"
+            or not _private_value(folder, part, ref, after)
+        ):
+            return
+    stmt.lhs = (replace(stmt.lhs[0], args=(_single_value(dst), key)),)
+    stmt.rhs = (replace(stmt.rhs[0], args=(_single_value(src), _single_value(value))),)
+    stmt.start = dst.start
+    del out[-3:]
+
+
 def _upvalue_key(folder: Folder, out: list[Statement], stmt: Statement) -> None:
     """Restore the key computed before a 5.2+ upvalue table read."""
     if (
@@ -394,7 +514,10 @@ def _tested_comparison(folder: Folder, out: list[Statement], stmt: Statement) ->
         or not out
         or not _binding(out[-1])
         or stmt.rhs[0].kind != "bin"
-        or stmt.rhs[0].text not in ("==", "~=")
+        or not (
+            stmt.rhs[0].text in ("==", "~=")
+            or (folder.jit and stmt.rhs[0].text in ("<", "<=", ">", ">="))
+        )
     ):
         return
     ref, other = stmt.rhs[0].args
@@ -1413,6 +1536,8 @@ def recover_values(folder: Folder, items: list[Statement], helper: str | None) -
                     if joined_value is not None:
                         stmt.start = out.pop().start
                         stmt.rhs = (joined_value,)
+                _parallel_upvalues(folder, out, stmt)
+                _logical_index_store(folder, out, stmt)
                 _upvalue_key(folder, out, stmt)
                 _tested_comparison(folder, out, stmt)
                 _tested_method_receiver(folder, out, stmt)

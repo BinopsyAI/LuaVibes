@@ -541,6 +541,7 @@ def closed_intervals(
     *,
     infer_loop_captures: bool,
     terminal_captures: bool,
+    jit_closes: dict[int, int] | None = None,
 ) -> set[int]:
     """Separate consecutive lifetimes bounded by a capture and a complete close."""
     cfg = ssa.cfg
@@ -549,7 +550,9 @@ def closed_intervals(
     repeating = loop_depth(ssa)
     has_loop = any(repeating)
     last_write = (
-        {reg: pc for pc, row in enumerate(ssa.writes) for reg in row} if terminal_captures else {}
+        {reg: pc for pc, row in enumerate(ssa.writes) for reg in row}
+        if terminal_captures or jit_closes
+        else {}
     )
     # A for loop gives its body a fresh lexical scope on every trip.
     # An initialization in the first block and a close immediately before
@@ -596,7 +599,10 @@ def closed_intervals(
         ends = _close_boundaries(cfg.code, closes, reg)
         if not ends:
             continue
-        terminal_tail = terminal_captures and sites[-1] > ends[-1]
+        # Only a UCLO known to release this exact slot justifies
+        # separating later assignments into a terminal JIT lifetime.
+        jit = jit_closes is not None and any(jit_closes.get(at, 0) & (1 << reg) for at in ends)
+        terminal_tail = (terminal_captures or jit) and sites[-1] > ends[-1]
         if len(names.scopes) + len(names.regs) + len(ends) > 145:
             continue
         groups: dict[int, tuple[int, set[Value]]] = {}
@@ -619,8 +625,19 @@ def closed_intervals(
                     if not incoming or not incoming[1]:
                         break
                     init_pc = ssa.lifetimes[incoming][0]
-                    if repeating[init_pc] or repeating[pc] or last_write.get(reg) != init_pc:
+                    if repeating[init_pc] or repeating[pc]:
                         break
+                    if last_write.get(reg) != init_pc:
+                        # A mutable terminal binding can be assigned after
+                        # capture in the same nonrepeating basic block.
+                        last = last_write.get(reg, -1)
+                        if not (
+                            jit
+                            and init_pc < pc < last
+                            and cfg.owner[init_pc] == cfg.owner[pc] == cfg.owner[last]
+                            and visible[last] & (1 << reg)
+                        ):
+                            break
                     end = len(cfg.code)
             else:
                 end = ends[at]
@@ -663,24 +680,32 @@ def closed_intervals(
                 or (
                     len(ssa.writes[start]) != 1
                     and not (
+                        jit
+                        and cfg.code[start].name == "LOADNIL"
+                        and not any(visible[start] & (1 << r) for r in ssa.writes[start])
+                    )
+                    and not (
                         cfg.code[start].name == "CALL"
                         and cfg.code[start].c == len(ssa.writes[start]) + 1
                         and cfg.code[start + 1].name == "TBC"
                     )
                 )
-                or cfg.code[start].semantic
-                not in (
-                    "GETTABLE",
-                    "GETTABUP",
-                    "GETUPVAL",
-                    "GETGLOBAL",
-                    "LOADK",
-                    "LOADBOOL",
-                    "MOVE",
-                    "NEWTABLE",
-                    "CALL",
-                    "VARARG",
-                    "CONCAT",
+                or (
+                    not (jit and cfg.code[start].name in ("CLOSURE", "LOADNIL"))
+                    and cfg.code[start].semantic
+                    not in (
+                        "GETTABLE",
+                        "GETTABUP",
+                        "GETUPVAL",
+                        "GETGLOBAL",
+                        "LOADK",
+                        "LOADBOOL",
+                        "MOVE",
+                        "NEWTABLE",
+                        "CALL",
+                        "VARARG",
+                        "CONCAT",
+                    )
                 )
             ):
                 break
@@ -705,6 +730,23 @@ def closed_intervals(
                 continue
             labels = set()
             for end, (start, values) in groups.items():
+                prior = start - 1
+                if (
+                    jit
+                    and prior >= 0
+                    and cfg.code[start].name == "CLOSURE"
+                    and cfg.code[prior].name == "LOADNIL"
+                    and cfg.owner[prior] == cfg.owner[start]
+                    and (before := ssa.writes[prior].get(reg)) is not None
+                    and before not in names.values
+                    and before not in merged
+                    and not ssa.uses.get(before)
+                    and not visible[prior] & (1 << reg)
+                ):
+                    # Preserve the nil reservation overwritten by the first
+                    # FNEW so it can share its binding with the closure.
+                    values.add(before)
+                    start = prior
                 label = names.allocate(f"captured_{reg}")
                 for value in values:
                     names.values[value] = label

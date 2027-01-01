@@ -44,6 +44,9 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 - [x] Exercise nonstandard string and table operations with explicit recording callbacks and compare the argument sequences.
 - [x] Recover upvalue assignment order from Lua 5.1 capture indices and separate earlier registers from later immutable call results.
 - [x] Preserve closure fields with already interned LuaJIT keys when a later fresh key confirms the constructor order.
+- [x] Split LuaJIT nil ranges across proven scope boundaries and recover nested local lifetimes at consecutive upvalue closes.
+- [x] Restore wide constructor keys from the original order of the key load, child allocation or closure, and field store.
+- [x] Recover parallel assignments to upvalue tables, conditional index reads and Boolean expressions with separate true and false exits.
 
 ## Completion criteria
 

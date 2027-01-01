@@ -265,6 +265,7 @@ class Lifter:
                         infer_loop_captures=infer_loop_captures
                         and (puc51 or variant == "normalized"),
                         terminal_captures=puc51,
+                        jit_closes=self.reset_slots if variant == "normalized" else None,
                     )
                 )
         self.repeat_resources: dict[int, str] = {}

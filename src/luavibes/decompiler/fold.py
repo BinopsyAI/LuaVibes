@@ -468,6 +468,10 @@ class Folder:
                     guard_transfers
                     and branch == pc + 1
                     and (
+                        self.jit is None
+                        or self.jit.jit_jump_bases.get(self.jit.native_pcs[pc - 1]) == reg
+                    )
+                    and (
                         (cfg.code[pc].name == "RETURN" and cfg.code[pc].b == 1)
                         or (cfg.code[pc].name == "JMP" and (cfg.code[pc].target or 0) > branch)
                     )
@@ -900,8 +904,18 @@ class Folder:
             op.name != "SETTABLE"
             or op.a != ref.reg
             or after >= len(self.ssa.writes)
-            or after in self.targets
-            or not self.reclaimed(ref.reg, after)
+            or (
+                after in self.targets
+                and not (
+                    self.jit is not None
+                    and store.rhs[0].kind == "literal"
+                    and store.lhs[0].kind == "field"
+                    and self.ssa.cfg.code[prev.pc].name == "GETUPVAL"
+                    and self.ssa.cfg.code[after].name == "GETUPVAL"
+                    and ref.reg in self.ssa.writes[after]
+                )
+            )
+            or not (self.reclaimed(ref.reg, after) or self.method_base(after) == ref.reg)
             or ref.reg in self.ssa.reads[after]
         ):
             return False
@@ -916,6 +930,16 @@ class Folder:
                 and "[" not in key.text
                 and (
                     ref.reg < op.c < op.rk_base
+                    or (
+                        self.jit is not None
+                        and prev.pc == op.pc - 1
+                        and self.ssa.cfg.code[prev.pc].name == "GETUPVAL"
+                        and right.kind == "reg"
+                        and right.pc == op.pc
+                        and 0 <= right.reg == op.c < ref.reg
+                        and right.text not in self.captured
+                        and "[" not in right.text
+                    )
                     or (
                         not self.jit
                         and (
@@ -2423,6 +2447,39 @@ class Folder:
         missing = self.legacy_order is not None and store.pc in self.legacy_order.stores
         if store.start == store.pc:
             return store.rhs[0].kind == "reg" and (missing or self._embedded_record(init, store))
+        # Wide string keys use KSTR and TSETV in place of TSETS. An
+        # adjacent table or closure precedes a newly interned key in a
+        # constructor. A direct assignment materializes that key first.
+        if store.start + 1 < store.pc and store.lhs[0].kind == "index":
+            ssa = self.ssa
+            cfg = ssa.cfg
+            value = cfg.code[store.start]
+            key, op = cfg.code[store.pc - 1 : store.pc + 1]
+            native = self.jit.native_pcs
+            if (
+                op.name == "SETTABLE"
+                and store.lhs[0].args[1].kind == "literal"
+                and (
+                    (store.rhs[0].kind == "table" and value.pc in self.jit.templates)
+                    or (store.rhs[0].kind == "function" and value.name == "CLOSURE")
+                )
+                and key.name == "LOADK"
+                and op.c == value.a == op.a + 1
+                and op.b == key.a == op.a + 2
+                and cfg.owner[init.pc] == cfg.owner[value.pc] == cfg.owner[op.pc]
+                and native[value.pc] + 1 == native[key.pc] == native[op.pc] - 1
+                and all(pc in cfg.bindings for pc in range(value.pc + 1, key.pc))
+                and all(reg < op.a for reg in cfg.effects[value.pc].reads)
+                and self.jit.jit_gc_slots.get(native[key.pc], -1) > 255
+                and (value_def := ssa.writes[value.pc].get(op.c)) is not None
+                and (key_def := ssa.writes[key.pc].get(op.b)) is not None
+                and ssa.reads[op.pc].get(op.c) == value_def
+                and ssa.reads[op.pc].get(op.b) == key_def
+                and ssa.uses.get(value_def) == [op.pc]
+                and ssa.uses.get(key_def) == [op.pc]
+                and self._constant_order(replace(store, last=value.pc), key.pc) == "value"
+            ):
+                return True
         # In a constructor, the parser first evaluates the value, then
         # interns the field name. A later assignment interns its key first.
         order = self._field_order(replace(store, last=store.pc - 1), store)
