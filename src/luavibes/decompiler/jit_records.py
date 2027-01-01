@@ -25,6 +25,9 @@ def mark_record_prefixes(folder: Folder) -> None:
     jit = folder.jit
     assert jit is not None
     retained = any(folder.reserved_keys.values())
+    if not retained and not jit.lines:
+        for start in jit.jit_tables:
+            _published_children(folder, start)
     for start in sorted(jit.templates):
         # A retained nil name demonstrates that this writer records
         # reservations. Do not infer additional ones on a neighboring
@@ -32,6 +35,128 @@ def mark_record_prefixes(folder: Folder) -> None:
         if retained and not folder.reserved_keys.get(start):
             continue
         _record_prefix(folder, start)
+
+
+def _published_children(folder: Folder, start: int) -> None:
+    """Recognize adjacent private child records of an indexed publication."""
+    jit = folder.jit
+    assert jit is not None
+    ssa = folder.ssa
+    cfg = ssa.cfg
+    code = cfg.code
+    base = code[start].a
+    hint = jit.jit_tables[start]
+    template = start in jit.templates
+    if hint.capacity or (template and jit.templates[start]) or not start or not base:
+        return
+    address = code[start - 1]
+    owner = ssa.writes[start].get(base)
+    uses = ssa.uses.get(owner, []) if owner is not None else []
+    if len(uses) < 2:
+        return
+    put = code[uses[-1]]
+    if (
+        address.name != "GETTABLE"
+        or address.a != base - 1
+        or address.b >= address.a
+        or address.c < address.rk_base
+        or put.name != "SETTABLE"
+        or put.a != address.a
+        or put.c != base
+        or put.b >= address.a
+        or cfg.owner[address.pc] != cfg.owner[put.pc]
+        or jit.native_pcs[address.pc] + put.pc - address.pc != jit.native_pcs[put.pc]
+        or (receiver := ssa.writes[address.pc].get(address.a)) is None
+        or ssa.reads[put.pc].get(address.a) != receiver
+        or ssa.uses.get(receiver) != [put.pc]
+        or owner in folder.local_starts
+        or receiver in folder.local_starts
+        or any(r in folder.first_capture for r in (address.a, base, base + 1))
+    ):
+        return
+    following = put.pc + 1
+    if following >= len(code) or (
+        code[following].name != "RETURN"
+        and (
+            cfg.owner[following] != cfg.owner[put.pc]
+            or address.a not in ssa.writes[following]
+            or address.a in ssa.reads[following]
+        )
+    ):
+        # A source local can have no further reads but still reserve its
+        # slot. Reclaiming the receiver also ends both table lifetimes.
+        return
+    if not template:
+        # Each keyed field counts toward the TNEW hash hint. Require
+        # the smallest count that yields these bits so no suffix can
+        # be an unrelated write after a smaller constructor.
+        if not hint.hash_bits:
+            return
+        minimum = 1 if hint.hash_bits == 1 else (1 << (hint.hash_bits - 1)) + 1
+        if len(uses) - 1 != minimum:
+            return
+
+    fields: list[int] = []
+    stores = uses[:-1]
+    names: set[bytes] = set()
+    child = start + 1
+    for pc in stores:
+        field = code[pc]
+        if (
+            child + 1 >= pc
+            or field.name != "SETTABLE"
+            or (field.a, field.c) != (base, base + 1)
+            or ssa.reads[pc].get(base) != owner
+            or jit.templates.get(child) != []
+            or (value := ssa.writes[child].get(base + 1)) is None
+            or ssa.reads[pc].get(base + 1) != value
+            or value in folder.local_starts
+            or ssa.uses.get(value) != list(range(child + 1, pc + 1))
+        ):
+            return
+        if field.b >= field.rk_base:
+            key = jit.constants[field.b - field.rk_base]
+            if (
+                not template
+                or not isinstance(key, bytes)
+                or key in names
+                or folder._constant_order(Statement("assign", child, last=pc - 1), pc) != "value"
+            ):
+                return
+            if not names and not (
+                jit.native_pcs[child] <= hint.previous_object_pc < jit.native_pcs[pc]
+                and hint.next_object_pc == jit.native_pcs[pc]
+            ):
+                return
+            names.add(key)
+        elif field.b >= address.a:
+            return
+
+        child_names: set[bytes] = set()
+        child_hint = jit.jit_tables[child]
+        if child_hint.capacity or child_hint.previous_object_pc >= jit.native_pcs[child]:
+            return
+        for write in code[child + 1 : pc]:
+            if (
+                write.name != "SETTABLE"
+                or write.a != base + 1
+                or write.b < write.rk_base
+                or write.c >= address.a
+                or ssa.reads[write.pc].get(base + 1) != value
+                or not isinstance(key := jit.constants[write.b - write.rk_base], bytes)
+                or key in child_names
+            ):
+                return
+            child_names.add(key)
+            fields.append(write.pc)
+        fields.append(pc)
+        child = pc + 1
+    if child == put.pc and (not template or names):
+        folder.record_fields.update(fields)
+        if names and len(names) != len(stores):
+            # Computed and named fields can address the same key. The
+            # folder may keep both because every write stays in order.
+            folder.mixed_child_fields.update(stores)
 
 
 def _array_with_children(folder: Folder, start: int) -> None:

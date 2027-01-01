@@ -236,6 +236,7 @@ class Folder:
         self._recursive_inputs: Counter[tuple[Value, int]] | None = None
         self.private_arguments = private_arguments(jit, ssa, self._private_fill) if jit else set()
         self.record_fields: set[int] = set()
+        self.mixed_child_fields: set[int] = set()
 
     def _recursive_uses(self) -> Counter[tuple[Value, int]]:
         """Identify phi edges feeding only a closure's self-reference."""
@@ -830,6 +831,48 @@ class Folder:
             return base > reg
         return min(self.ssa.writes[pc], default=reg) > reg
 
+    def _returned_logical_update(self, prev: Statement, ref: Expr, end: int) -> bool:
+        """Recognize a guarded write below the fallback's evaluation window."""
+        if not self.paired_tests or not 0 <= prev.start < prev.last - 1 or prev.last + 1 != end:
+            return False
+        value = prev.rhs[0]
+        if value.kind != "bin" or value.text not in ("and", "or"):
+            return False
+        left = value.args[0]
+        reg = ref.reg
+        if (left.kind, left.reg, left.text, left.pc) != ("reg", reg, ref.text, prev.start):
+            return False
+
+        ssa = self.ssa
+        cfg = ssa.cfg
+        test, jump = cfg.code[prev.start : prev.start + 2]
+        write = cfg.code[prev.last]
+        if (
+            (test.name, test.a, test.c) != ("TEST", reg, int(value.text == "or"))
+            or (jump.name, jump.target) != ("JMP", end)
+            or write.a != reg
+        ):
+            return False
+        # The alternative evaluates above the destination and then copies
+        # down. LuaJIT can also write its CAT result directly into the local.
+        if self.jit:
+            base = self.jit.jit_jump_bases.get(self.jit.native_pcs[jump.pc], 0)
+            if not reg < base <= write.b or write.name not in ("MOVE", "CONCAT"):
+                return False
+        elif write.name != "MOVE" or write.b <= reg:
+            return False
+
+        old = ssa.reads[test.pc].get(reg)
+        new = ssa.writes[write.pc].get(reg)
+        phi = ssa.phis.get(end, {}).get(reg)
+        return (
+            old is not None
+            and new is not None
+            and phi is not None
+            and phi.incoming == {cfg.owner[jump.pc]: old, cfg.owner[write.pc]: new}
+            and ssa.reads[end].get(reg) == phi.value
+        )
+
     def returned_local(self, prev: Statement, ret: Statement) -> bool:
         """Identify a real binding used by a one-result return."""
         if (
@@ -852,6 +895,8 @@ class Folder:
         # free slot, not a slot below it.
         if ret.pc == len(code) - 2 and self.final_slots is not None:
             return 0 <= reg < self.final_slots
+        if self._returned_logical_update(prev, ret.rhs[0], ret.pc):
+            return True
         if 0 <= prev.start < prev.last - 2 and prev.last == ret.pc - 1:
             # A Boolean loaded below a still-live operand must assign
             # to a local. A fresh returned expression uses a higher slot.
@@ -2999,6 +3044,12 @@ class Folder:
                     not repeated_name
                     and not self._hash_record(prev, s)
                     and not (
+                        s.pc in self.mixed_child_fields
+                        and s.rhs[0].kind == "table"
+                        and prev.last + 1 == s.start
+                        and all(field.kind == "pair" and field.pc > prev.pc for field in table.args)
+                    )
+                    and not (
                         (
                             keys == {None}
                             or (
@@ -4463,8 +4514,20 @@ class Folder:
             or (not modern and code[receiver.pc].name not in ("GETUPVAL", "GETGLOBAL", "GETTABLE"))
         ):
             return 0
+        # A TSETB byte key adds no GC constant or extra evaluation.
+        # A TSETS string key still needs the pool-order check below.
+        byte_key = (
+            self.jit is not None
+            and key is not None
+            and key.kind == "literal"
+            and op.b >= op.rk_base
+            and type(byte_index := self.jit.constants[op.b - op.rk_base]) is int
+            and 0 <= byte_index <= 255
+            and key.text == str(byte_index)
+            and self.jit.native_pcs[store.pc] not in self.jit.jit_gc_slots
+        )
         if key is not None and (
-            key.kind != "literal" or (self.jit and not key.text.startswith('"'))
+            key.kind != "literal" or (self.jit and not (key.text.startswith('"') or byte_key))
         ):
             if (
                 key.kind != "reg"

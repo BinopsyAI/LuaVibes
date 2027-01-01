@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import replace
 
+from ..analysis import Value
 from ..opcodes.tables import BINARY, COMPARE, MM, UNARY
 from .assignments import assignments
 from .ast import Expr, Statement, invert, truth
@@ -2999,10 +3000,90 @@ def _jit_record(folder: Folder, out: list[Statement], store: Statement) -> bool:
     return True
 
 
+def _jit_template_array(
+    folder: Folder, init: Statement, owner: Value, additions: list[Expr]
+) -> Expr | None:
+    """Complete a dense, private TDUP array with folded runtime elements."""
+    jit = folder.jit
+    assert jit is not None
+    start, reg = init.pc, init.lhs[0].reg
+    hint = jit.jit_tables[start]
+    table = init.rhs[0]
+    width = hint.capacity - 1
+    constants = jit.templates[start]
+    if (
+        not constants
+        or not 1 <= width <= 255
+        or len(table.args) != width
+        or any(f.kind == "pair" or f.expand for f in table.args)
+        or not any(f.args[-1].kind == "bin" and f.args[-1].text in ("and", "or") for f in additions)
+    ):
+        return None
+
+    static: set[int] = set()
+    for key, literal in constants:
+        if type(key) is not int or not 1 <= key <= width or literal is None:
+            return None
+        static.add(key)
+    fields = list(table.args)
+    hole = Expr("literal", "nil", pc=start)
+    remaining = {field.pc: field for field in additions}
+    native = jit.native_pcs
+    ssa = folder.ssa
+    prior = 0
+    boundary = native[start]
+    first_constant = min(static)
+    first = init.last + 1
+    for pc in ssa.uses[owner][:-1]:
+        op = ssa.cfg.code[pc]
+        if (
+            op.name != "SETTABLE"
+            or (op.a, op.c) != (reg, reg + 1)
+            or op.b < op.rk_base
+            or native[pc] in jit.jit_gc_slots
+            or type(slot := jit.constants[op.b - op.rk_base]) is not int
+            or not prior < slot <= 255
+            or slot in static
+        ):
+            return None
+        prior = slot
+        if slot < first_constant:
+            boundary = native[pc]
+        if pc <= init.last:
+            if (pc, reg) not in folder.consumed or slot > width:
+                return None
+            continue
+        field = remaining.pop(pc, None)
+        if field is None or slot > len(fields) + 1:
+            return None
+        value = field.args[-1]
+        if any(node.reg >= reg for node in value.walk()):
+            return None
+        value = replace(value, span=(first, pc))
+        first = pc + 1
+        if slot <= len(fields):
+            if fields[slot - 1] != hole:
+                return None
+            fields[slot - 1] = value
+        else:
+            fields.append(value)
+    # The first non-nil constant must introduce the template at this
+    # point in the pool. A leading erased nil or a literal keyed field
+    # may otherwise account for an earlier template allocation.
+    if (
+        remaining
+        or hole in fields
+        or hint.previous_object_pc > boundary
+        or 0 <= hint.next_object_pc <= boundary
+    ):
+        return None
+    return replace(table, args=tuple(fields))
+
+
 def _jit_array(
     folder: Folder, out: list[Statement], store: Statement, base: Expr, slot: int
 ) -> bool:
-    """Rejoin a dense TNEW array after resolving its field expressions."""
+    """Rejoin a dense LuaJIT array after resolving its field expressions."""
     jit, ssa = folder.jit, folder.ssa
     owner = ssa.reads[store.pc].get(base.reg)
     if (
@@ -3014,15 +3095,23 @@ def _jit_array(
         return False
     start = ssa.lifetimes[owner][0]
     hint = jit.jit_tables.get(start)
-    # TNEW reserves at least three array slots, including index zero.
+    template = start in jit.templates
+    uses = ssa.uses[owner]
+    # TNEW has an explicit capacity. TDUP only records the array
+    # through its last non-nil constant. Require the first and only
+    # escape to be the immediately following single-value return.
     if (
         not hint
         or hint.hash_bits
-        or start in jit.templates
-        or hint.capacity != max(3, slot + 1)
         or ssa.writes[start].get(base.reg) != owner
+        or (template and uses[-2:] != [store.pc, store.pc + 1])
+        or (not template and hint.capacity != max(3, slot + 1))
     ):
         return False
+    if template:
+        ret = ssa.cfg.code[store.pc + 1]
+        if (ret.name, ret.a, ret.b) != ("RETURN", base.reg, 2):
+            return False
     # A slot can hold a child record and then an unrelated captured
     # local. Keeping the record as a separate local shifts every later
     # capture. Require the original consecutive array writes, all with
@@ -3050,23 +3139,25 @@ def _jit_array(
     additions = folder._list_fields(pending, base, owner)
     if not additions:
         return False
-    table = init.rhs[0]
-    fields = (*table.args, *additions)
-    if (
-        len(fields) != slot
-        or any(f.kind == "pair" and _key(f) != str(index) for index, f in enumerate(fields, 1))
-        or any(v.reg == base.reg for field in fields for v in field.walk())
-    ):
-        return False
     stores = {f.pc for f in additions}
-    if any(
-        pc <= store.pc
-        and pc not in stores
-        and not (pc <= init.last and (pc, base.reg) in folder.consumed)
-        for pc in ssa.uses[owner]
-    ):
-        return False
-    result = positional(replace(table, args=fields), capacity=hint.capacity)
+    if template:
+        result = _jit_template_array(folder, init, owner, additions)
+    else:
+        table = init.rhs[0]
+        fields = (*table.args, *additions)
+        if (
+            len(fields) != slot
+            or any(f.kind == "pair" and _key(f) != str(index) for index, f in enumerate(fields, 1))
+            or any(v.reg == base.reg for field in fields for v in field.walk())
+            or any(
+                pc <= store.pc
+                and pc not in stores
+                and not (pc <= init.last and (pc, base.reg) in folder.consumed)
+                for pc in uses
+            )
+        ):
+            return False
+        result = positional(replace(table, args=fields), capacity=hint.capacity)
     if result is None:
         return False
     folder.consumed.update((pc, base.reg) for pc in stores)
