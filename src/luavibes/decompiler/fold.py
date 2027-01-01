@@ -374,11 +374,25 @@ class Folder:
             read, test = code[after : after + 2]
             if read.a != op.a:
                 return False
+            if (
+                read.name == "LOADK"
+                and after + 3 < len(code)
+                and all(
+                    (code[after + n].name, code[after + n].a) == ("LOADK", op.a + n) for n in (1, 2)
+                )
+                and (code[after + 3].name, code[after + 3].a) == ("FORPREP", op.a)
+                and self.ssa.cfg.owner[after] == self.ssa.cfg.owner[after + 3]
+            ):
+                return True
+            if read.name == "GETGLOBAL":
+                # A fresh GGET at the same level proves the scratch
+                # register was released by the upvalue store.
+                return True
             if read.name == "NEWTABLE":
                 return test.name == "SETUPVAL" and test.a == op.a and test.b != op.b
             if read.name != "GETUPVAL":
                 return False
-            if read.b == op.b and test.name == "TEST" and test.a == op.a:
+            if test.name == "TEST" and test.a == op.a:
                 return True
             # Another upvalue can be the table for an immediately
             # following store. Its address must be used only once.
@@ -402,6 +416,42 @@ class Folder:
         # LuaJIT resolves the global name at the store. A following
         # expression starting in the same slot rules out a live local.
         after = store.pc + 1
+        if (
+            self.paired_tests
+            and not self.jit
+            and op.name == "SETUPVAL"
+            and prev.rhs[0].kind == "table"
+            and len(prev.rhs[0].args) == 1
+            and prev.rhs[0].args[0].expand
+            and code[prev.last].name == "SETLIST"
+            and code[prev.last].a == target.reg
+            and after < len(code)
+            and (join := code[after].target if code[after].name == "JMP" else after) is not None
+            and after <= join < len(code)
+            and join in self.targets
+            and code[join].name == "GETGLOBAL"
+            and code[join].a == op.a
+            and self.ssa.cfg.owner[prev.start] == self.ssa.cfg.owner[store.pc]
+            and join in self.ssa.cfg.blocks
+            and op.a not in self.ssa.cfg.blocks[join].live_in
+        ):
+            return True
+        if (
+            op.name == "SETUPVAL"
+            and self.paired_tests
+            and not self.jit
+            and after + 2 < len(code)
+            and after in self.targets
+            and prev.rhs[0].kind in ("call", "method")
+            and self.ssa.cfg.owner[prev.pc] == self.ssa.cfg.owner[store.pc]
+            and (code[prev.pc].name, code[prev.pc].a, code[prev.pc].c) == ("CALL", target.reg, 2)
+            and (code[after].name, code[after].a, code[after].b) == ("GETUPVAL", op.a, op.b)
+            and (code[after + 1].name, code[after + 1].a) == ("TEST", op.a)
+            and code[after + 2].name == "JMP"
+        ):
+            # A loop head has another predecessor. It reloads the
+            # upvalue before the test, without reading the previous call.
+            return True
         if after >= len(code) or after in self.targets:
             return False
         if (
@@ -2353,7 +2403,24 @@ class Folder:
                     not repeated_name
                     and not self._hash_record(prev, s)
                     and not (
-                        keys == {None}
+                        (
+                            keys == {None}
+                            or (
+                                self.paired_tests
+                                and not self.jit
+                                and (
+                                    (base.kind == "field" and None in keys)
+                                    # After a named store, require a key
+                                    # that is still in a local slot. A
+                                    # second computed call can have effects.
+                                    or (
+                                        base.kind == "index"
+                                        and key is None
+                                        and base.args[1].kind == "reg"
+                                    )
+                                )
+                            )
+                        )
                         and (key is None or (not self.jit and base.kind == "field"))
                         and not self.list_sizes[prev.pc]
                         and self._computed_record(prev, s)
@@ -2663,6 +2730,16 @@ class Folder:
         # A dynamic key cannot be hoisted into a template. Each write
         # must stay in order, even if two lookups return the same key.
         first = table.args[0]
+        if (
+            self.paired_tests
+            and not self.jit
+            and len(table.args) < _record_minimum(alloc)
+            and first.kind == "pair"
+            and first.pc > init.pc
+        ):
+            # A non-list constructor can mix computed and fixed keys.
+            # Preserve the entire store sequence even if keys coincide.
+            return True
         return (
             first.kind == "pair"
             and not first.text
@@ -3130,6 +3207,42 @@ class Folder:
             before == reg + 1 and any(reg in row for row in self.ssa.writes[arm.start : incoming])
         )
 
+    def _threaded_literal_choice(self, arm: Statement, else_start: int) -> bool:
+        """The expression joins at the enclosing arm's jump over its else."""
+        jit = self.jit
+        assert jit is not None
+        cfg = self.ssa.cfg
+        code = cfg.code
+        yes, no = arm.body[0], arm.other[0]
+        dst = yes.lhs[0].reg
+        skip, separator = yes.last + 1, else_start - 1
+        if (
+            not 0 <= arm.last < skip < separator < len(code)
+            or not (
+                arm.last + 1 == yes.start == yes.pc == yes.last
+                and skip + 1 == no.start == no.pc == no.last == separator - 1
+            )
+            or (code[yes.pc].name, code[yes.pc].a) != ("LOADK", dst)
+            or (code[no.pc].name, code[no.pc].a) != ("LOADK", dst)
+            or code[arm.last].target != no.pc
+            or code[skip].target != separator
+            or (after_else := code[separator].target) is None
+            or after_else <= else_start
+            or cfg.owner[separator] != separator
+            or set(cfg.blocks[separator].predecessors) != {cfg.owner[skip], cfg.owner[no.pc]}
+        ):
+            return False
+        # LuaJIT threads a statement's if/else skip through the enclosing
+        # arm's jump. An expression's earlier JMP still enters that jump.
+        # Its frame contains the result, even if that slot goes out of scope
+        # when the arm exits.
+        bases = jit.jit_jump_bases
+        inside = bases.get(jit.native_pcs[skip])
+        outside = bases.get(jit.native_pcs[separator])
+        return (
+            inside is not None and outside is not None and 0 <= dst < inside and outside <= inside
+        )
+
     def _upvalue_field_value(self, tmp: Statement, store: Statement) -> Expr | None:
         """Recover a private RHS when the upvalue-field key was interned first."""
         if store.kind != "assign" or len(store.lhs) != 1 or len(store.rhs) != 1 or store.pc < 0:
@@ -3152,14 +3265,15 @@ class Folder:
         # SETTABUP reads the upvalue after evaluation of the RHS.
         return self.inline_temporary(tmp, store, value)
 
-    def guarded_calls(self, items: list[Statement]) -> None:
-        """Retry calls after their short-circuit arguments have been structured."""
+    def guarded_calls(self, items: list[Statement], *, else_start: int | None = None) -> None:
+        """Recover short-circuit expressions in structured statement lists."""
         if self.stack_version or self.delayed_method:
             return
         output: list[Statement] = []
         for stmt in items:
             if stmt.body:
-                self.guarded_calls(stmt.body)
+                before_else = stmt.other[0].start if stmt.kind == "if" and stmt.other else None
+                self.guarded_calls(stmt.body, else_start=before_else)
             if stmt.other:
                 self.guarded_calls(stmt.other)
             if (
@@ -3225,14 +3339,19 @@ class Folder:
             elif self.register_windows and output and self._conditional_store(output[-1], stmt):
                 output.pop()
             output.append(stmt)
-        # The last alternative of an elseif chain has no following
-        # consumer in its arm. Its own jumps still prove the same fresh
-        # result slot. Resolve that choice before visiting the parent.
+        # The last choice in an arm has no following consumer. A fresh
+        # result slot or a jump into the enclosing arm's skip can prove
+        # that the two writes came from a single expression.
         if (
             self.jit
             and output
             and (choice := self._literal_argument(output[-1]))
-            and self._choice_slot(output[-1])
+            and (
+                self._choice_slot(output[-1])
+                or (
+                    else_start is not None and self._threaded_literal_choice(output[-1], else_start)
+                )
+            )
         ):
             output[-1] = choice
         items[:] = output

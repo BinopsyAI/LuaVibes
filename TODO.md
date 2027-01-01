@@ -56,6 +56,9 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 - [x] Retain a saved Lua 5.1 call result across lower-register comparisons and recognize adjacent short-circuit elements of returned arrays.
 - [x] Write a completed LuaJIT table or comparison directly into its global when the following lookup reclaims the same slot.
 - [x] Replay assisted inputs without implicit substitutes and test explicit tables and callbacks, including registration arguments.
+- [x] Restore open list assignments, conditional arithmetic indices and recursive locals in a branch, with coverage for aliases and later slot reuse.
+- [x] Preserve the order of mixed computed and named hash fields, and keep effectful key computations separate when the original mapping requires it.
+- [x] Distinguish LuaJIT literal choices from statement branches by following the jump that skips the enclosing alternative.
 
 ## Completion criteria
 

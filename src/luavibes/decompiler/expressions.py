@@ -462,6 +462,105 @@ def _parallel_upvalues(folder: Folder, out: list[Statement], stmt: Statement) ->
     del out[-count:]
 
 
+def _indexed_arithmetic_store(folder: Folder, out: list[Statement], store: Statement) -> None:
+    """Rejoin an in-place arithmetic window whose right lookup uses a lazy key."""
+    if (
+        not folder.paired_tests
+        or folder.jit
+        or store.kind != "assign"
+        or store.local
+        or len(store.lhs) != 1
+        or len(store.rhs) != 1
+        or store.lhs[0].kind != "field"
+        or store.pc < 3
+        or store.last != store.pc
+    ):
+        return
+    ssa = folder.ssa
+    code = ssa.cfg.code
+    lookup, arithmetic, put = code[store.pc - 2 : store.pc + 1]
+    base = store.lhs[0].args[0]
+    if (
+        put.name != "SETTABLE"
+        or put.b < put.rk_base
+        or base.kind != "reg"
+        or base.pc != put.pc
+        or not 0 <= base.reg == put.a < put.c
+        or "[" in base.text
+        or lookup.name != "GETTABLE"
+        or not 0 <= lookup.b < put.c
+        or lookup.a != lookup.c
+        or (arithmetic.a, arithmetic.b, arithmetic.c) != (put.c, put.c, lookup.a)
+        or lookup.a != put.c + 1
+        or lookup.a not in ssa.phis.get(lookup.pc, {})
+        or arithmetic.pc in folder.targets
+        or put.pc in folder.targets
+    ):
+        return
+
+    expr = store.rhs[0]
+    pending = len(out)
+    start = store.start
+    if expr.kind == "reg":
+        # A captured receiver can cause the first pass to keep the
+        # arithmetic result separate from the final store.
+        if (
+            (expr.reg, expr.pc) != (put.c, put.pc)
+            or not out
+            or not _binding(out[-1])
+            or not _private_value(folder, out[-1], expr, start)
+        ):
+            return
+        result = out[-1]
+        if result.pc != arithmetic.pc or result.last != arithmetic.pc:
+            return
+        expr, start = result.rhs[0], result.start
+        pending -= 1
+    if expr.kind != "bin" or expr.text != BINARY.get(arithmetic.semantic):
+        return
+    left, right = expr.args
+    if right.kind != "index":
+        return
+    table, key = right.args
+    if table.kind != "reg" or (table.reg, table.pc) != (lookup.b, lookup.pc) or "[" in table.text:
+        return
+
+    if start == lookup.pc:
+        if pending < 2 or not (_binding(out[pending - 2]) and _binding(out[pending - 1])):
+            return
+        saved, choice = out[pending - 2 : pending]
+        if (
+            not 0 <= saved.start == saved.pc == saved.last == choice.start - 1
+            or (left.reg, left.pc) != (arithmetic.b, arithmetic.pc)
+            or (key.reg, key.pc) != (lookup.c, lookup.pc)
+            or not _private_value(folder, saved, left, choice.start)
+            or not _private_value(folder, choice, key, lookup.pc)
+        ):
+            return
+        left, key = _single_value(saved), _single_value(choice)
+        start, pending = saved.start, pending - 2
+    elif key.span != (start + 1, lookup.pc - 1):
+        return
+
+    read = code[start]
+    if (
+        (read.name, read.a, read.b, read.c) != ("GETTABLE", put.c, put.a, put.b)
+        or left.kind != "field"
+        or (left.text, left.pc) != (store.lhs[0].text, start)
+        or (receiver := left.args[0]).kind != "reg"
+        or (receiver.text, receiver.reg, receiver.pc) != (base.text, base.reg, start)
+        or key.kind != "bin"
+        or key.text not in ("and", "or")
+    ):
+        return
+    # PUC 5.1 reads a plain local index receiver at GETTABLE and a
+    # plain local destination at SETTABLE, even when a closure can
+    # change them. Only the first GETTABLE snapshots a value.
+    store.rhs = (replace(expr, args=(left, replace(right, args=(table, key)))),)
+    store.start = start
+    del out[pending:]
+
+
 def _logical_index_store(folder: Folder, out: list[Statement], stmt: Statement) -> None:
     """Restore a dynamic read between two preloaded LuaJIT upvalue tables."""
     if (
@@ -768,6 +867,89 @@ def _delayed_list(folder: Folder, out: list[Statement], stmt: Statement) -> None
     del out[first:]
 
 
+def _delayed_open_list(folder: Folder, out: list[Statement], stmt: Statement) -> None:
+    """Recover an open constructor after expression recovery has joined its arguments."""
+    if not _binding(stmt) or folder.jit or stmt.rhs[0].kind != "table":
+        return
+    table = stmt.rhs[0]
+    start = table.pc
+    if start < 0 or len(table.args) != 1 or folder.delayed_tables.get(start) != (start,):
+        return
+    ssa = folder.ssa
+    code = ssa.cfg.code
+    alloc, fill = code[start], code[stmt.pc]
+    reg = stmt.lhs[0].reg
+    tail = table.args[0]
+    if (
+        alloc.version != "5.1"
+        or (alloc.name, alloc.a, alloc.b, alloc.c) != ("NEWTABLE", reg, 0, 0)
+        or (fill.name, fill.a, fill.b, fill.c) != ("SETLIST", reg, 0, 1)
+        or tail.kind != "call"
+        or not tail.expand
+        or tail.pc + 1 != fill.pc
+        or (code[tail.pc].name, code[tail.pc].a, code[tail.pc].c) != ("CALL", reg + 1, 0)
+        or not start < stmt.start <= tail.pc
+        or not folder._private_fill(start, fill.pc, reg)
+    ):
+        return
+    owner = ssa.writes[start].get(reg)
+    if (
+        owner is None
+        or ssa.reads[fill.pc].get(reg) != owner
+        or any(pc < fill.pc for pc in ssa.uses[owner])
+    ):
+        return
+
+    first = len(out)
+    while first and out[first - 1].start > start:
+        first -= 1
+    pending = out[first:]
+    call = replace(stmt, kind="call", lhs=(), rhs=(tail,), pc=tail.pc, last=tail.pc)
+    _operands(folder, pending, call, minimum=reg + 1)
+    if pending or call.start != start + 1:
+        return
+    folder.consumed.add((fill.pc, reg))
+    del folder.delayed_tables[start]
+    stmt.start = stmt.pc = start
+    stmt.rhs = (replace(table, args=(replace(call.rhs[0], span=(call.start, fill.pc)),)),)
+    del out[first:]
+
+
+def _open_list_upvalue(folder: Folder, init: Statement, store: Statement, ref: Expr) -> Expr | None:
+    """Use Lua 5.1's capture order and register reuse to recognize a direct store."""
+    if (
+        folder.jit
+        or init.rhs[0].kind != "table"
+        or len(init.rhs[0].args) != 1
+        or not init.rhs[0].args[0].expand
+        or init.pc != init.rhs[0].pc
+        or not _private_value(folder, init, ref, store.pc)
+    ):
+        return None
+    ssa = folder.ssa
+    code = ssa.cfg.code
+    op = code[store.pc]
+    fill = code[init.last]
+    if (
+        op.version != "5.1"
+        or op.name != "SETUPVAL"
+        or (fill.name, fill.a, fill.b, fill.c) != ("SETLIST", ref.reg, 0, 1)
+    ):
+        return None
+    earlier = {uv for effect in ssa.cfg.effects[: init.start] for uv in effect.upvalues}
+    if op.b not in earlier and any(
+        uv < op.b and uv not in earlier
+        for effect in ssa.cfg.effects[init.start : store.pc]
+        for uv in effect.upvalues
+    ):
+        # A local constructor can introduce a capture before the parser
+        # resolves the destination of a later assignment.
+        return None
+    if not folder._direct_name_write(init, store, ref):
+        return None
+    return folder.inline_temporary(init, store, ref)
+
+
 def _allocation(folder: Folder, out: list[Statement], base: Expr, pc: int) -> int | None:
     """Locate a fresh table separated from this store only by private values."""
     if base.kind != "reg" or base.reg < 0 or folder.observed(base, pc):
@@ -954,6 +1136,56 @@ def _indexed_assignment(folder: Folder, out: list[Statement], store: Statement) 
     store.lhs = (replace(store.lhs[0], args=(base, _single_value(lookup))),)
     store.start, store.rhs = lookup.start, (_single_value(result),)
     del out[-2:]
+
+
+def _saved_index_receiver(folder: Folder, out: list[Statement], store: Statement) -> None:
+    """Rejoin a saved field address after a guarded argument becomes a method call."""
+    if (
+        not folder.jit
+        or not out
+        or store.kind != "assign"
+        or len(store.lhs) != 1
+        or store.lhs[0].kind != "index"
+        or len(store.rhs) != 1
+        or store.rhs[0].kind not in ("call", "method")
+        or not _binding(out[-1])
+    ):
+        return
+    left = store.lhs[0]
+    base, key = left.args
+    address = out[-1]
+    method = store.rhs[0]
+    ssa = folder.ssa
+    code = ssa.cfg.code
+    after = store.pc + 1
+    if (
+        address.rhs[0].kind not in ("field", "index")
+        or not 0 <= address.start == address.pc == address.last
+        or code[address.pc].name != "GETTABLE"
+        or code[address.pc].a != base.reg
+        or key.kind != "reg"
+        or not 0 <= key.reg < base.reg
+        or key.text in folder.captured
+        or "[" in key.text
+        or key.pc != store.pc
+        or base.pc != store.pc
+        or not address.last < store.start <= method.pc == store.pc - 1
+        or (call := code[method.pc]).name != "CALL"
+        or call.a != base.reg + 1
+        or call.c != 2
+        or (op := code[store.pc]).name != "SETTABLE"
+        or (op.a, op.b, op.c) != (base.reg, key.reg, call.a)
+        or after >= len(code)
+        or after in folder.targets
+        or code[after].name != "GETGLOBAL"
+        or code[after].a != base.reg
+        or not _private_value(folder, address, base, store.start)
+        or (version := ssa.reads[store.pc].get(call.a)) is None
+        or ssa.uses.get(version) != [store.pc]
+    ):
+        return
+    store.lhs = (replace(left, args=(_single_value(address), key)),)
+    store.start = out.pop().start
 
 
 def _method_field_store(folder: Folder, out: list[Statement], store: Statement) -> None:
@@ -1700,6 +1932,8 @@ def recover_values(folder: Folder, items: list[Statement], helper: str | None) -
                     # completed an expression feeding a name write.
                     prev, ref = out[-1], stmt.rhs[0]
                     joined_value = _jit_global_value(folder, prev, stmt)
+                    if joined_value is None:
+                        joined_value = _open_list_upvalue(folder, prev, stmt, ref)
                     if (
                         joined_value is None
                         and prev.rhs[0].kind in ("bin", "call", "method", "concat")
@@ -1710,6 +1944,7 @@ def recover_values(folder: Folder, items: list[Statement], helper: str | None) -
                         stmt.start = out.pop().start
                         stmt.rhs = (joined_value,)
                 _parallel_upvalues(folder, out, stmt)
+                _indexed_arithmetic_store(folder, out, stmt)
                 _logical_index_store(folder, out, stmt)
                 _upvalue_key(folder, out, stmt)
                 _tested_comparison(folder, out, stmt)
@@ -1750,6 +1985,7 @@ def recover_values(folder: Folder, items: list[Statement], helper: str | None) -
                 _upvalue_key_store(folder, out, stmt)
                 _upvalue_store_guard(folder, out, stmt)
                 _indexed_assignment(folder, out, stmt)
+                _saved_index_receiver(folder, out, stmt)
                 _method_field_store(folder, out, stmt)
                 if _field_expression(folder, out, stmt):
                     continue
@@ -1764,6 +2000,7 @@ def recover_values(folder: Folder, items: list[Statement], helper: str | None) -
                     _jit_argument(folder, out, stmt)
                 else:
                     _delayed_list(folder, out, stmt)
+                    _delayed_open_list(folder, out, stmt)
                     if not _list(folder, out, stmt) and stmt.pc in folder.fixed_offsets:
                         folder.mixed_batch(out, stmt)
         out.append(stmt)

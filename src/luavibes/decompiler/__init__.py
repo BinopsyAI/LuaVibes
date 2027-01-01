@@ -286,13 +286,32 @@ def _block_locals(items: list[Statement], lift: Lifter, top: list[str]) -> list[
                 free.update(visit(stmt.body, bound | stmt.locals, reads))
                 continue
             left = _references(stmt.lhs)
+            # A branch-local recursive function captures the binding
+            # introduced by this exact CLOSURE. Keep ordinary reads,
+            # incoming captures and loop-carried cells separate.
+            own_capture = (
+                lift.v == "5.1"
+                and lift.folder.paired_tests
+                and len(stmt.lhs) == len(stmt.rhs) == 1
+                and stmt.rhs[0].kind == "function"
+                and (ref := stmt.lhs[0]).kind == "reg"
+                and ref.text in isolated
+                and ref.text in reads
+                and ref.reg not in lift.cells
+                and 0 <= stmt.pc < len(lift.code)
+                and (op := lift.code[stmt.pc]).name == "CLOSURE"
+                and op.a == ref.reg
+                and lift.folder.first_capture.get(ref.reg) == stmt.pc
+                and ref.reg in lift.ssa.cfg.effects[stmt.pc].reads
+            )
             if (
                 stmt.kind == "assign"
                 and not stmt.local
                 and len(left) == len(stmt.lhs)
                 and left
                 and left <= eligible
-                and not left & (bound | free | reads)
+                and not left & (bound | free)
+                and (own_capture or not left & reads)
                 and all(
                     v.kind == "reg" and (v.reg >= 0 or v.text in names.field_slots)
                     for v in stmt.lhs
