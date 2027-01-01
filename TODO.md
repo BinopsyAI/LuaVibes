@@ -137,6 +137,8 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 - [x] Recover LuaJIT single-result calls behind Boolean guards after the argument expressions have been reconstructed.
 - [x] Verify closure lifetimes across numeric loop arms, nested loops and sibling iterators that reuse a register. Keep ambiguous cases boxed.
 - [x] Support method invocations through a result, registered event or input table. Preserve the original owner and the number of arguments, including trailing nils.
+- [x] Recover Lua 5.1's omitted initial nil and recognize a copied function or result below a return list.
+- [x] Reconstruct nested calls in LuaJIT fallback values, comparisons and expanding method returns. Preserve fixed arguments, aliases and trailing nils.
 
 ## Completion criteria
 

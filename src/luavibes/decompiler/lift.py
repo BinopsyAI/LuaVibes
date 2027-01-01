@@ -1123,6 +1123,32 @@ class Lifter:
         loop.rhs += extras
         self.excess_iterators[pc] = reg
 
+    def _name_operand(self, op: Instruction) -> Expr:
+        """Recover Lua 5.1's omitted initial nil when the next expression reuses the slot."""
+        reg = op.a
+        if (
+            op.pc == 0
+            and self.v == "5.1"
+            and not self.p.native_pcs
+            and reg == self.p.params + int(bool(self.p.flags & 1))
+            and (0, reg) not in self.names.starts
+            and self.ssa.reads[0].get(reg) == (reg, 0)
+            and self.ssa.uses.get((reg, 0)) == [0]
+        ):
+            if self.folder.return_reuses_slot(reg, 1):
+                return Expr("literal", "nil")
+            if len(self.code) > 2 and self.ssa.cfg.owner[2] == self.ssa.cfg.owner[0]:
+                load, store = self.code[1:3]
+                if (
+                    (load.name, load.a, load.b) == ("LOADNIL", reg, reg)
+                    and store.name in ("SETUPVAL", "SETGLOBAL")
+                    and store.a == reg
+                    and (v := self.ssa.writes[1].get(reg)) is not None
+                    and self.ssa.uses.get(v) == [2]
+                ):
+                    return Expr("literal", "nil")
+        return self.reg(reg)
+
     def lift(self, i: Instruction) -> Statement | None:
         pc, n, a, b, c = i.pc, i.name, i.a, i.b, i.c
         if pc in self.skip or n == "VARARGPREP":
@@ -1243,19 +1269,7 @@ class Lifter:
         if n in ("SETLIST", "SETLISTO"):
             return self.setlist(i)
         if n == "SETUPVAL":
-            if (
-                pc == 0
-                and self.v == "5.1"
-                and not self.p.native_pcs
-                and a == self.p.params + int(bool(self.p.flags & 1))
-                and (0, a) not in self.names.starts
-                and self.ssa.reads[pc].get(a) == (a, 0)
-                and self.ssa.uses.get((a, 0)) == [pc]
-                and self.folder.return_reuses_slot(a, pc + 1)
-            ):
-                # Lua 5.1 can omit the first load of a known nil slot.
-                return Statement("store", pc, (self.up(b),), (Expr("literal", "nil"),))
-            return Statement("store", pc, (self.up(b),), (self.reg(a),))
+            return Statement("store", pc, (self.up(b),), (self._name_operand(i),))
         if n in ("SETTABLE", "SETTABUP", "SETFIELD", "SETI"):
             base = self.up(a) if n == "SETTABUP" else self.reg(a)
             key = (
@@ -1301,7 +1315,7 @@ class Lifter:
             else:
                 self.fail("Lua 5.1 non-string global name")
             if n == "SETGLOBAL":
-                return Statement("store", pc, (value,), (self.reg(a),))
+                return Statement("store", pc, (value,), (self._name_operand(i),))
         elif n in ("GETTABLE", "GETTABUP", "GETI", "GETFIELD", "GETVARG", "SELF"):
             base = self.up(b) if n == "GETTABUP" else self.reg(b)
             iskey = i.modern and (

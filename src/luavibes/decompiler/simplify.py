@@ -1365,6 +1365,85 @@ def _joined_call(body: list[Statement], destination: Expr, folder: Folder) -> li
     return body
 
 
+def _jit_open_fallback(
+    producer: Statement, gate: Statement, ref: Expr, folder: Folder
+) -> Statement | None:
+    """Recover an open argument before folding the enclosing self-test."""
+    jit = folder.jit
+    if jit is None or len(gate.body) < 3 or not _assignment(write := gate.body[-1]):
+        return None
+    outer = write.rhs[0]
+    if (
+        outer.kind != "call"
+        or len(outer.args) != 2
+        or write.local
+        or not _same(write.lhs[0], ref)
+        or not 0 <= producer.start <= producer.pc <= producer.last
+        or gate.pc != gate.start
+        or gate.start != producer.last + 1
+        or gate.last != gate.pc + 1
+        or not 0 <= write.pc == write.last
+    ):
+        return None
+    callee, inner = outer.args
+    ssa = folder.ssa
+    cfg = ssa.cfg
+    test, jump = cfg.code[gate.pc : gate.last + 1]
+    reg = ref.reg
+    join = write.last + 1
+    call = cfg.code[write.pc]
+    first = gate.body[0]
+    if (
+        (test.name, test.a) != ("TEST", reg)
+        or (jump.name, jump.target) != ("JMP", join)
+        or jit.jit_jump_bases.get(jit.native_pcs[jump.pc]) != reg + 1
+        or (call.name, call.a, call.b, call.c) != ("CALL", reg, 0, 2)
+        or outer.pc != call.pc
+        or (callee.kind, callee.reg, callee.pc) != ("reg", reg, call.pc)
+        or inner.kind != "call"
+        or not inner.expand
+        or inner.pc != call.pc - 1
+        or not _assignment(first)
+        or first.local
+        or first.start != gate.last + 1
+        or (first.lhs[0].text, first.lhs[0].reg) != (callee.text, reg)
+        or callee.text in folder.local_names
+        or (first.pc, call.pc) in folder.retained_slots
+        or (first.pc, call.pc) in folder.guidance.retain
+        or not folder._single_use(first, reg, callee)
+        or folder.observed(ref, write.last)
+    ):
+        return None
+    open_call = cfg.code[inner.pc]
+    phi = ssa.phis.get(join, {}).get(reg)
+    initial = ssa.writes[producer.pc].get(reg)
+    fallback = ssa.writes[write.pc].get(reg)
+    if (
+        (open_call.name, open_call.a, open_call.c) != ("CALL", reg + jit.call_gap + 1, 0)
+        or open_call.b != len(inner.args)
+        or initial is None
+        or fallback is None
+        or ssa.reads[test.pc].get(reg) != initial
+        or phi is None
+        or phi.incoming != {cfg.owner[jump.pc]: initial, cfg.owner[write.pc]: fallback}
+        or not ssa.private_join(phi, producer.start, join)
+    ):
+        return None
+    # Recovery must consume the entire ordered argument window. In
+    # particular a local assignment or a separate evaluation cannot move
+    # across the inner call, which supplies an unadjusted result list.
+    prefix = gate.body[1:-1]
+    if any(part.local or (part.pc, inner.pc) in folder.retained_slots for part in prefix):
+        return None
+    nested = replace(write, pc=inner.pc, last=inner.pc, rhs=(inner,))
+    folder._guarded_arguments(prefix, nested)
+    if prefix or first.last + 1 != nested.start or nested.start in folder.targets:
+        return None
+    return replace(
+        write, start=first.start, rhs=(replace(outer, args=(_single_value(first), *nested.rhs)),)
+    )
+
+
 def _copied_alternative(arm: Statement, folder: Folder) -> Statement | None:
     """Retry a TESTSET pair after its nested alternative became one value."""
     if arm.pc < 0 or not arm.body or not arm.other:
@@ -1985,6 +2064,17 @@ def _group(
         ):
             # Consider the private choice while folding the surrounding test.
             write = choice
+        if (
+            write is None
+            and folder.jit
+            and s.kind == "if"
+            and not s.other
+            and result
+            and _assignment(result[-1])
+        ):
+            ref, _ = _as_test(s.rhs[0])
+            if _same(result[-1].lhs[0], ref):
+                write = _jit_open_fallback(result[-1], s, ref, folder)
         if write is not None and _assignment(write):
             test, positive = _as_test(s.rhs[0])
             assigned = bool(result and _assignment(result[-1]) and _same(result[-1].lhs[0], test))

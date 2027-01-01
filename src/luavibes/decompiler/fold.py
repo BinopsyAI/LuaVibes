@@ -1075,8 +1075,8 @@ class Folder:
             and self.ssa.cfg.owner[prev.pc] == self.ssa.cfg.owner[ret.pc]
         )
 
-    def _copied_callee(self, prev: Statement, target: Expr) -> bool:
-        """A call made via a higher scratch slot preserves a separate binding."""
+    def _copied_binding(self, prev: Statement, target: Expr) -> bool:
+        """An eager copy into a callee or return list preserves a separate binding."""
         cfg = self.ssa.cfg
         move = cfg.code[target.pc]
         if (
@@ -1100,13 +1100,43 @@ class Folder:
         # An immediately invoked expression would already occupy the
         # callee slot. A close elsewhere in the function does not change
         # the meaning of this copy within a single basic block.
-        call = cfg.code[uses[0]]
+        consumer = cfg.code[uses[0]]
         return (
-            call.name in ("CALL", "TAILCALL")
-            and call.a == move.a
-            and self.ssa.reads[call.pc].get(move.a) == copy
-            and cfg.owner[prev.pc] == cfg.owner[move.pc] == cfg.owner[call.pc]
+            (
+                consumer.name in ("CALL", "TAILCALL")
+                or (consumer.name == "RETURN" and consumer.b >= 3)
+            )
+            and consumer.a == move.a
+            and self.ssa.reads[consumer.pc].get(move.a) == copy
+            and cfg.owner[prev.pc] == cfg.owner[move.pc] == cfg.owner[consumer.pc]
         )
+
+    def _higher_return_list(self, pc: int, base: int) -> bool:
+        """Does this arm build and return a fixed list starting at base?"""
+        cfg = self.ssa.cfg
+        reg = base
+        for at in range(pc, cfg.blocks[cfg.owner[pc]].stop):
+            op = cfg.code[at]
+            if op.name == "RETURN1":
+                return reg == base + 1 and op.a == base
+            if op.name == "RETURN":
+                return reg > base and op.a == base and op.b == reg - base + 1
+            if op.a != reg or op.name not in (
+                "LOADNIL",
+                "LOADK",
+                "LOADBOOL",
+                "MOVE",
+                "GETUPVAL",
+                "LOADI",
+                "LOADF",
+                "LOADTRUE",
+                "LOADFALSE",
+            ):
+                return False
+            if (op.name == "LOADBOOL" and op.c) or (op.name == "MOVE" and op.b >= base):
+                return False
+            reg += len(self.ssa.writes[at])
+        return False
 
     def _reserved_across_tests(self, reg: int, pc: int) -> bool:
         """Find the first allocation after lower-register Lua 5.1 predicates."""
@@ -1302,6 +1332,20 @@ class Folder:
         if after >= len(cfg.code) or after in self.targets:
             return False
         first = cfg.code[after]
+        if (
+            self.register_windows
+            and not self.jit
+            and producer.name == "CALL"
+            and producer.c == 2
+            and producer.a == reg
+            and op.semantic in COMPARE
+            and prev.last + 1 == op.pc
+            and first.a == reg + 1
+            and self._higher_return_list(after, reg + 1)
+        ):
+            # A direct call in the condition releases the result slot.
+            # This list begins above it, so the call initialized a local.
+            return True
         if (
             op.modern
             and op.name == "EQ"
@@ -2273,7 +2317,7 @@ class Folder:
             self.guidance.record(self.guidance.retain[edge], "retain-binding")
             return False
         if self.infer_order and (
-            self._copied_callee(prev, target)
+            self._copied_binding(prev, target)
             or (self.register_windows and self._reserved_slot(prev, target, s))
         ):
             self.retained_slots.add((prev.pc, s.pc))
@@ -4008,7 +4052,8 @@ class Folder:
             item.kind, item.dest, item.lhs, item.rhs = "nop", None, (), ()
         return True
 
-    def _private_fill(self, start: int, stop: int, reg: int) -> bool:
+    def _private_fill(self, start: int, stop: int, reg: int | None = None) -> bool:
+        """Check the forward window and preserve a destination when supplied."""
         cfg = self.ssa.cfg
         for pc in range(start + 1, stop + 1):
             if pc != stop and (reg in self.ssa.writes[pc] or cfg.code[pc].name in ("TBC", "CLOSE")):
@@ -5674,7 +5719,12 @@ class Folder:
         del output[-width:]
 
     def _guarded_jit_method(
-        self, output: list[Statement], stmt: Statement, *, nested: bool
+        self,
+        output: list[Statement],
+        stmt: Statement,
+        *,
+        nested: bool,
+        constructor: bool = False,
     ) -> None:
         """Recover the ordered argument prefix of a fixed LuaJIT method call."""
         call = stmt.rhs[0]
@@ -5756,7 +5806,7 @@ class Folder:
             values.append(_single_value(part))
         # Every intervening path must stay inside the argument window
         # until the call. The saved receiver must remain untouched.
-        if not merged or not self._private_fill(saved.start, pc, receiver.reg):
+        if not (merged or constructor) or not self._private_fill(saved.start, pc, receiver.reg):
             return
         fused = replace(call, args=(*call.args[:2], *values, *call.args[width:]))
         use = replace(stmt, rhs=(fused,), start=saved.start)

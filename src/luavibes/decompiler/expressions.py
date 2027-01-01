@@ -539,7 +539,7 @@ def _jit_open_return_copy(folder: Folder, stmt: Statement, part: Statement, ref:
     if (
         ret.name != "RETURN"
         or ret.b != 0
-        or tail.kind != "call"
+        or tail.kind not in ("call", "method")
         or not tail.expand
         or not 0 <= tail.pc == ret.pc - 1
     ):
@@ -551,7 +551,7 @@ def _jit_open_return_copy(folder: Folder, stmt: Statement, part: Statement, ref:
         call.name != "CALL"
         or call.c != 0
         or call.b < 2
-        or call.b != len(tail.args)
+        or call.b != len(tail.args) + int(tail.kind == "method")
         or call.a != ret.a + len(stmt.rhs) - 1
         or (move.name, move.a, move.b) != ("MOVE", ref.reg, source.reg)
         or source.pc != move.pc
@@ -562,12 +562,19 @@ def _jit_open_return_copy(folder: Folder, stmt: Statement, part: Statement, ref:
     if ref.pc == ret.pc:
         index = ref.reg - ret.a
         return 0 <= index < len(stmt.rhs) - 1 and stmt.rhs[index] is ref
+    if tail.kind != "call":
+        return False
     index = ref.reg - call.a - jit.call_gap
     return ref.pc == call.pc and 0 < index < call.b and tail.args[index] is ref
 
 
 def _operands(
-    folder: Folder, out: list[Statement], stmt: Statement, *, minimum: int | None = None
+    folder: Folder,
+    out: list[Statement],
+    stmt: Statement,
+    *,
+    minimum: int | None = None,
+    return_prefix: bool = False,
 ) -> None:
     """Rejoin a contiguous prefix in the order the compiler evaluated it."""
     if (
@@ -648,7 +655,7 @@ def _operands(
     join = stmt.last + 1
     previous = len(order)
     args: list[tuple[Expr, Statement]] = []
-    needed = False
+    needed = return_prefix
     for part in reversed(out):
         if not _binding(part):
             break
@@ -785,7 +792,7 @@ def _operands(
         needed |= paired or reg in folder.ssa.phis.get(end, {}) or value.kind == "table"
         args.append((ref, part))
         previous, end = order[id(ref)], part.start
-    if not needed:
+    if not args or not needed:
         return
     # Check the entire window before making substitutions. A nested call
     # has its own PC and can share a slot with the result of the outer call.
@@ -795,7 +802,11 @@ def _operands(
     del out[-len(args) :]
     puc51 = folder.paired_tests and not folder.jit
     jit_open_call = folder.jit is not None and op.name in ("CALL", "TAILCALL") and not op.b
-    if minimum is None and out and (root.args[0].kind == "call" or puc51):
+    if _jit_literal_return_method(folder, out, stmt):
+        # Recovering the lookup exposes the fixed return values. They
+        # already occupy the RETM prefix, even without a branch join.
+        _operands(folder, out, stmt, return_prefix=True)
+    elif minimum is None and out and (root.args[0].kind == "call" or puc51):
         if _method_call(folder, out, stmt) and (puc51 or jit_open_call):
             # CALLM evaluates its callee before the open argument. Rejoin
             # that native slot after recovering the argument's method lookup.
@@ -1289,6 +1300,78 @@ def _tested_comparison(folder: Folder, out: list[Statement], stmt: Statement) ->
     stmt.start = out.pop().start
 
 
+def _jit_compared_call(folder: Folder, out: list[Statement], stmt: Statement) -> None:
+    """Retry fixed-call arguments completed after the guarded-call pass."""
+    jit = folder.jit
+    if jit is None or stmt.kind != "if" or not out or len(stmt.rhs) != 1:
+        return
+    predicate = test = stmt.rhs[0]
+    while (test.kind == "un" and test.text == "not ") or (
+        test.kind == "bin" and test.text in ("and", "or")
+    ):
+        test = test.args[0]
+    call = folder._guarded_compare_operand(stmt, test)
+    if call is test or stmt.pc >= stmt.last:
+        return
+
+    ssa = folder.ssa
+    cfg = ssa.cfg
+    invoke, jump = cfg.code[call.pc], cfg.code[stmt.pc + 1]
+    if (
+        invoke.b != len(call.args)
+        or cfg.owner[call.pc] != cfg.owner[stmt.pc]
+        or jump.name != "JMP"
+        or jit.jit_jump_bases.get(jit.native_pcs[jump.pc]) != invoke.a
+        or (result := ssa.writes[call.pc].get(invoke.a)) is None
+        or ssa.uses.get(result) != [stmt.pc]
+    ):
+        return
+    width = 0
+    for i, ref in enumerate(call.args):
+        if ref.kind != "reg" or ref.pc != call.pc:
+            break
+        if ref.reg != invoke.a + i + (jit.call_gap if i else 0):
+            return
+        width += 1
+    if not 2 <= width <= len(out):
+        return
+
+    parts = out[-width:]
+    refs = call.args[:width]
+    saved_method = (
+        width >= 3
+        and _binding(parts[0])
+        and parts[0].pc >= 0
+        and parts[0].lhs[0].reg == refs[1].reg
+        and cfg.code[parts[0].pc].name == "MOVE"
+    )
+    if saved_method:
+        refs = (refs[1], refs[0], *refs[2:])
+    # A native frame slot is reusable only when every path builds the
+    # same argument before the call, with no remaining local or phi use.
+    for i, (part, ref) in enumerate(zip(parts, refs, strict=True)):
+        end = parts[i + 1].start if i + 1 < width else stmt.start
+        if not _binding(part) or not _private_value(folder, part, ref, end):
+            return
+    start = parts[0].start
+    if (
+        not 0 <= start < call.pc
+        or not folder._private_fill(start, call.pc)
+        or any(reg < invoke.a for pc in range(start, call.pc) for reg in cfg.effects[pc].writes)
+    ):
+        return
+
+    use = Statement("call", call.pc, rhs=(call,), start=stmt.start)
+    constructor = any(part.rhs[0].kind == "table" and part.start < part.last for part in parts[1:])
+    if saved_method:
+        folder._guarded_jit_method(out, use, nested=False, constructor=constructor)
+    else:
+        folder._guarded_arguments(out, use, constructor=constructor)
+    if use.rhs[0] is not call:
+        stmt.rhs = (predicate.substitute(call, _single_value(use)),)
+        stmt.start = use.start
+
+
 def _length_arm_reuses_slot(folder: Folder, stmt: Statement, reg: int) -> bool:
     """Find an arm whose first call opens at the retired length register."""
     ssa = folder.ssa
@@ -1541,6 +1624,38 @@ def _method_call(folder: Folder, out: list[Statement], stmt: Statement) -> bool:
     ):
         stmt.start = out.pop().start
     return True
+
+
+def _jit_literal_return_method(folder: Folder, out: list[Statement], stmt: Statement) -> bool:
+    """Recover a string receiver built in the open return's final call slot."""
+    if folder.jit is None or stmt.kind != "return" or len(stmt.rhs) < 2 or len(out) < 3:
+        return False
+    tail = stmt.rhs[-1]
+    if tail.kind != "call" or not tail.expand or tail.pc != stmt.pc - 1:
+        return False
+    code = folder.ssa.cfg.code
+    ret, call = code[stmt.pc], code[tail.pc]
+    if (
+        ret.name != "RETURN"
+        or ret.b != 0
+        or call.name != "CALL"
+        or call.c != 0
+        or call.b != len(tail.args)
+        or call.a != ret.a + len(stmt.rhs) - 1
+    ):
+        return False
+    receiver, saved, lookup = out[-3:]
+    if (
+        not all(_binding(part) for part in (receiver, saved, lookup))
+        or receiver.last + 1 != saved.start
+        or receiver.rhs[0].kind != "literal"
+        or not receiver.rhs[0].text.startswith('"')
+        or code[receiver.pc].name != "LOADK"
+        or receiver.lhs[0].reg != call.a
+        or (code[lookup.pc].a, code[lookup.pc].b) != (call.a, call.a)
+    ):
+        return False
+    return _method_call(folder, out, stmt)
 
 
 def _enclosing_call_window(folder: Folder, out: list[Statement], stmt: Statement) -> None:
@@ -3559,6 +3674,7 @@ def recover_values(folder: Folder, items: list[Statement], helper: str | None) -
                 _jit_lazy_index_store(folder, out, stmt)
                 _upvalue_key(folder, out, stmt)
                 _tested_comparison(folder, out, stmt)
+                _jit_compared_call(folder, out, stmt)
                 _tested_length(folder, out, stmt)
                 _tested_receiver(folder, out, stmt)
                 _tested_concat_call(folder, out, stmt)
