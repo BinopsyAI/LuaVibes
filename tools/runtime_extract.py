@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from bisect import bisect_left
 from dataclasses import dataclass, replace
 from struct import pack
@@ -305,6 +306,7 @@ class Extractor:
         self._data = data
         self.chunk, self._parser = _parse(data)
         _validate(self.chunk)
+        self.chunk.sha256 = hashlib.sha256(data).hexdigest()
         self._paths = dict(self.chunk.main.walk())
 
     def extract(self, path: str, *, allow_captures: bool = False) -> bytes:

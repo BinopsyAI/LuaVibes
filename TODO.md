@@ -139,6 +139,7 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 - [x] Support method invocations through a result, registered event or input table. Preserve the original owner and the number of arguments, including trailing nils.
 - [x] Recover Lua 5.1's omitted initial nil and recognize a copied function or result below a return list.
 - [x] Reconstruct nested calls in LuaJIT fallback values, comparisons and expanding method returns. Preserve fixed arguments, aliases and trailing nils.
+- [x] Trace conditional assignments and integer keys when suggesting runtime inputs. Include the original chunk digest when extracting functions for comparison.
 
 ## Completion criteria
 

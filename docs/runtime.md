@@ -290,7 +290,7 @@ For a Lua method, set `"method": true` on its invocation. The runner prepends th
 [{"args":[],"invoke":[{"path":["counter","add"],"method":true,"args":[7]}]}]
 ```
 
-The receiver is the original table, so mutations and aliases remain observable. This requires a nonempty path and leaves room for up to 63 explicit arguments. It also works with `from_call`, `event` and `input_table`. An event retains the owner and callback at registration time. The `method_invocations` report lists the one-based invocation numbers that received `self`. Omit the option to call the function without inserting an argument.
+The receiver is the original table, so mutations and aliases remain observable. This requires a nonempty path and leaves room for up to 63 explicit arguments. It also works with `from_call`, `event` and `input_table`. An event retains the owner and callback at registration time. The `method_invocations` report lists the one-based invocation numbers configured to receive `self`. An earlier failure can prevent some of those calls from running. Omit the option to call the function without inserting an argument.
 
 When the function installs a callback on a table supplied by the caller, use `input_table` with a nonempty `path`. The ordinal follows the same one-based order as `$ref`, and the table must exist before the invocation list. For instance, after `local t = ...; t.run = function(x) return x + 1 end`, the following module test observes the installed callback.
 

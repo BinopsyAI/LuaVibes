@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import deque
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
@@ -58,6 +59,8 @@ def _field(p: Prototype, ssa: SSA, op: Instruction) -> int | str | None:
         return None
     if op.name == "GETI":
         return op.c
+    if op.name == "SETI":
+        return op.b
     read = op.name in ("GETTABLE", "SELF")
     pos = op.c if read else op.b
     if not op.modern and pos >= op.rk_base:
@@ -131,8 +134,10 @@ def _comparison(p: Prototype, s: SSA, op: Instruction, refs: dict[Value, _Origin
     # Use the constant's type without copying its value into the file.
     # Vary operands independently to reach equality and both orderings.
     kinds = set()
-    for slot in s.cfg.effects[op.pc].constants:
-        val = p.constants[slot]
+    reads = s.reads[op.pc].values()
+    constants = [p.constants[slot] for slot in s.cfg.effects[op.pc].constants]
+    constants.extend(s.constants[v] for v in reads if v in s.constants)
+    for val in constants:
         if isinstance(val, bytes):
             kinds.add("text")
         elif isinstance(val, bool):
@@ -142,7 +147,7 @@ def _comparison(p: Prototype, s: SSA, op: Instruction, refs: dict[Value, _Origin
         else:
             kinds.add("number")
     kind = next(iter(kinds)) if len(kinds) == 1 else "number"
-    inputs = [refs[v] for v in s.reads[op.pc].values() if v in refs]
+    inputs = [refs[v] for v in reads if v in refs]
     for pos, items in enumerate(inputs):
         _constrain(items, kind)
         if pos:
@@ -192,12 +197,13 @@ def _frame(chunk: Chunk, p: Prototype, up: list[_Origins], *, jit: bool, follow:
     refs: dict[Value, _Origins] = {(k, 0): (item,) for k, item in enumerate(frame.args)}
     closures: dict[Value, Instruction] = {}
     returns: list[tuple[int, Instruction | None]] = []
-    stores: dict[tuple[_Shape, int | str], _Origins] = {}
+    stores: dict[tuple[_Shape, int | str], deque[tuple[int, _Origins]]] = {}
     bindings = up.copy()
     code = s.cfg.code
     for op in code:
         pc = op.pc
-        if pc in s.cfg.bindings or s.cfg.owner[pc] not in s.cfg.idom:
+        block = s.cfg.owner[pc]
+        if pc in s.cfg.bindings or block not in s.cfg.idom:
             continue
         for phi in s.phis.get(pc, {}).values():
             refs[phi.value] = _merge(refs[v] for v in phi.incoming.values() if v in refs)
@@ -231,17 +237,29 @@ def _frame(chunk: Chunk, p: Prototype, up: list[_Origins], *, jit: bool, follow:
             key = _field(p, s, op)
             values = []
             for table in parents:
-                if key is not None and (table, key) in stores:
-                    values.append(stores[table, key])
-                elif (field_shape := table.member(key)) is not None:
-                    values.append((field_shape,))
+                history = stores.get((table, key)) if key is not None else None
+                for owner, origins in reversed(history or ()):
+                    values.append(origins)
+                    if s.cfg.dominates(owner, block):
+                        break
+                else:
+                    # An assignment on one branch leaves the input field
+                    # in place on paths without an executed assignment.
+                    if (field_shape := table.member(key)) is not None:
+                        values.append((field_shape,))
             put(a, _merge(values))
         elif name in ("SETTABLE", "SETFIELD", "SETI", "SETTABUP", "SETLIST"):
             parents = bindings[a] if name == "SETTABUP" else get(a)
             _constrain(parents, "table")
             if name != "SETLIST" and (key := _field(p, s, op)) is not None:
+                constant = op.k if op.modern else op.c >= op.rk_base
                 for table in parents:
-                    stores[table, key] = get(op.c)
+                    entry = (block, () if constant else get(op.c))
+                    history = stores.setdefault((table, key), deque(maxlen=8))
+                    if history and history[-1][0] == block:
+                        history[-1] = entry
+                    else:
+                        history.append(entry)
         elif name in ("TEST", "TESTSET", "NOT"):
             for r in read:
                 _constrain(get(r), "boolean")

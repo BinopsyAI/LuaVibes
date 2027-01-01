@@ -149,6 +149,7 @@ def test_extract_factory_with_captured_descendants(name: str) -> None:
             header = load(raw).header
             raw = raw[: header.length - 17] + b"\0" + raw[header.length - 1 :]
         extractor = Extractor(raw)
+        assert extractor.chunk.sha256 == load(raw).sha256
         original = dict(extractor.chunk.main.walk())["main.1"]
         assert len(original.children) == 2
         assert any(child.upvalues for child in original.children)
