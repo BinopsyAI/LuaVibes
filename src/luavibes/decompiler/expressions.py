@@ -881,6 +881,80 @@ def _indexed_assignment(folder: Folder, out: list[Statement], store: Statement) 
     del out[-2:]
 
 
+def _method_field_store(folder: Folder, out: list[Statement], store: Statement) -> None:
+    """Recover a PUC 5.1 short-circuit receiver in a field's RHS window."""
+    if (
+        folder.jit
+        or not out
+        or store.kind != "assign"
+        or len(store.lhs) != 1
+        or store.lhs[0].kind != "field"
+        or len(store.rhs) != 1
+        or store.rhs[0].kind != "method"
+        or not _binding(out[-1])
+    ):
+        return
+    ssa = folder.ssa
+    code = ssa.cfg.code
+    op = code[store.pc]
+    method = store.rhs[0]
+    receiver = method.args[0]
+    slot = op.c
+    part = out[-1]
+    if (
+        op.version != "5.1"
+        or op.name != "SETTABLE"
+        or not op.a < slot < op.rk_base <= op.b
+        or not 0 <= store.start == receiver.pc < method.pc == store.pc - 1
+        or (lookup := code[receiver.pc]).name != "SELF"
+        or lookup.a != slot
+        or lookup.b != slot
+        or (call := code[method.pc]).name != "CALL"
+        or call.a != slot
+        or call.c != 2
+        or (result := ssa.writes[call.pc].get(slot)) is None
+        or ssa.reads[store.pc].get(slot) != result
+        or ssa.uses.get(result) != [store.pc]
+        or receiver.reg != slot
+        or part.rhs[0].kind != "bin"
+        or part.rhs[0].text not in ("and", "or")
+        or slot not in ssa.phis.get(store.start, {})
+        or not _private_value(folder, part, receiver, store.start)
+        or folder._field_order(replace(store, start=part.start, last=call.pc), store) == "value"
+    ):
+        return
+    # SELF overwrites the joined value in the same slot that supplies
+    # the field result. An existing local receiver would be below it.
+    store.rhs = (replace(method, args=(_single_value(part), *method.args[1:])),)
+    store.start = out.pop().start
+    if not out:
+        return
+    address = out[-1]
+    left = store.lhs[0]
+    base = left.args[0]
+    after = store.pc + 1
+    if (
+        not _binding(address)
+        or address.rhs[0].kind != "name"
+        or not 0 <= address.start == address.pc == address.last
+        or code[address.pc].name != "GETGLOBAL"
+        or base.reg != op.a
+        or slot != base.reg + 1
+        or after >= len(code)
+        or after in folder.targets
+        or code[after].name != "GETGLOBAL"
+        or code[after].a != base.reg
+        or (address_value := ssa.reads[store.pc].get(base.reg)) is None
+        or ssa.uses.get(address_value) != [store.pc]
+        or not _private_value(folder, address, base, store.start)
+    ):
+        return
+    # The next global load reuses the address slot. Lua 5.1 evaluates
+    # the field's global address before its RHS and holds it across calls.
+    store.lhs = (replace(left, args=(_single_value(address),)),)
+    store.start = out.pop().start
+
+
 def _field_expression(folder: Folder, out: list[Statement], store: Statement) -> bool:
     """Rejoin a computed key or a call in a private constructor field."""
     if (
@@ -1577,6 +1651,7 @@ def recover_values(folder: Folder, items: list[Statement], helper: str | None) -
                 _upvalue_key_store(folder, out, stmt)
                 _upvalue_store_guard(folder, out, stmt)
                 _indexed_assignment(folder, out, stmt)
+                _method_field_store(folder, out, stmt)
                 if _field_expression(folder, out, stmt):
                     continue
                 _record(folder, out, stmt)

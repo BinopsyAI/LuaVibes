@@ -47,6 +47,9 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 - [x] Split LuaJIT nil ranges across proven scope boundaries and recover nested local lifetimes at consecutive upvalue closes.
 - [x] Restore wide constructor keys from the original order of the key load, child allocation or closure, and field store.
 - [x] Recover parallel assignments to upvalue tables, conditional index reads and Boolean expressions with separate true and false exits.
+- [x] Verify that recovered Lua 5.1 locals end at the intended close. Fall back to explicit storage if an assignment would retain a value longer, and check collection through weak tables.
+- [x] Preserve distinct closed and recursive LuaJIT captures in the same slot, including native field keys expanded by the intermediate representation.
+- [x] Recognize a Lua 5.1 close before an implicit return and preserve method-call register allocation around table reads.
 
 ## Completion criteria
 

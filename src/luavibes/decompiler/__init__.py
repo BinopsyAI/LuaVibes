@@ -27,6 +27,7 @@ from .names import ChunkNames, Names
 from .result import Diagnostic, LineMap, Origin, Reconstruction, make_map, native
 from .scopes import (
     capture_attributes,
+    declared_closed_captures,
     declared_loop_captures,
     defer_storage,
     jit_skips,
@@ -837,11 +838,12 @@ def reconstruct(
     rejected: set[tuple[str, int]] = set()
     boxed_loops: set[str] = set()
     boxed_recursive: set[str] = set()
+    boxed_closed: set[str] = set()
     # A nested closure may already contain a proposed parent name when
     # folding reveals that the physical slot serves multiple bindings.
     # Re-render from the original chunk with ambiguous suggestions excluded.
     while True:
-        before = len(rejected) + len(boxed_loops) + len(boxed_recursive)
+        before = len(rejected) + len(boxed_loops) + len(boxed_recursive) + len(boxed_closed)
         result = _reconstruct(
             chunk,
             table=table,
@@ -854,8 +856,9 @@ def reconstruct(
             excluded=rejected,
             boxed_loops=boxed_loops,
             boxed_recursive=boxed_recursive,
+            boxed_closed=boxed_closed,
         )
-        if len(rejected) + len(boxed_loops) + len(boxed_recursive) == before:
+        if len(rejected) + len(boxed_loops) + len(boxed_recursive) + len(boxed_closed) == before:
             if strict:
                 result.require_strict()
             return result
@@ -874,6 +877,7 @@ def _reconstruct(
     excluded: set[tuple[str, int]],
     boxed_loops: set[str],
     boxed_recursive: set[str],
+    boxed_closed: set[str],
 ) -> Reconstruction:
     if chunk.inspection_only:
         raise ReconstructionError(f"source recovery unavailable for {chunk.version}, use --disasm")
@@ -1177,6 +1181,7 @@ def _reconstruct(
             compiler_profile,
             infer_loop_captures=path not in boxed_loops,
             infer_recursive_siblings=path not in boxed_recursive,
+            infer_closed_captures=path not in boxed_closed,
         )
         lift.outer_names = occupied
         if legacy_order and p.templates:
@@ -1559,6 +1564,9 @@ def _reconstruct(
             # Hoisting would share a mutable upvalue between iterations.
             # Re-render with fresh cells when lexical placement fails.
             boxed_loops.add(path)
+        if names.closed_captures and not declared_closed_captures(items, lift):
+            # A hoisted declaration keeps the value alive past CLOSE.
+            boxed_closed.add(path)
         if names.recursive_siblings:
             # The intended local scope did not survive statement folding.
             boxed_recursive.add(path)

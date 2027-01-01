@@ -37,6 +37,7 @@ class Lifter:
         *,
         infer_loop_captures: bool,
         infer_recursive_siblings: bool,
+        infer_closed_captures: bool,
     ):
         self.p = p
         self.ssa = ssa
@@ -265,6 +266,7 @@ class Lifter:
                         infer_loop_captures=infer_loop_captures
                         and (puc51 or variant == "normalized"),
                         terminal_captures=puc51,
+                        infer_closed_captures=infer_closed_captures,
                         jit_closes=self.reset_slots if variant == "normalized" else None,
                     )
                 )

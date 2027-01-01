@@ -140,6 +140,35 @@ def declared_loop_captures(items: list[Statement], lift: Lifter) -> bool:
     return declared == expected.keys()
 
 
+def declared_closed_captures(items: list[Statement], lift: Lifter) -> bool:
+    """Require every new lexical binding to end at the proven physical close."""
+    pending = dict(lift.names.closed_captures)
+    for item in items:
+        for scope in item.walk():
+            for block in (scope.body, scope.other):
+                if not block:
+                    continue
+                # Explicit do blocks carry the close. In a branch the
+                # close immediately follows the last source instruction.
+                if scope.kind == "do" and scope.latch is not None:
+                    end = scope.latch.pc
+                elif scope.kind in ("do", "if", "while", "for", "forin", "repeat"):
+                    # Include the latch of a final nested loop. In Lua
+                    # 5.1 its TFORLOOP and JMP follow the last body line.
+                    end = (
+                        max(max(s.last, s.latch.last if s.latch else -1) for s in block[-1].walk())
+                        + 1
+                    )
+                else:
+                    continue
+                for statement in block:
+                    if statement.local:
+                        for slot in statement.lhs:
+                            if pending.get(slot.text) == (statement.pc, end):
+                                del pending[slot.text]
+    return not pending
+
+
 def capture_attributes(lift: Lifter, writes: dict[int, set[int]]) -> None:
     """Check modern const descriptors against writes in the entire closure tree."""
     # Frames are emitted inside out. A SETUPVAL in a grandchild can
@@ -820,9 +849,25 @@ def restore_scopes(items: list[Statement], lift: Lifter) -> None:
                     if lift.p.locals and (scope := lift.names.scopes.get(slot.text)):
                         expires[scope[1]] = min(expires.get(scope[1], slot.reg), slot.reg)
             out.append(stmt)
-            if i + 1 >= len(body):
+            if i + 1 < len(body):
+                following = body[i + 1]
+            elif (
+                depth == 0
+                and lift.v == "5.1"
+                and lift.folder.jit is None
+                and lift.folder.paired_tests
+                and len(code) >= 2
+                and len(code) - 2 in ends
+                and stmt.last == len(code) - 3
+                and code[-2].name == "CLOSE"
+                and code[-1].name == "RETURN"
+                and code[-1].b == 1
+            ):
+                # The implicit empty return is omitted from the AST.
+                # A preceding CLOSE still marks the end of a do block.
+                following = Statement("empty", len(code) - 1)
+            else:
                 continue  # the end of a branch already closes its locals
-            following = body[i + 1]
             resume = following.start
             # A generated reset of an escaping cell already owns the
             # CLOSE. Any private locals below it still end at that PC.

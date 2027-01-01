@@ -46,6 +46,7 @@ class Names:
         self.spill = self.allocate(f"slots_{depth}")
         self.scopes: dict[str, tuple[int, int]] = {}
         self.recursive_siblings: dict[str, tuple[int, int]] = {}
+        self.closed_captures: dict[str, tuple[int, int]] = {}
         self.loop_captures: dict[str, tuple[int, int]] = {}
         self.field_slots: dict[str, int] = {}
         self.placeholders: set[str] = set()

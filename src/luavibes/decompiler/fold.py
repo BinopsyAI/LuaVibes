@@ -696,6 +696,26 @@ class Folder:
                 or (first_value is not None and first_value[0] >= prev.start)
             )
         if (
+            self.paired_tests
+            and not self.jit
+            and producer.name == "CALL"
+            and producer.a == reg
+            and producer.c == 2
+            and op.name == "GETTABLE"
+            and op.a < reg == op.b
+            and (op.c < reg or op.c >= op.rk_base)
+            and prev.pc + 1 == op.pc
+            and op.pc + 1 < len(cfg.code)
+            and cfg.owner[prev.pc] == cfg.owner[op.pc + 1]
+            and (method := cfg.code[op.pc + 1]).name == "SELF"
+            and method.a == reg + 1
+            and method.b < reg
+        ):
+            # The lookup updates a lower local. The following method call
+            # still starts above the table result, so that result occupies
+            # a local slot even though the lookup was its only use.
+            return True
+        if (
             op.name in ("GETTABLE", "GETFIELD", "GETI", "SELF")
             or op.semantic in BINARY
             or op.name in UNARY
@@ -1067,6 +1087,26 @@ class Folder:
         if self.jit and len(exprs) == 3 and exprs[-1] is target:
             base, key, _ = exprs
             op = self.ssa.cfg.code[target.pc]
+            # A native TSETS can lower to LOADK and SETTABLE at the
+            # same instruction when the normalized constant pool is
+            # larger. It still reads a literal key and the original base.
+            if (
+                key.kind == "literal"
+                and base.kind == "reg"
+                and op.name == "SETTABLE"
+                and base.pc == op.pc
+                and 0 <= base.reg == op.a < target.reg == op.c
+                and base.text in self.captured
+                and "[" not in base.text
+                and not self.observed(target, target.pc)
+                and producer.rhs[0].kind in ("table", "call", "method")
+                and producer.last + 2 == op.pc
+                and (load := self.ssa.cfg.code[op.pc - 1]).name == "LOADK"
+                and load.a == op.b
+                and self.jit.native_pcs[load.pc] == self.jit.native_pcs[op.pc]
+                and self._constant_order(producer, op.pc) == "key"
+            ):
+                return True
             if (
                 op.name == "SETTABLE"
                 and base.kind == key.kind == "reg"

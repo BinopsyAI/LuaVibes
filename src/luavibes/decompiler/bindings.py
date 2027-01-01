@@ -415,13 +415,17 @@ def closed_jit_values(
     delta = loop_depth(ssa)
     sites: dict[int, list[int]] = {}
     modified: set[int] = set()
+    recursive: set[int] = set()
     for ins in cfg.code:
         if ins.name == "CLOSURE":
             for reg in cfg.effects[ins.pc].reads:
                 sites.setdefault(reg, []).append(ins.pc)
         for reg in cfg.effects[ins.pc].writes:
             if visible[ins.pc] & (1 << reg):
-                modified.add(reg)
+                if ins.name == "CLOSURE" and reg == ins.a and reg in cfg.effects[ins.pc].reads:
+                    recursive.add(ins.pc)
+                else:
+                    modified.add(reg)
     merged = {
         v for phis in ssa.phis.values() for phi in phis.values() for v in phi.incoming.values()
     }
@@ -434,19 +438,36 @@ def closed_jit_values(
             continue
         groups: dict[int, Value] = {}
         for pc in captures:
-            value = ssa.reads[pc].get(reg)
+            own = pc in recursive and cfg.code[pc].a == reg
+            value = (ssa.writes if own else ssa.reads)[pc].get(reg)
             if value is None or not value[1] or value in merged or delta[pc]:
                 break
             at = bisect_left(ends, pc)
+            # FNEW captures its own destination, not the previous value
+            # of the slot. It may start a new lifetime only after a close
+            # that every incoming path has executed.
+            if own and (not at or not cfg.dominates(cfg.owner[ends[at - 1]], cfg.owner[pc])):
+                break
             end = ends[at] if at < len(ends) else len(cfg.code)
             if end in groups:
                 if value != groups[end]:
                     break
                 continue
             start, last = ssa.lifetimes[value]
+            if last >= end:
+                # SSA also lists the later self-capture as a read of
+                # the closed value. Reject every other reader or merge.
+                stale = [use for use in ssa.uses[value] if use >= end]
+                if (
+                    len(stale) != 1
+                    or stale[0] not in recursive
+                    or cfg.code[stale[0]].a != reg
+                    or ssa.reads[stale[0]].get(reg) != value
+                    or not cfg.dominates(cfg.owner[end], cfg.owner[stale[0]])
+                ):
+                    break
             if (
                 delta[start]
-                or last >= end
                 or ssa.writes[start] != {reg: value}
                 or cfg.code[start].name
                 not in (
@@ -541,6 +562,7 @@ def closed_intervals(
     *,
     infer_loop_captures: bool,
     terminal_captures: bool,
+    infer_closed_captures: bool = True,
     jit_closes: dict[int, int] | None = None,
 ) -> set[int]:
     """Separate consecutive lifetimes bounded by a capture and a complete close."""
@@ -587,8 +609,10 @@ def closed_intervals(
                 if back.name == "JMP" and back.target is not None and back.target < op.pc:
                     while_closes[op.pc] = back.target
     merged: dict[Value, set[Value]] = defaultdict(set)
+    phi_inputs: dict[Value, set[Value]] = {}
     for group in ssa.phis.values():
         for phi in group.values():
+            phi_inputs[phi.value] = set(phi.incoming.values())
             for operand in phi.incoming.values():
                 merged[operand].add(phi.value)
     result = set()
@@ -607,6 +631,7 @@ def closed_intervals(
             continue
         groups: dict[int, tuple[int, set[Value]]] = {}
         checked_loops: set[int] = set()
+        expanded = False
         for pc in sites:
             at = bisect_left(ends, pc)
             terminal = at == len(ends)
@@ -641,9 +666,12 @@ def closed_intervals(
                     end = len(cfg.code)
             else:
                 end = ends[at]
+            physical_close = terminal_captures and not terminal and cfg.code[end].name == "CLOSE"
             if end in groups:
-                if terminal_tail and ssa.reads[pc].get(reg) not in groups[end][1]:
-                    break
+                if physical_close or terminal_tail:
+                    start, values = groups[end]
+                    if not start < pc < end or ssa.reads[pc].get(reg) not in values:
+                        break
                 continue
             value = ssa.reads[pc].get(reg)
             if not value or not value[1]:
@@ -671,7 +699,23 @@ def closed_intervals(
                         break
                     checked_loops.add(end)
             elif cfg.owner[start] != cfg.owner[pc]:
-                break
+                if not (
+                    physical_close
+                    and cfg.dominates(cfg.owner[start], cfg.owner[pc])
+                    and cfg.dominates(cfg.owner[start], cfg.owner[end])
+                ):
+                    break
+                expanded = True
+            initializer = cfg.code[start]
+            new_nil = physical_close and initializer.name == "LOADNIL"
+            new_call = (
+                physical_close
+                and initializer.name == "CALL"
+                and initializer.a == reg
+                and len(ssa.writes[start]) > 1
+                and not any(visible[start] & (1 << r) for r in ssa.writes[start])
+            )
+            expanded |= new_nil or new_call
             if (
                 not start < pc < end
                 or visible[start] & (1 << reg)
@@ -685,14 +729,15 @@ def closed_intervals(
                         and not any(visible[start] & (1 << r) for r in ssa.writes[start])
                     )
                     and not (
-                        cfg.code[start].name == "CALL"
-                        and cfg.code[start].c == len(ssa.writes[start]) + 1
-                        and cfg.code[start + 1].name == "TBC"
+                        initializer.name == "CALL"
+                        and initializer.c == len(ssa.writes[start]) + 1
+                        and (cfg.code[start + 1].name == "TBC" or new_call)
                     )
                 )
                 or (
-                    not (jit and cfg.code[start].name in ("CLOSURE", "LOADNIL"))
-                    and cfg.code[start].semantic
+                    not (jit and initializer.name in ("CLOSURE", "LOADNIL"))
+                    and not new_nil
+                    and initializer.semantic
                     not in (
                         "GETTABLE",
                         "GETTABUP",
@@ -720,12 +765,24 @@ def closed_intervals(
             # lifetime past its end, even with a use at the same PC.
             if any(
                 (v in merged and not merged[v] <= values)
+                or (physical_close and v in phi_inputs and not phi_inputs[v] <= values)
                 or any(not start <= use < end for use in ssa.uses.get(v, ()))
                 for v in values
             ):
                 break
             groups[end] = start, values
         else:
+            if expanded:
+                if not infer_closed_captures:
+                    continue
+                # A path can skip a physical close. Even a write with no
+                # SSA users can change the value seen by an open closure.
+                covered = set().union(*(values for _, values in groups.values()))
+                if any(
+                    visible[pc] & (1 << reg) and reg in row and row[reg] not in covered
+                    for pc, row in enumerate(ssa.writes)
+                ):
+                    continue
             if terminal_tail and len(names.scopes) + len(names.regs) + len(groups) > 145:
                 continue
             labels = set()
@@ -751,6 +808,8 @@ def closed_intervals(
                 for value in values:
                     names.values[value] = label
                 names.scopes[label] = start + 1, end
+                if expanded and end < len(cfg.code):
+                    names.closed_captures[label] = start, end
                 if end in checked_loops:
                     names.loop_captures[label] = start, end
                 labels.add(label)
