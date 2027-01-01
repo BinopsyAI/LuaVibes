@@ -251,6 +251,7 @@ class Lifter:
                         visible,
                         capture_names,
                         split_reused=puc51,
+                        jit_reused=variant == "normalized" and infer_loop_captures,
                     )
                 )
                 separate.update(

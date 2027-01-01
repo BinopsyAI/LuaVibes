@@ -131,6 +131,7 @@ def iterator_captures(
     slots: dict[int, set[str]],
     *,
     split_reused: bool,
+    jit_reused: bool = False,
 ) -> set[int]:
     """Recognize a captured iteration variable closed immediately at its latch."""
     cfg = ssa.cfg
@@ -145,6 +146,7 @@ def iterator_captures(
         for pc, writes in enumerate(ssa.writes):
             for reg in writes:
                 first_write.setdefault(reg, pc)
+    if split_reused or jit_reused:
         merged = {
             v
             for group in ssa.phis.values()
@@ -152,6 +154,7 @@ def iterator_captures(
             for v in phi.incoming.values()
         }
     result = set()
+    jit_loops: dict[int, list[tuple[int, int, int, Value]]] = defaultdict(list)
     for pc in range(len(cfg.code)):
         loop = _iteration(cfg.code, pc)
         if loop is None:
@@ -167,6 +170,18 @@ def iterator_captures(
             # The earlier one can be the only reachable close. In Lua 5.1
             # a break closes the same binding and jumps past the latch.
             ends = [at for at, mask in masks.items() if mask & (1 << reg)]
+            if (
+                jit_reused
+                and cfg.code[pc].name == "TFORLOOP"
+                and cfg.code[pc - 1].name == "CLOSE"
+                and pc - 1 in ends
+                and (owner := ssa.writes[pc].get(reg)) is not None
+                and owner not in merged
+                and all(start <= use < pc - 1 for use in ssa.uses.get(owner, ()))
+                and not any(reg in row for row in ssa.writes[start:pc])
+                and not any(reg in row and row[reg] != owner for row in ssa.reads[start:pc])
+            ):
+                jit_loops[reg].append((start, pc - 1, first, owner))
             if not ends or any(
                 at != pc - 1
                 and not (
@@ -211,6 +226,34 @@ def iterator_captures(
                     # iteration. Do not mark earlier scratch uses of its slot
                     # as upvalue accesses.
                     slots[reg] = {_iteration_label(names, start, first, owner)}
+    for reg, loops in jit_loops.items():
+        if len(loops) < 2:
+            continue
+        # A LuaJIT slot can be reused by a sibling loop, or by one
+        # following it. Require every capture and close to belong to a
+        # distinct iteration binding before removing the shared cell.
+        starts = [start for start, _, _, _ in loops]
+        stops = [end + 1 for _, end, _, _ in loops]
+        bit = 1 << reg
+        if any(
+            stop > start or any(mask & bit for mask in visible[stop:start])
+            for stop, start in zip([0, *stops], [*starts, len(visible)], strict=True)
+        ):
+            continue
+        releasing_closes = {at for at, mask in masks.items() if mask & bit}
+        if releasing_closes != {end for _, end, _, _ in loops}:
+            continue
+        owners = {owner: (start, end) for start, end, _, owner in loops}
+        if any(
+            (owner := ssa.reads[pc].get(reg)) not in owners
+            or not owners[owner][0] <= pc < owners[owner][1]
+            for pc in captured[reg]
+        ):
+            continue
+        slots[reg] = {
+            _iteration_label(names, start, first, owner) for start, _, first, owner in loops
+        }
+        result.add(reg)
     return result
 
 
@@ -938,18 +981,18 @@ def closed_intervals(
     loop_locals: dict[int, tuple[int, int]] = {}
     # A 5.1 while loop closes its body locals immediately before jumping back.
     while_closes: dict[int, int] = {}
-    generic_bodies: list[tuple[int, int, int]] = []
+    for_bodies: list[tuple[int, int, int]] = []
     captures: dict[int, list[int]] = {}
     closes: list[tuple[int, int]] = []
     for op in cfg.code:
         if (
-            terminal_captures
+            (terminal_captures or jit_closes is not None)
             and infer_loop_captures
-            and op.name == "TFORLOOP"
-            and (generic := _iteration(cfg.code, op.pc, require_close=False))
+            and (op.name == "TFORLOOP" or (terminal_captures and op.name == "FORLOOP"))
+            and (iteration := _iteration(cfg.code, op.pc, require_close=False))
         ):
-            head, _, first, count = generic
-            generic_bodies.append((head, op.pc, first + count))
+            head, _, first, count = iteration
+            for_bodies.append((head, op.pc, first + count))
         if op.name == "CLOSURE":
             for reg in cfg.effects[op.pc].reads:
                 if reg >= params and reg not in excluded:
@@ -1079,7 +1122,7 @@ def closed_intervals(
                     expanded = True
                     continue
             if end in groups:
-                if physical_close or terminal_tail:
+                if physical_close or terminal_tail or end in checked_loops:
                     start, values = groups[end]
                     if not start < pc < end or ssa.reads[pc].get(reg) not in values:
                         break
@@ -1088,16 +1131,41 @@ def closed_intervals(
             if not value or not value[1]:
                 break
             start = ssa.lifetimes[value][0]
-            generic_head = (
+            # LuaJIT lowers a forward UCLO to CLOSE followed by JMP.
+            # When the jump skips an else arm, the close can be earlier
+            # than the instruction immediately before the loop latch.
+            jit_arm_target = None
+            if (
+                not terminal
+                and infer_closed_captures
+                and (jit_closes or {}).get(end, 0) & (1 << reg)
+                and end + 1 < len(cfg.code)
+                and cfg.owner[end] == cfg.owner[end + 1]
+            ):
+                jump = cfg.code[end + 1]
+                if (
+                    jump.name == "JMP"
+                    and jump.target is not None
+                    and end + 2 < jump.target < len(cfg.code)
+                    and not visible[jump.target] & (1 << reg)
+                ):
+                    jit_arm_target = jump.target
+            for_head = (
                 max(
                     (
                         head
-                        for head, latch, floor in generic_bodies
-                        if head <= start < pc < end < latch and cfg.code[end].a >= floor
+                        for head, latch, floor in for_bodies
+                        if head <= start < pc < end < latch
+                        and cfg.code[end].a >= floor
+                        and cfg.dominates(cfg.owner[head], cfg.owner[start])
+                        and (
+                            physical_close
+                            or (jit_arm_target is not None and jit_arm_target <= latch)
+                        )
                     ),
                     default=-1,
                 )
-                if physical_close and infer_closed_captures
+                if (physical_close and infer_closed_captures) or jit_arm_target is not None
                 else -1
             )
             through_test = False
@@ -1106,9 +1174,10 @@ def closed_intervals(
                 through_test = True
                 expanded = True
             if (
-                generic_head >= 0
+                physical_close
+                and for_head >= 0
                 and (initial := _loop_capture_initializer(ssa, start, value)) is not None
-                and (init_pc := ssa.lifetimes[initial][0]) >= generic_head
+                and (init_pc := ssa.lifetimes[initial][0]) >= for_head
                 and cfg.dominates(cfg.owner[init_pc], cfg.owner[end])
             ):
                 start, value = init_pc, initial
@@ -1152,7 +1221,7 @@ def closed_intervals(
                     head_pc = while_closes.get(end, -1)
                 if (
                     not loop_body
-                    and 0 <= generic_head <= start
+                    and 0 <= for_head <= start
                     and cfg.dominates(cfg.owner[start], cfg.owner[pc])
                     and cfg.dominates(cfg.owner[start], cfg.owner[end])
                 ):
@@ -1281,7 +1350,11 @@ def closed_intervals(
             # lifetime past its end, even with a use at the same PC.
             if any(
                 (v in merged and not merged[v] <= values)
-                or (physical_close and v in phi_inputs and not phi_inputs[v] <= values)
+                or (
+                    (physical_close or (jit_arm_target is not None and end in checked_loops))
+                    and v in phi_inputs
+                    and not phi_inputs[v] <= values
+                )
                 or any(not start <= use < end for use in ssa.uses.get(v, ()))
                 for v in values
             ):

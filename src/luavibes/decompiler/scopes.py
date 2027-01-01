@@ -155,7 +155,7 @@ def declared_loop_captures(items: list[Statement], lift: Lifter) -> bool:
                             for slot in stmt.lhs
                             if expected.get(slot.text) == (stmt.pc, body_end)
                         )
-                if puc51 and loop.kind == "forin":
+                if puc51:
                     for item in block:
                         for scope in item.walk():
                             if scope.kind not in ("do", "if"):
@@ -168,7 +168,11 @@ def declared_loop_captures(items: list[Statement], lift: Lifter) -> bool:
                                     if scope.kind == "do" and scope.latch is not None
                                     else _arm_end(branch)
                                 )
-                                if 0 <= close < end and lift.code[close].name == "CLOSE":
+                                # A final numeric-for arm can close directly
+                                # before FORLOOP when the index is not captured.
+                                if (
+                                    0 <= close < end or (close == end and loop.kind == "for")
+                                ) and lift.code[close].name == "CLOSE":
                                     declared.update(
                                         slot.text
                                         for stmt in branch
@@ -177,16 +181,30 @@ def declared_loop_captures(items: list[Statement], lift: Lifter) -> bool:
                                         if expected.get(slot.text) == (stmt.pc, close)
                                     )
                 if lift.folder.jit:
-                    # A trailing elseif has its own lexical arm. The
-                    # inferred binding must still end at its proven close.
-                    for scope in block[-1].walk():
-                        if scope.kind != "if":
-                            continue
-                        for branch in (scope.body, scope.other):
-                            if not branch:
+                    # A branch can close its locals either at the latch or
+                    # on a forward jump over the sibling arm.
+                    for part in block if loop.kind == "forin" else block[-1:]:
+                        for scope in part.walk():
+                            if scope.kind != "if":
                                 continue
-                            close = _arm_end(branch)
-                            if close in (end - 1, end) and lift.code[close].name == "CLOSE":
+                            for branch in (scope.body, scope.other):
+                                if not branch:
+                                    continue
+                                close = _arm_end(branch)
+                                if not 0 <= close <= end or lift.code[close].name != "CLOSE":
+                                    continue
+                                if part is not block[-1] or close not in (end - 1, end):
+                                    jump = lift.code[close + 1]
+                                    if (
+                                        loop.kind != "forin"
+                                        or branch is not scope.body
+                                        or not scope.other
+                                        or jump.name != "JMP"
+                                        or jump.target is None
+                                        or not close + 2 < jump.target <= end + 1
+                                        or _arm_end(scope.other) > jump.target
+                                    ):
+                                        continue
                                 declared.update(
                                     slot.text
                                     for stmt in branch
