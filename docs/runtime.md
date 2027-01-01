@@ -312,6 +312,8 @@ The VM charges line hooks to the same instruction budget as the program. When a 
 
 The report records the initial timeout in `full_status`. If the original runs disagreed or the function has only one instruction, `retry_skipped` explains why subdivision stopped. Each entry in `windows` gives the range, depth, digest of the instrumented copy, completion status and number of accepted positions. A `packet-limit` entry identifies a copy that would have exceeded the maximum packet size and was never sent. A completed window contributes events only if its result agrees with every uninstrumented original run. An interrupted window contributes none. The behavior grade comes from the ordinary runs.
 
+An explicit callback may spend its own instruction budget on line hooks. If the full trace and every attempted window hit that limit, the runner tries one `initial_call_trace`. This records lines during the initial call only. It still executes every requested callback with its original instruction budget. The report accepts positions only when at least one was observed and the digest of the entire sequence matches every ordinary original run. This retry cannot show a later callback re-entering the selected function.
+
 Line hooks provide a lower bound on execution. A test and its following jump can produce a single event. Missing events do not prove that an instruction was unreachable. An executed line in one function says nothing about a child that was never called.
 
 ## Checking the runner

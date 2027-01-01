@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 import runtime_coverage
 from check_runtime import read_vectors
-from runtime_compare import Input, Pair, fingerprint, prepare
+from runtime_compare import Input, Invocation, Pair, fingerprint, prepare
 from runtime_coverage import events, line_report
 from runtime_vm import Reply
 
@@ -222,10 +222,119 @@ def test_position_retries_are_bounded(fixtures: Any, monkeypatch: pytest.MonkeyP
     assert all(not w["observed"] and 1 <= w["depth"] <= 3 for w in trial["windows"])
 
 
+@pytest.mark.parametrize("module", [False, True])
+def test_followup_limit_can_use_an_initial_call_trace(
+    fixtures: Any, monkeypatch: pytest.MonkeyPatch, module: bool
+) -> None:
+    raw = (fixtures / "dialects/luajit-v2.1-strip.luac").read_bytes()
+    path = "main" if module else "main.1"
+    pair = prepare(raw, path, module=module, allow_captures=True)
+    original = b"ok|0:|0:;1:i3|0:"
+    different = b"ok|0:|0:;1:i4|0:"
+    agreed = dict(status="ok", sha256=fingerprint(Reply(0, original)))
+    changed = dict(status="ok", sha256=fingerprint(Reply(0, different)))
+    result = dict(
+        libraries=False,
+        vectors=[dict(index=i, original=[agreed, changed if i == 4 else agreed]) for i in range(7)],
+    )
+    vectors = [
+        dict(
+            args=[i],
+            captures=[None] * pair.capture_count,
+            calls=1,
+            invoke=(Invocation((i,)),) if i != 5 else (),
+        )
+        for i in range(7)
+    ]
+    calls = []
+    marker = b"N" if module else b"I"
+
+    def simulate(profile: str, packets: list[bytes]) -> list[Reply]:
+        if packets[0][:1] == marker.lower():
+            assert len(packets) == 3 and calls
+            assert [marker + p[1:] for p in packets] == calls[0][:3]
+            calls.append(packets)
+            return [
+                Reply(0, b"pc|1|" + original),
+                Reply(0, b"pc|2|" + different),
+                Reply(0, b"pc||" + original),
+            ]
+        assert all(p.startswith(marker + b"\n") for p in packets)
+        # One vector completes successfully in a window. Another times
+        # out outside the VM. Neither should get a callback retry.
+        answers = [Reply(0, b"pc||limit") for _ in packets]
+        if len(calls) == 1:
+            answers[3] = Reply(0, b"pc|1|" + original)
+            answers[-1] = Reply(301, b"")
+        calls.append(packets)
+        return answers
+
+    monkeypatch.setattr(runtime_coverage, "run_guest", simulate)
+    report = line_report(load(raw), path, pair, vectors, result)
+    a, b, c, d, e, f, g = report["trials"]
+    assert a["accepted"] and a["pcs"] == [1] and report["observed"] == 1
+    assert a["initial_call_trace"] == dict(status="ok", accepted=True, observed=1)
+    for failed in (b, c):
+        assert not failed["accepted"] and not failed["pcs"]
+        assert failed["initial_call_trace"] == dict(status="ok", accepted=False, observed=0)
+    assert d["accepted"] and d["pcs"] == [1]
+    assert e["retry_skipped"] == "unconfirmed-original"
+    assert all("initial_call_trace" not in t for t in (d, e, f, g))
+    assert sum(packets[0][:1] == marker.lower() for packets in calls) == 1
+
+
 if os.environ.get("LUAVIBES_TEST_KVM") == "1":
     from check_runtime import evaluate
     from runtime_engines import compiler_path
     from validate import execute
+
+    @pytest.mark.parametrize("profile", ["lua51", "lua54", "lua55", "lnum32", "luajit-fr1"])
+    @pytest.mark.parametrize("module", [True, False])
+    def test_initial_only_hook_still_runs_and_limits_callbacks(profile: str, module: bool) -> None:
+        from pattern_compilers import Compiler
+        from runtime_compare import outcome
+        from runtime_lines import with_pc_lines
+        from runtime_vm import run_guest
+
+        body = """return function(n)
+            if n<0 then while true do end end
+            local total=0
+            for i=1,n do total=total+i end
+            return total
+        end"""
+        src = body if module else "return function() " + body + " end"
+        if profile.startswith("luajit"):
+            data = Compiler("luajit", profile, "strip").dump(src)
+        elif profile == "lnum32":
+            data = Compiler("lnum", profile, "strip").dump(src)
+        else:
+            data = execute([str(compiler_path(profile)), "-s", "-o", "-", "-"], src.encode())[0]
+        pair = prepare(data, "main" if module else "main.0", module=module)
+        marker = b"N" if module else b"I"
+        marked = with_pc_lines(pair.original)
+        requests = []
+        for n in (5000, 5001, -1):
+            original = pair.packets([], invoke=(Invocation((n,)),))[0]
+            prefix = original.split(b"\n", 2)[2]
+            assert prefix.startswith(pair.original)
+            payload = (
+                b"\n" + str(len(marked)).encode() + b"\n" + marked + prefix[len(pair.original) :]
+            )
+            requests.extend([original, marker + payload, marker.lower() + payload])
+        replies = run_guest(profile, requests)
+        seen = []
+        for index in (0, 3, 6):
+            plain, full, initial = replies[index : index + 3]
+            words = len(load(pair.original).main.code)
+            pcs, record = events(initial, words)
+            assert record == plain
+            if index == 6:
+                assert outcome(record) == "timeout"
+            else:
+                assert pcs and outcome(record) == "ok"
+                assert outcome(events(full, words)[1]) in ("ok", "timeout")
+                seen.append(record)
+        assert seen[0] != seen[1]
 
     @pytest.mark.parametrize("profile", ["lua51", "lua54", "lua55"])
     def test_real_events_cross_conditional_paths(profile: str) -> None:

@@ -5,6 +5,8 @@ local hook, unpack = debug.sethook, table.unpack or unpack
 local format, byte, char = string.format, string.byte, string.char
 local mode = read("*l")
 local dump = string.dump
+local initial_only = mode=="i" or mode=="n"
+if initial_only then mode=mode=="i" and "I" or "N" end
 local trace = mode=="I" or mode=="N"
 if trace then mode=mode=="I" and "B" or "M" end
 local size = tonumber(read("*l"))
@@ -710,9 +712,16 @@ local phase,steps,output_count="load",{},nil
 -- Longer callback plans share the same total follow-up budget as three
 -- full calls. The selected function keeps its original line-event budget.
 local callback_budget=math.floor(150000/math.max(3,#invocations))
-local function observe(f,values,budget)
+local function observe(f,values,budget,followup)
   phase="call"
-  if trace then hook(line_event,"l",budget) else hook(limit,"",budget) end
+  -- An explicit invocation can spend its budget handling line hooks,
+  -- even when it never re-enters the selected frame. A retry can record
+  -- only the initial call while still running and charging every callback.
+  if trace and not (initial_only and followup) then
+    hook(line_event,"l",budget)
+  else
+    hook(limit,"",budget)
+  end
   local outcome=pack(f(unpack(values,1,values.n)))
   hook()
   phase="output"
@@ -744,7 +753,7 @@ local function run()
     if type(fn)~="function" or pending[fn]==nil then error(unsupported,0) end
     local info=debug.getinfo(fn,"S")
     if info.what~="Lua" or info.source==driver_source then error(unsupported,0) end
-    observe(fn,call.args,callback_budget)
+    observe(fn,call.args,callback_budget,true)
     pending[fn]=false
   end
   for _,unobserved in pairs(pending) do

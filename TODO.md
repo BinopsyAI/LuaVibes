@@ -115,6 +115,7 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 - [x] Run a direct control on every function entering priority 4 and try invoking callbacks reachable from those results and events.
 - [x] Record additional environment and stream calls with explicit data-only fixtures. Check that unconfigured operations stay blocked and earlier input IDs keep their meaning.
 - [x] Generate reviewable JSON inputs from register uses. Follow aliased fields, branch joins and captured values that change between closure creation and return.
+- [x] Retry position recording when line hooks exhaust a follow-up call. Keep the same callback budget and compare the full result before accepting any positions.
 
 ## Completion criteria
 

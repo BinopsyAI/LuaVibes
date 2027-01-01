@@ -67,7 +67,7 @@ def line_report(
         if line["function"] == target and line["pc"] is not None:
             anchors.setdefault(line["pc"], []).append(line["generated_line"])
 
-    def replies(body: bytes, indices: list[int]) -> Iterator[Reply]:
+    def replies(body: bytes, indices: list[int], *, initial_only: bool = False) -> Iterator[Reply]:
         batch: list[bytes] = []
         size = 0
         for index in indices:
@@ -87,9 +87,10 @@ def line_report(
                 allow_global_writes=item.get("allow_global_writes", False),
                 wide=pair.capture_table,
             )
-            if body is marked:
+            if body is marked and not initial_only:
                 sizes.append(len(data))
-            data = (b"N" if pair.module else b"I") + data[1:]
+            marker = b"N" if pair.module else b"I"
+            data = (marker.lower() if initial_only else marker) + data[1:]
             if len(batch) >= MAX_BATCH or size + len(data) > MAX_INPUT:
                 yield from run_guest(pair.profile, batch)
                 batch = []
@@ -102,6 +103,7 @@ def line_report(
     sizes: list[int] = []
     trials: list[dict[str, Any]] = []
     limited: list[int] = []
+    callback_limits: set[int] = set()
     for r, baseline in zip(
         replies(marked, list(range(len(vectors)))), result["vectors"], strict=True
     ):
@@ -122,11 +124,15 @@ def line_report(
             trial["full_status"] = "timeout"
             if not agreed:
                 trial["retry_skipped"] = "unconfirmed-original"
-            elif len(code) <= 1:
-                trial["retry_skipped"] = "single-instruction"
             else:
-                trial["windows"] = []
-                limited.append(len(trials))
+                i = len(trials)
+                if vectors[i].get("invoke"):
+                    callback_limits.add(i)
+                if len(code) > 1:
+                    trial["windows"] = []
+                    limited.append(i)
+                elif i not in callback_limits:
+                    trial["retry_skipped"] = "single-instruction"
         trials.append(trial)
 
     def window(lo: int, hi: int, retry: list[int], depth: int) -> list[int]:
@@ -140,6 +146,7 @@ def line_report(
             if sizes[i] + delta <= MAX_PACKET:
                 indices.append(i)
             else:
+                callback_limits.discard(i)
                 trials[i]["windows"].append(
                     dict(interval, status="packet-limit", accepted=False, observed=0)
                 )
@@ -160,11 +167,13 @@ def line_report(
                     observed=len(hits) if accepted else 0,
                 )
             )
+            if regular.status == 0 and regular.output == b"limit":
+                failed.append(i)
+            else:
+                callback_limits.discard(i)
             if accepted:
                 trial["accepted"] = True
                 trial["pcs"].extend(hits)
-            elif regular.status == 0 and regular.output == b"limit":
-                failed.append(i)
         return failed
 
     if limited:
@@ -184,6 +193,24 @@ def line_report(
                     pending.append((first, last, failed, depth + 1))
         for i in limited:
             trials[i]["pcs"].sort()
+    # A hook in a callback can exhaust its own budget for every window.
+    # Try the full function once with line hooks limited to the initial
+    # call. All follow-ups still run and must reproduce the entire digest.
+    initial = sorted(callback_limits)
+    for i, reply in zip(initial, replies(marked, initial, initial_only=True), strict=True):
+        hits, regular = events(reply, len(code))
+        accepted = (
+            bool(hits)
+            and outcome(regular) == "ok"
+            and fingerprint(regular) == result["vectors"][i]["original"][0]["sha256"]
+        )
+        trial = trials[i]
+        trial["initial_call_trace"] = dict(
+            status=outcome(regular), accepted=accepted, observed=len(hits) if accepted else 0
+        )
+        if accepted:
+            trial["accepted"] = True
+            trial["pcs"] = hits
     observed = {pc for trial in trials for pc in trial["pcs"]}
     details = []
     for op in code:
