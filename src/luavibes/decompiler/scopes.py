@@ -8,7 +8,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from .ast import Expr, Statement
-from .bindings import close_level, loop_depth
+from .bindings import close_level, loop_depth, short_circuit_call
 
 if TYPE_CHECKING:
     from .lift import Lifter
@@ -140,6 +140,28 @@ def declared_loop_captures(items: list[Statement], lift: Lifter) -> bool:
     return declared == expected.keys()
 
 
+def _closed_capture_entry(
+    declaration: Statement, plan: tuple[int, int] | None, end: int
+) -> int | None:
+    if plan is None or plan[1] != end:
+        return None
+    start = plan[0]
+    if declaration.pc == start:
+        return start
+    # A folded short circuit uses the fallback write as its assignment PC,
+    # but the call in its left operand is the dominating initializer.
+    if (
+        declaration.start <= start <= declaration.last
+        and len(declaration.lhs) == len(declaration.rhs) == 1
+        and (rhs := declaration.rhs[0]).kind == "bin"
+        and rhs.text in ("and", "or")
+        and rhs.args[0].kind in ("call", "method")
+        and rhs.args[0].pc == start
+    ):
+        return start
+    return None
+
+
 def declared_closed_captures(items: list[Statement], lift: Lifter) -> bool:
     """Require every new lexical binding to end at the proven physical close."""
     pending = dict(lift.names.closed_captures)
@@ -164,7 +186,10 @@ def declared_closed_captures(items: list[Statement], lift: Lifter) -> bool:
                 for statement in block:
                     if statement.local:
                         for slot in statement.lhs:
-                            if pending.get(slot.text) == (statement.pc, end):
+                            if (
+                                _closed_capture_entry(statement, pending.get(slot.text), end)
+                                is not None
+                            ):
                                 del pending[slot.text]
     return not pending
 
@@ -904,6 +929,19 @@ def restore_scopes(items: list[Statement], lift: Lifter) -> None:
             start = active.pop(reg)
             region = out[start:]
             declaration = region[0]
+            entry = declaration.pc
+            if physical:
+                name = declaration.lhs[0].text
+                plan = lift.names.closed_captures.get(name)
+                if plan is None and lift.p.locals and (scope := lift.names.scopes.get(name)):
+                    first, last = scope
+                    if first == declaration.last + 1 and last == end:
+                        call = short_circuit_call(lift.ssa, lift.folder.visible, first, reg)
+                        if call is not None:
+                            plan = call, end
+                planned_entry = _closed_capture_entry(declaration, plan, end)
+                if planned_entry is not None:
+                    entry = planned_entry
             if (
                 declaration.start < 0
                 or declaration.last >= end
@@ -923,7 +961,7 @@ def restore_scopes(items: list[Statement], lift: Lifter) -> None:
                     )
                 )
                 or not lift.ssa.cfg.dominates(
-                    lift.ssa.cfg.owner[declaration.pc], lift.ssa.cfg.owner[anchors.get(end, end)]
+                    lift.ssa.cfg.owner[entry], lift.ssa.cfg.owner[anchors.get(end, end)]
                 )
                 or any(
                     t.kind

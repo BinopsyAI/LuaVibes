@@ -552,6 +552,35 @@ def _close_boundaries(
     return ends
 
 
+def short_circuit_call(ssa: SSA, visible: list[int], join: int, reg: int) -> int | None:
+    """Return the call that starts a private, single-register short circuit."""
+    cfg = ssa.cfg
+    phi = ssa.phis.get(join, {}).get(reg)
+    if join < 4 or phi is None or not ssa.private_join(phi, join - 4, join):
+        return None
+    call, test, jump, default = cfg.code[join - 4 : join]
+    if (
+        (call.name, call.a, call.c) == ("CALL", reg, 2)
+        and (test.name, test.a) == ("TEST", reg)
+        and cfg.owner[test.pc] == cfg.owner[call.pc]
+        and jump.name == "JMP"
+        and close_level(jump) < 0
+        and jump.target == join
+        and default.name in ("LOADK", "LOADBOOL")
+        and default.a == reg
+        and (default.name != "LOADBOOL" or default.c == 0)
+        and ssa.reads[test.pc].get(reg) == ssa.writes[call.pc].get(reg)
+        and not any(visible[q] & (1 << reg) for q in range(call.pc, join))
+        and phi.incoming
+        == {
+            cfg.owner[jump.pc]: ssa.writes[call.pc].get(reg),
+            cfg.owner[default.pc]: ssa.writes[default.pc].get(reg),
+        }
+    ):
+        return call.pc
+    return None
+
+
 def closed_intervals(
     ssa: SSA,
     names: Names,
@@ -677,6 +706,20 @@ def closed_intervals(
             if not value or not value[1]:
                 break
             start = ssa.lifetimes[value][0]
+            through_test = False
+            if (
+                not terminal
+                and (physical_close or (jit_closes or {}).get(end, 0) & (1 << reg))
+                and infer_closed_captures
+                and (call := short_circuit_call(ssa, visible, start, reg)) is not None
+                and ssa.phis[start][reg].value == value
+                and cfg.dominates(cfg.owner[call], cfg.owner[pc])
+                and cfg.dominates(cfg.owner[call], cfg.owner[end])
+            ):
+                value = ssa.writes[call][reg]
+                start = call
+                through_test = True
+                expanded = True
             if repeating[start] or (not terminal and repeating[end]):
                 loop_body = loop_locals.get(end)
                 if loop_body:
@@ -698,7 +741,7 @@ def closed_intervals(
                     ):
                         break
                     checked_loops.add(end)
-            elif cfg.owner[start] != cfg.owner[pc]:
+            elif cfg.owner[start] != cfg.owner[pc] and not through_test:
                 if not (
                     physical_close
                     and cfg.dominates(cfg.owner[start], cfg.owner[pc])

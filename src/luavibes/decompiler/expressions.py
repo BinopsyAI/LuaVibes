@@ -152,6 +152,52 @@ def _result_window(folder: Folder, stmt: Statement) -> bool:
     )
 
 
+def _saved_first_argument(
+    folder: Folder,
+    stmt: Statement,
+    pc: int,
+    part: Statement,
+    ref: Expr,
+    args: list[tuple[Expr, Statement]],
+) -> bool:
+    """Preserve the captured first argument's value before constructing the second."""
+    jit, ssa = folder.jit, folder.ssa
+    call = stmt.rhs[0]
+    op = ssa.cfg.code[pc]
+    if (
+        not jit
+        or op.name != "CALL"
+        or call.kind != "call"
+        or len(call.args) != 3
+        or call.args[1] is not ref
+        or ref.pc != pc
+        or ref.reg != op.a + 1 + jit.call_gap
+        or not 0 <= part.start == part.pc == part.last
+        or len(args) != 1
+    ):
+        return False
+    copy = ssa.cfg.code[part.pc]
+    arg, init = args[0]
+    if (
+        (copy.name, copy.a, copy.b) != ("MOVE", ref.reg, part.rhs[0].reg)
+        or arg is not call.args[2]
+        or (arg.reg, arg.pc) != (ref.reg + 1, pc)
+        or init.rhs[0].kind != "table"
+    ):
+        return False
+    if init.pc in folder.private_arguments:
+        return True
+    # Some writers store nil placeholders in the template itself.
+    # Only the fields already folded into it may precede the call.
+    table = ssa.writes[init.pc].get(arg.reg)
+    return (
+        init.pc in jit.templates
+        and table is not None
+        and ssa.reads[pc].get(arg.reg) == table
+        and all(k == pc or (k, arg.reg) in folder.consumed for k in ssa.uses[table])
+    )
+
+
 def _operands(
     folder: Folder, out: list[Statement], stmt: Statement, *, minimum: int | None = None
 ) -> None:
@@ -324,7 +370,11 @@ def _operands(
                 and folder.ssa.cfg.code[part.pc].name == "GETGLOBAL",
             )
             or folder.ssa.cfg.code[ref.pc].name == "MOVE"
-            or (value.kind == "reg" and value.text in folder.captured)
+            or (
+                value.kind == "reg"
+                and value.text in folder.captured
+                and not _saved_first_argument(folder, stmt, op.pc, part, ref, args)
+            )
             or not _before(root, ref, volatile, folder.delayed_method)
         ):
             break
@@ -1300,7 +1350,10 @@ def _jit_record(folder: Folder, out: list[Statement], store: Statement) -> bool:
         or store.lhs[0].kind not in ("field", "index")
         or (op := folder.ssa.cfg.code[store.pc]).name != "SETTABLE"
         or op.b < op.rk_base
-        or op.c != op.a + 1
+        or not (
+            op.c == op.a + 1
+            or (op.c < op.a and store.rhs[0].kind == "reg" and store.rhs[0].reg == op.c)
+        )
         or store.rhs[0].kind == "literal"
     ):
         return False
@@ -1309,14 +1362,17 @@ def _jit_record(folder: Folder, out: list[Statement], store: Statement) -> bool:
     if at is None or at < len(out) - 2:
         return False
     init = out[at]
+    argument = init.pc in folder.private_arguments
     if (
         init.pc not in folder.string_templates
-        or (jit.jit_tables[init.pc].dump_nil_keys and init.pc not in folder.private_arguments)
+        or (op.c < op.a and not argument)
+        or (jit.jit_tables[init.pc].dump_nil_keys and not argument)
         or jit.jit_tables[init.pc].capacity
     ):
         return False
     if (
-        jit.templates[init.pc]
+        not argument
+        and jit.templates[init.pc]
         and jit.jit_tables[init.pc].previous_object_pc <= jit.native_pcs[init.pc]
         and not any(x.kind == "pair" and x.pc > init.pc for x in init.rhs[0].args)
     ):
@@ -1334,9 +1390,11 @@ def _jit_record(folder: Folder, out: list[Statement], store: Statement) -> bool:
             return False
         candidate.start = tmp.start
         candidate.rhs = (value,)
-    if (
-        init.last + 1 != candidate.start
-        or folder._field_order(replace(candidate, last=store.pc - 1), store) != "value"
+    # The private allocation can only be filled and passed onward. Its
+    # contiguous stores establish field order even without pool evidence.
+    if init.last + 1 != candidate.start or (
+        not argument
+        and folder._field_order(replace(candidate, last=store.pc - 1), store) != "value"
     ):
         return False
     table = init.rhs[0]

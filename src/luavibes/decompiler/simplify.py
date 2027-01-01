@@ -1162,9 +1162,17 @@ def _group(
     assigned_before: set[str] = set()
     for s in items:
         s = _explicit_fallback(s, folder)
-        if s.kind == "if" and not s.other and len(s.body) == 1 and _assignment(s.body[0]):
+        write = s.body[0] if s.kind == "if" and not s.other and len(s.body) == 1 else None
+        if (
+            write is not None
+            and folder.jit
+            and (choice := folder._literal_argument(write)) is not None
+            and folder._choice_slot(write)
+        ):
+            # Consider the private choice while folding the surrounding test.
+            write = choice
+        if write is not None and _assignment(write):
             test, positive = _as_test(s.rhs[0])
-            write = s.body[0]
             assigned = bool(result and _assignment(result[-1]) and _same(result[-1].lhs[0], test))
             # An established local can receive a value *before* a
             # separate test. Combining the two into x = t.k or value

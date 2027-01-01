@@ -4,8 +4,8 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 
 | Priority | Status | Work | Evidence needed |
 |---|---|---|---|
-| 1 | In progress | Structural reconstruction without a runtime match | Registered callbacks now yield verified assisted matches. Continue with typed input and dependency models and compare the changed instructions. |
-| 2 | Queued | Structural reconstruction with assisted matches only | Isolate the dependency on a substitute and try the same operation with explicit arguments and captures. |
+| 1 | Tested, open cases remain | Structural reconstruction without a runtime match | The first pass covered registered callbacks, typed inputs, simulated dependencies and lexical recovery. Retest unresolved cases as the compiler and input models improve. |
+| 2 | In progress | Structural reconstruction with assisted matches only | Repeat assisted inputs without global substitutes, check reachable returns, then pursue exact reconstruction. |
 | 3 | Queued | Structural reconstruction with a direct match | Recover compiler choices, including register reuse, branch layout, closure bindings, and table construction. Recompile and compare the executable fields. |
 | 4 | Queued | Exact reconstruction without a runtime match | Exercise unobserved paths with typed inputs, bounded callbacks, and observable results. |
 | 5 | Backlog | Exact reconstruction with assisted matches only | Seek a direct match without automatic global substitutes. |
@@ -50,6 +50,9 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 - [x] Verify that recovered Lua 5.1 locals end at the intended close. Fall back to explicit storage if an assignment would retain a value longer, and check collection through weak tables.
 - [x] Preserve distinct closed and recursive LuaJIT captures in the same slot, including native field keys expanded by the intermediate representation.
 - [x] Recognize a Lua 5.1 close before an implicit return and preserve method-call register allocation around table reads.
+- [x] Restore a captured short-circuit initializer only when its call dominates the capture and the closing instruction.
+- [x] Recover private LuaJIT argument records and keep a captured first argument ahead of fields that can change it.
+- [x] Rejoin a literal choice nested in a logical assignment without losing lazy evaluation or changing falsy results.
 
 ## Completion criteria
 
