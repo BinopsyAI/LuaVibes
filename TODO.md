@@ -73,6 +73,10 @@ The starting point is [v0.7.2](https://github.com/BinopsyAI/LuaVibes/releases/ta
 - [x] Rebuild nested LuaJIT 2.0 constructors when the child lifetimes, object order and stored keys agree.
 - [x] Recover interleaved literal and computed fields while preserving the order of calls and keeping live-table rendering separate.
 - [x] Isolate variation in the length of a sparse input table with an independent control. Retain the inconclusive result and compare dense inputs separately.
+- [x] Recover a single LuaJIT loop when several arms jump back to the same header and the final loop jump is unreachable.
+- [x] Preserve nil, false and single-result calls in interleaved Lua 5.1 return expressions.
+- [x] Rejoin nested method calls and their optional arguments, including a final argument that returns multiple values.
+- [x] Recheck direct runtime controls and expand instruction coverage on paths where the reconstruction differs.
 
 ## Completion criteria
 

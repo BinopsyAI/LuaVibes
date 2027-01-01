@@ -15,7 +15,7 @@ from ..opcodes import OpcodeTable, instructions
 from ..patterns.policy import Evidence
 from ..patterns.signatures import profile
 from .ast import Expr, Statement, render
-from .expressions import recover_values
+from .expressions import recover_return_joins, recover_values
 from .hints import NameHint, suggestions, surviving_slots
 from .iterators import iterator_aliases, restore_initializers, stripped_iterators
 from .jit_borders import preserve_iterated_hashes, preserve_sparse_tables, trimmed_open_lists
@@ -1207,6 +1207,8 @@ def _reconstruct(
             lift.folder.legacy_order = LegacyOrder(p, ssa, live=jit_live_tables)
             lift.folder.private_arguments.update(lift.folder.legacy_order.returned_tree())
         flat = lift.run()
+        if version == "5.1" and not p.native_pcs and not p.stack_version:
+            recover_return_joins(lift.folder, flat)
         if version in ("5.4", "5.5"):
             capture_attributes(lift, upvalue_writes)
         # Pattern evidence uses original paths now. Diagnostics and map

@@ -1169,7 +1169,31 @@ def _private_test_initializer(
     phi = ssa.phis.get(join, {}).get(reg)
     previous = ssa.writes[producer.pc].get(reg)
     alternate = ssa.writes[fallback.pc].get(reg)
-    if (load.name, load.a, load.c) != ("CALL", reg, 2):
+    # The debug lifetime can start at the join, before the capture
+    # but after both operands of the local initializer. In stripped
+    # code, a first capture that alone reads this phi proves privacy.
+    private_lookup = (
+        folder.paired_tests
+        and load.name == "GETUPVAL"
+        and load.a == reg
+        and fallback.rhs[0].kind in ("call", "method")
+        and phi is not None
+        and (
+            (
+                folder.names.scopes.get(ref.text, (-1, -1))[0] == join
+                and ssa.entries.get((join, reg)) == phi.value
+            )
+            or (
+                ref.text not in folder.names.scopes
+                and (first := folder.first_capture.get(reg, -1)) >= join
+                and ssa.uses.get(phi.value) == [first]
+                and ssa.reads[first].get(reg) == phi.value
+                and cfg.code[first].name == "CLOSURE"
+                and cfg.owner[first] == cfg.owner[join]
+            )
+        )
+    )
+    if not private_lookup and (load.name, load.a, load.c) != ("CALL", reg, 2):
         # A read can occupy the scratch slot of a bare assignment.
         # Its sole consumer writes the name before LOADNIL reclaims
         # the same slot for a later local binding.
@@ -1195,7 +1219,9 @@ def _private_test_initializer(
             or ssa.uses.get(phi.value) != [join]
         ):
             return False
-    elif not folder.paired_tests or producer.rhs[0].kind not in ("call", "method"):
+    elif not private_lookup and (
+        not folder.paired_tests or producer.rhs[0].kind not in ("call", "method")
+    ):
         return False
     elif (
         phi is None

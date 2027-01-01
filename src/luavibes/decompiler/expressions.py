@@ -7,7 +7,7 @@ from dataclasses import replace
 
 from ..opcodes.tables import BINARY, UNARY
 from .assignments import assignments
-from .ast import Expr, Statement
+from .ast import Expr, Statement, invert
 from .fold import Folder, _before, _key, _record_minimum, _single_value, _table_sizes
 from .jit_tables import positional
 
@@ -93,6 +93,205 @@ def _private_value(
         and (uses == [ref.pc] or saved_receiver)
         and ssa.private_join(phi, part.start, end)
     )
+
+
+def _return_test(
+    folder: Folder, test: Statement, next_pc: int, *, copy: bool = False
+) -> Expr | None:
+    code = folder.ssa.cfg.code
+    if (
+        test.kind == "branch"
+        and len(test.rhs) == 1
+        and 0 <= test.start <= test.pc
+        and test.last == test.pc + 1 == next_pc - 1
+        and code[test.last].name == "JMP"
+        and code[test.last].target == test.dest
+        and (
+            code[test.pc].name == "TESTSET"
+            if copy
+            else not test.body and code[test.pc].name in ("TEST", "EQ", "LT", "LE")
+        )
+    ):
+        return replace(test.rhs[0], span=(test.start, test.last))
+    return None
+
+
+def _return_window(
+    folder: Folder, flat: list[Statement], stop: int
+) -> tuple[int, Statement] | None:
+    """Follow a PUC 5.1 result backward from its native Boolean materializer."""
+    ret = flat[stop]
+    if stop < 4 or ret.kind != "return" or len(ret.rhs) != 1 or ret.rhs[0].kind != "reg":
+        return None
+    ref = ret.rhs[0]
+    ssa = folder.ssa
+    cfg = ssa.cfg
+    code = cfg.code
+    end = ret.pc
+    reg = ref.reg
+    if (
+        not 3 <= ret.start == end
+        or reg < 0
+        or code[end].b != 2
+        or code[end].a != reg
+        or ref.text in folder.local_names
+        or folder.observed(ref, end)
+        or ssa.phis.get(end, {}).get(reg) is None
+    ):
+        return None
+    jump, no, yes = code[end - 3 : end]
+    if (
+        jump.name != "JMP"
+        or jump.target != end
+        or (no.name, no.a, no.b, no.c) != ("LOADBOOL", reg, 0, 1)
+        or (yes.name, yes.a, yes.b, yes.c) != ("LOADBOOL", reg, 1, 0)
+    ):
+        return None
+
+    def value(part: Statement, use: int) -> bool:
+        return (
+            _binding(part)
+            and (part.lhs[0].reg, part.lhs[0].text) == (reg, ref.text)
+            and (part.pc, use) not in folder.retained_slots
+            and (part.pc, use) not in folder.guidance.retain
+            and ssa.writes[part.pc].get(reg) is not None
+        )
+
+    at = stop - 1
+    for op, kind, literal in ((yes, "assign", "true"), (no, "assignjump", "false")):
+        loading = flat[at]
+        if loading.pc == op.pc:
+            if (
+                loading.kind != kind
+                or not loading.start == loading.last == op.pc
+                or len(loading.lhs) != 1
+                or (loading.lhs[0].reg, loading.lhs[0].text) != (reg, ref.text)
+                or loading.rhs != (Expr("literal", literal),)
+            ):
+                return None
+            at -= 1
+        elif cfg.owner[op.pc] in cfg.idom:
+            return None
+    transfer = flat[at]
+    tail = flat[at - 1]
+    if (
+        transfer.kind != "jump"
+        or transfer.body
+        or not transfer.start == transfer.pc == transfer.last == jump.pc
+        or tail.last + 1 != jump.pc
+        or not value(tail, end)
+    ):
+        return None
+
+    expr = _single_value(tail)
+    at -= 1
+    # A comparison can short-circuit to a literal. A TESTSET could
+    # instead preserve nil or a truthy non-Boolean in the result slot.
+    gate = flat[at - 1] if at else None
+    while gate is not None and stop - at < 64 and gate.dest in (no.pc, yes.pc):
+        predicate = _return_test(folder, gate, flat[at].start)
+        if predicate is None or code[gate.pc].name == "TEST":
+            break
+        positive = gate.dest == yes.pc
+        expr = Expr(
+            "bin", "or" if positive else "and", (predicate if positive else invert(predicate), expr)
+        )
+        at -= 1
+        gate = flat[at - 1] if at else None
+    if flat[at] is tail:
+        return None
+
+    joined_guard = False
+    while at and stop - at < 64:
+        tail_start = flat[at].start
+        test = flat[at - 1]
+        if (
+            test.dest != end
+            or not 0 <= test.pc < end
+            or (native := code[test.pc]).a != reg
+            or native.c not in (0, 1)
+        ):
+            break
+
+        if native.name == "TESTSET":
+            if (
+                _return_test(folder, test, tail_start, copy=True) is None
+                or len(test.body) != 1
+                or not test.start == test.pc
+                or not _binding(copy := test.body[0])
+                or (copy.lhs[0].reg, copy.lhs[0].text) != (reg, ref.text)
+                or copy.rhs[0].kind != "reg"
+                or copy.rhs[0].reg != native.b
+                or native.b >= reg
+            ):
+                break
+            left = replace(copy.rhs[0], span=(test.start, test.last))
+            at -= 1
+        else:
+            if at < 2 or native.name != "TEST":
+                break
+            part = flat[at - 2]
+            if (
+                _return_test(folder, test, tail_start) is None
+                or not part.last + 1 == test.start == test.pc
+                or not value(part, test.pc)
+                or ssa.reads[test.pc].get(reg) != ssa.writes[part.pc][reg]
+            ):
+                break
+            left = _single_value(part)
+            at -= 2
+
+        # A gate can skip an entire operand while its TEST returns the
+        # operand itself on the short-circuit path.
+        while at and stop - at < 64:
+            gate = flat[at - 1]
+            if gate.dest != tail_start:
+                break
+            predicate = _return_test(folder, gate, flat[at].start)
+            if predicate is None:
+                break
+            left = Expr(
+                "bin",
+                "and" if native.c else "or",
+                (invert(predicate) if native.c else predicate, left),
+            )
+            at -= 1
+            joined_guard = True
+        expr = Expr("bin", "or" if native.c else "and", (left, expr))
+
+    start = flat[at].start
+    if (
+        not joined_guard
+        or any(
+            node.reg >= reg or node.kind in ("function", "wrapped", "raw") for node in expr.walk()
+        )
+        or any(
+            (folder.visible and folder.visible[pc] >> reg)
+            or any(slot < reg for slot in cfg.effects[pc].writes)
+            or (
+                pc > start
+                and (block := cfg.blocks.get(pc)) is not None
+                and any(
+                    pred < 0 or not start <= cfg.blocks[pred].stop - 1 < end
+                    for pred in block.predecessors
+                )
+            )
+            for pc in range(start, end + 1)
+        )
+    ):
+        return None
+    return at, replace(ret, start=start, rhs=(expr,))
+
+
+def recover_return_joins(folder: Folder, flat: list[Statement]) -> None:
+    """Fold private value joins before their branches become statement guards."""
+    stop = len(flat) - 1
+    while stop >= 0:
+        if (joined := _return_window(folder, flat, stop)) is not None:
+            start, ret = joined
+            flat[start : stop + 1] = [ret]
+            stop = start
+        stop -= 1
 
 
 def _result_window(folder: Folder, stmt: Statement) -> bool:
@@ -411,8 +610,10 @@ def _operands(
         root = root.substitute(ref, _single_value(part))
     stmt.start, stmt.rhs = end, root.args
     del out[-len(args) :]
-    if minimum is None and out and root.args[0].kind == "call":
-        _method_call(folder, out, stmt)
+    puc51 = folder.paired_tests and not folder.jit
+    if minimum is None and out and (root.args[0].kind == "call" or puc51):
+        if _method_call(folder, out, stmt) and puc51:
+            _enclosing_call_window(folder, out, stmt)
 
 
 def _parallel_upvalues(folder: Folder, out: list[Statement], stmt: Statement) -> None:
@@ -909,15 +1110,15 @@ def _tested_method_receiver(folder: Folder, out: list[Statement], stmt: Statemen
     stmt.start = out.pop().start
 
 
-def _method_call(folder: Folder, out: list[Statement], stmt: Statement) -> None:
+def _method_call(folder: Folder, out: list[Statement], stmt: Statement) -> bool:
     """Retry the receiver lookup after folding a branch inside its arguments."""
     prev = out[-1]
     if prev.last + 1 != stmt.start or stmt.start in folder.targets:
-        return
+        return False
     if folder.jit:
         count = folder._saved_method(out, len(out), stmt)
         if not count:
-            return
+            return False
     else:
         if (
             prev.kind != "assign"
@@ -925,11 +1126,11 @@ def _method_call(folder: Folder, out: list[Statement], stmt: Statement) -> None:
             or len(prev.rhs) != 2
             or folder.ssa.cfg.code[prev.pc].name != "SELF"
         ):
-            return
+            return False
         # The lifter reversed the pair for the parallel assignment.
         lookup = replace(prev, lhs=prev.lhs[::-1], rhs=prev.rhs[::-1])
         if not folder._method(lookup, stmt):
-            return
+            return False
         count = 1
     stmt.start = out[-count].start
     del out[-count:]
@@ -940,6 +1141,42 @@ def _method_call(folder: Folder, out: list[Statement], stmt: Statement) -> None:
         and stmt.start not in folder.targets
         and folder._fold(out[-1], stmt)
     ):
+        stmt.start = out.pop().start
+    return True
+
+
+def _enclosing_call_window(folder: Folder, out: list[Statement], stmt: Statement) -> None:
+    """Rejoin earlier call operands exposed by a recovered method."""
+    code = folder.ssa.cfg.code
+    while out and out[-1].last + 1 == stmt.start and stmt.start not in folder.targets:
+        part = out[-1]
+        if not _binding(part):
+            if _method_call(folder, out, stmt):
+                continue
+            break
+        reg = part.lhs[0].reg
+        # A separate source binding would need a MOVE into this call frame.
+        # Rejoin only a definition already feeding the frame's native operand.
+        ref = next(
+            (
+                arg
+                for expr in stmt.rhs
+                for call in expr.walk()
+                if call.kind == "call"
+                and call.pc >= 0
+                and code[call.pc].name in ("CALL", "TAILCALL")
+                and 0 <= (offset := reg - code[call.pc].a) < len(call.args)
+                and (arg := call.args[offset]).kind == "reg"
+                and (arg.reg, arg.pc) == (reg, call.pc)
+            ),
+            None,
+        )
+        if (
+            ref is None
+            or not _private_value(folder, part, ref, stmt.start)
+            or not folder._fold(part, stmt)
+        ):
+            break
         stmt.start = out.pop().start
 
 
@@ -1558,6 +1795,38 @@ def _record(folder: Folder, out: list[Statement], store: Statement) -> None:
     cfg = folder.ssa.cfg
     alloc = cfg.code[init.pc]
     if alloc.name != "NEWTABLE":
+        # Operand recovery may have finished the calls inside a lazy
+        # field whose joined value still lives in a separate scratch slot.
+        op = cfg.code[store.pc]
+        if (
+            folder.jit
+            or op.version != "5.1"
+            or op.name != "SETTABLE"
+            or op.b < op.rk_base
+            or not op.a + 1 == op.c < op.rk_base
+            or len(out) < 2
+            or init.rhs[0].kind != "bin"
+            or init.rhs[0].text not in ("and", "or")
+            or (init.pc, store.pc) in folder.retained_slots
+            or _allocation(folder, out, base, store.pc) != len(out) - 2
+        ):
+            return
+        parent = out[-2]
+        allocation = cfg.code[parent.pc]
+        if (
+            parent.last + 1 != init.start
+            or _table_sizes(allocation)[0] != 0
+            or len(parent.rhs[0].args) >= _record_minimum(allocation)
+        ):
+            return
+        candidate = replace(store)
+        if not folder._conditional_store(init, candidate):
+            return
+        candidate.kind = "store"
+        if folder._table(parent, candidate):
+            store.start, store.pc = parent.start, candidate.pc
+            store.lhs, store.rhs = candidate.lhs, candidate.rhs
+            del out[-2:]
         return
     if (
         not folder.jit

@@ -116,6 +116,10 @@ LuaJIT can reuse a temporary after assigning a new table to a lower register. Co
 
 LuaJIT can send two jumps to the same loop exit even if the source had a single `break` after an `if` statement. When the first jump keeps more locals live than the final jump, LuaVibes can recover a shared `break`. A jump that closes a captured variable needs separate handling.
 
+A single LuaJIT loop can also have several jumps back to its header. The compiler can send a branch straight there and leave the final jump unreachable. LuaVibes checks the native loop marker and the stack level of each jump before combining the branches. The disassembly retains every original jump.
+
+In a Lua 5.1 return expression such as `return f(x) or (ready and g(x)) or (enabled and h(x))`, a successful test can return an operand directly. Other paths can load a Boolean into the same slot. LuaVibes uses those exits to recover the order of the calls and preserve the distinction between nil and false.
+
 Lua treats `_` as an ordinary variable. If a debug table identifies several unused results of the same call or vararg assignment as `_`, LuaVibes can preserve their spelling. When one of those values is read, written or captured, separate names protect the binding. A missing result still occupies its original position.
 
 One register can hold several locals at different times. The decompiler can give a captured value its own local if all paths preserve that binding. In a `for` loop, the loop header and closing instructions can show that each iteration has its own binding. Two callbacks created in the same iteration can then share changes to that local while callbacks from earlier iterations retain their own values.
